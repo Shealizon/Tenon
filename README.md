@@ -1,19 +1,31 @@
 # Tenon
 
-Tenon 是面向 Lean 4 的证明规划与核验工具。它把数学问题拆成有依赖关系的目标，将每个目标绑定到 Lean 声明，记录证明、实际引用和核验结果。你可以在终端逐步推进，也可以交给多个智能体并行处理。
+**Tenon 把数学问题或 TeX 论文拆成可由 Lean 4 逐项核验的证明工程。** 从最终结论出发，记录每一步需要哪些引理、如何合成父证明，再检查 Lean 声明实际引用了哪些结果。你可以在终端手动推进，也可以让多个智能体并行试证。
 
-## 从目标到证明
+[运行本地示例](#运行本地示例) · [自动证明](#自动证明) · [架构](#架构) · [图形面板](https://github.com/Shealizon/Tenon-Panel)
 
-假设要证明 `(a + b) + 1 = (b + a) + 1`。先把 `a + b = b + a` 登记为引理。引理通过核验后，`tenon plan next` 给出父目标、合成方法和可调用的声明。父证明用 `congrArg Nat.succ` 引用该引理，`tenon verify` 检查两个声明及其依赖，`tenon plan check` 判断根目标是否完成。
+## 一条引理如何支撑最终结论
 
-这个过程也适用于多文件工程和整篇 TeX 原稿。
+要证明 `(a + b) + 1 = (b + a) + 1`，先把 `a + b = b + a` 登记为子目标，在计划的 `via` 字段写下合成方法。子目标通过后，`tenon plan next` 会回到父目标，列出可用的声明。
 
-- **共享引理**可以被多条分支引用。更新上游证明后，Tenon 根据文件和声明记录找出需要重新核验的部分。
-- **并行试证**让不同任务各自保留上下文、草稿和修订号。模型调用与 Lean 核验有独立的并发上限，运行中可以分别调整。
-- **逐项验收**把原始结论、声明和实际证明对应起来。核验检查声明的传递公理依赖、证明体中的实际引用和下游调用。原文与形式化陈述的对应关系可用 `attest` 单独登记。
-- **中断恢复**保留任务、事件和已核验成果。可以暂停后续跑，也可以从检查点恢复出一份新的运行。
+```lean
+theorem Demo.swap (a b : Nat) : a + b = b + a := Nat.add_comm a b
 
-## 安装与示例
+theorem Demo.result (a b : Nat) : (a + b) + 1 = (b + a) + 1 :=
+  congrArg Nat.succ (Demo.swap a b)
+```
+
+`tenon verify` 检查证明体中对 `Demo.swap` 的引用和传递公理依赖。`tenon plan check` 沿依赖图检查根目标是否完成。这个例子只用 Lean 自带的定理。
+
+## 大型证明如何推进
+
+- **共享引理只需证明一次。** 多个目标可以引用同一条声明。上游文件或声明变化后，核验记录帮助定位受影响的下游证明。
+- **分支可以并行试证。** 各任务独立保存上下文、草稿和修订号。模型请求和 Lean 核验分别排队，可以按可用资源调整两者的并发上限。
+- **辅助命题被反驳后可以换路。** `task.refute` 提交反驳，`plan.replan` 修改父目标的证明路线。仍然适用的子目标可继续复用，事件记录保留改动前后的依赖关系。
+- **区分条件核验和完整证明。** 在前提尚未全部证明时，先检验合成步骤。交付时沿原始清单逐项核对声明、实际引用和下游调用。用 `attest` 单独登记形式化陈述与原文的对应关系。
+- **长任务可以暂停、续跑和分叉。** 暂停后继续同一运行，或从检查点恢复到独立副本，比较两条证明路线。
+
+## 运行本地示例
 
 在 macOS 或 Linux 上使用 Python 3.9 及以上版本。管理计划只需 Python。编译和核验需要 Lean 与 Lake，示例使用 Elan 管理的 Lean 4.35.0。
 
@@ -33,9 +45,9 @@ elan toolchain install leanprover/lean4:v4.35.0
 bash examples/compose.sh
 ```
 
-## 交给智能体
+## 自动证明
 
-新问题或 TeX 原稿由 Owner 整理交付清单，Manager 拆分目标并派工，Prover 提交候选证明。运行时把候选写入独立工程，再交给 Lean 核验。自动运行使用已登录的 Codex CLI，或在 [Tenon Panel](https://github.com/Shealizon/Tenon-Panel) 中配置的 API 连接。
+新问题或 TeX 原稿由 Owner 整理交付清单，Manager 拆分目标并派工，Prover 提交候选证明，Doctor 根据受阻记录诊断问题。运行时把候选写入独立工程，再交给 Lean 核验。自动运行使用已登录的 Codex CLI，或在 [Tenon Panel](https://github.com/Shealizon/Tenon-Panel) 中配置的 API 连接。
 
 先用 `--paused` 创建工程。下面的命令会保存运行 ID，便于在同一终端继续操作。
 
@@ -72,6 +84,8 @@ tenon delivery show --run "$id"
 
 ## 架构
 
+命令行和 Python 会话共用证明计划与核验逻辑。自动运行由调度器分配任务，候选证明写入独立的 Lake 工程。核验结果写回计划，供下一轮派工和最终交付使用。
+
 | 层 | 入口 | 职责 |
 | --- | --- | --- |
 | 目标计划 | [plan.py](tenon/plan.py) | 维护依赖图、拆分依据、目标绑定和下一步动作 |
@@ -95,3 +109,7 @@ python -m unittest discover -s tests
 [pyproject.toml](pyproject.toml) 定义命令行和安装包。wheel 包含 `tenon`、`tenon_runtime`、`Probe.lean` 和 `ProofUse.lean.inc`，运行时使用 Python 标准库。[MANIFEST.in](MANIFEST.in) 将示例、脚本与测试加入源码包。构建产物位于 `dist/`。
 
 完整测试使用 Git、Lean 4.35.0 和 Lake。Linux 上的 PDF 文本提取使用 Poppler 的 `pdftotext`，macOS 使用 PDFKit。测试中的模型响应由本地测试程序提供。
+
+## 许可证
+
+[Apache License 2.0](LICENSE)

@@ -1,3 +1,4 @@
+include LICENSE
 include bin/tenon
 include tenon/Probe.lean tenon/ProofUse.lean.inc
 include cases/*.py cases/*.tex
