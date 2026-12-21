@@ -1,0 +1,6 @@
+include bin/tenon
+include tenon/Probe.lean tenon/ProofUse.lean.inc
+include cases/*.py cases/*.tex
+include scripts/*.py
+include tests/*.py
+include examples/*.sh

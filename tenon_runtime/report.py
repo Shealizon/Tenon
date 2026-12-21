@@ -1,0 +1,892 @@
+"""Summaries use the journal for operations and the plan for mathematics."""
+
+from collections import Counter
+from datetime import datetime, timezone
+import json
+import shlex
+
+from . import budget
+from .proof import META, write
+from .scheduling import effective_mode
+from .scope import delivery, management_log
+from .state import LIVE
+
+
+def budget_snapshot(db):
+    with db.connect() as conn:
+        conn.execute("BEGIN")
+        return budget.snapshot(conn)
+
+
+def budget_lines(data):
+    def cap(key):
+        return "未设上限" if data[key] is None else f"{data[key]:,}"
+
+    def period(window):
+        minutes = window.get("minutes")
+        if not minutes:
+            return {"primary": "主窗口", "secondary": "次窗口"}.get(window["name"], window["name"])
+        if minutes % 1440 == 0:
+            return f"{minutes // 1440} 天"
+        if minutes % 60 == 0:
+            return f"{minutes // 60} 小时"
+        return f"{minutes} 分钟"
+
+    tokens = data["tokens"]
+    consumed = "未知" if tokens is None else f"{tokens:,}"
+    if not data["token_complete"]:
+        consumed = f"至少 {tokens:,}（记录不完整）" if tokens else "未知（记录不完整）"
+    floor = data["min_remaining_percent"]
+    minimum = "未设下限" if floor is None else f"下限 {floor}%"
+    windows = "、".join(f"{period(window)} {window['remaining']:g}%" for window in data["windows"])
+    if windows and not data.get("quota_fresh"):
+        windows += "（上次记录，已过期）"
+    lines = [
+        f"Token 总量　{consumed} / {cap('max_tokens')}",
+        f"响应轮数　{data['responses']:,} / {cap('max_responses')}（成功返回）",
+        f"订阅剩余　{windows or '未知'} · {minimum}",
+        f"自动请求　{data['turns']:,} / {cap('max_turns')}（含重试）",
+    ]
+    if data.get("has_api"):
+        cap_cents = data.get("max_api_cents")
+        price = "未知（记录不完整）" if data.get("api_incomplete") else f"¥{data['api_cents'] / 100:.5f}"
+        limit = f"¥{cap_cents / 100:.2f}" if cap_cents else "未设上限"
+        lines.append(f"API 预估费用　{price} / {limit}")
+    if data.get("in_flight"):
+        lines.append(f"仍有 {data['in_flight']} 次请求在途，用量可能继续增加。")
+    if data.get("reason"):
+        lines.append(f"预算提示　{data['reason']}")
+    if data["max_turns"] and (data["max_responses"] or 0) > data["max_turns"]:
+        lines.append("自动请求会先达到保护上限，可用 --max-turns 调高。")
+    return lines
+
+
+def _usage(db):
+    """Keep call outcomes separate from Lean's answer to the query."""
+    totals = {}
+    requested = {}
+    for row in db.rows("SELECT data FROM events WHERE kind='tool_call' ORDER BY id"):
+        call = json.loads(row["data"])
+        key = (call["actor"], call["role"])
+        entry = totals.setdefault(
+            key,
+            dict(
+                actor=key[0],
+                actor_type=call["actor_type"],
+                role=key[1],
+                calls=0,
+                denied=0,
+                failed=0,
+                tasks=[],
+                tools=Counter(),
+                hot_checks=0,
+                reused=0,
+            ),
+        )
+        entry["calls"] += 1
+        entry["tools"][call["tool"]] += 1
+        if call["outcome"] in ("denied", "failed"):
+            entry[call["outcome"]] += 1
+        elif call.get("task") and call["task"] not in entry["tasks"]:
+            entry["tasks"].append(call["task"])
+        if (call["tool"] in ("lean.goals", "lean.check") or call.get("check")) and "reused" in call:
+            entry["hot_checks"] += 1
+            entry["reused"] += int(call["reused"])
+        if call.get("origin") == "model":
+            key = call["tool"] + (" --check" if call.get("check") else "")
+            metrics = requested.setdefault(key, Counter())
+            metrics["calls"] += 1
+            for field in (
+                "outer_wait_ms",
+                "queue_ms",
+                "lean_wait_ms",
+                "lean_queue_ms",
+                "lean_close_ms",
+                "lean_hold_ms",
+                "lean_relock_ms",
+                "lean_shared",
+                "load_ms",
+                "auth_ms",
+                "execute_ms",
+                "result_bytes",
+                "truncated",
+                "terms",
+                "returned",
+            ):
+                if field in call:
+                    metrics[field] += call[field]
+    return list(totals.values()), requested
+
+
+def token_metrics(inputs, cached, outputs, models):
+    """Compare against the same standard rate regardless of subscription.
+
+    https://help.openai.com/en/articles/12642688-chatgpt-rate-card-for-plus-pro-and-business
+    """
+    fresh = inputs - cached
+    credits = None
+    if set(models) == {"gpt-6.3-astra"}:
+        credits = (fresh * 200 + cached * 10 + outputs * 1000) / 1_000_000
+    return dict(
+        tokens=inputs + outputs,
+        uncached_input=fresh,
+        cached_input=cached,
+        output=outputs,
+        cache_hit_pct=round(100 * cached / inputs, 3) if inputs else None,
+        standard_credits=credits,
+    )
+
+
+def _record_continuation(call, previous, usage, groups, misses):
+    """Count only the final delta between two completed turns on one thread."""
+    base = call.get("base")
+    if (
+        not previous
+        or not base
+        or not usage
+        or not call["turn"]
+        or call["turn"] != usage.get("turn_id")
+        or call["turn"] == base.get("turn_id")
+        or previous["turn"] != base.get("turn_id")
+    ):
+        return
+    try:
+        inputs, cached, outputs = (
+            usage[k] - base[k] for k in ("input_tokens", "cached_input_tokens", "output_tokens")
+        )
+    except KeyError:  # Earlier journals retained only total tokens.
+        return
+    if not (inputs > 0 and outputs >= 0 and 0 <= cached <= inputs):
+        return
+    connection = "resumed" if call.get("resumed") else "continuous"
+    if previous["generation"] != call["generation"]:
+        connection = "restart"
+    gap = (call["start"] - previous["end"]).total_seconds()
+    if inputs >= 8192:
+        group = groups.setdefault(connection, Counter(calls=0, zero=0, inputs=0, cached=0))
+        group.update(calls=1, zero=int(not cached), inputs=inputs, cached=cached)
+        # A diagnostic interval, not an assumption about server-side expiry.
+        if gap >= 0:
+            period = "long" if gap >= 1800 else "short"
+            group[period] += 1
+            group[period + "_zero"] += int(not cached)
+    if not cached:
+        changes = [
+            k for k in ("model", "effort", "template") if previous[k] and call[k] and previous[k] != call[k]
+        ]
+        row = dict(
+            event=call["event"],
+            connection=connection,
+            changed=changes,
+            **token_metrics(inputs, 0, outputs, [call["model"]]),
+        )
+        if gap >= 0:
+            row["gap_s"] = round(gap, 3)
+        misses.append(row)
+
+
+class RunClock:
+    """Project time is the union of running intervals, independent of worker activity."""
+
+    def __init__(self):
+        self.first = self.since = self.last = None
+        self.seconds = 0
+        self.valid = True
+
+    def observe(self, row):
+        if row["kind"] == "start":
+            # No terminal event before a restart: never charge the unknown gap.
+            if self.since is not None:
+                self.valid = False
+                self.since = None
+            return
+        try:
+            stamp = datetime.fromisoformat(row["time"].replace("Z", "+00:00"))
+            state = json.loads(row["data"])["state"]
+            previous = self.since or self.last
+            if not state or stamp.tzinfo is None or (previous and stamp < previous):
+                self.valid = False
+            elif state == "running":
+                self.since = self.since or stamp
+                self.first = self.first or stamp
+            elif self.since is not None:
+                self.seconds += (stamp - self.since).total_seconds()
+                self.last, self.since = stamp, None
+        except (ValueError, KeyError, TypeError, AttributeError):
+            self.valid = False
+
+    def at(self, stamp):
+        return self.seconds + ((stamp - self.since).total_seconds() if self.since else 0)
+
+    def snapshot(self, state):
+        if (
+            not self.valid
+            or (self.since and state not in LIVE)
+            or (not self.since and state == "running")
+            or (not self.first and state in ("completed", "blocked", "interrupted"))
+        ):
+            return None
+        # Stable between journal events, so the panel can keep using its ETag.
+        return dict(
+            ms=round(self.seconds * 1000),
+            since=self.since.isoformat(timespec="milliseconds") if self.since else None,
+        )
+
+
+def model_stats(conn, state, slots):
+    """Reconstruct both elapsed time and cumulative slot time in a single pass."""
+    efforts, modes = Counter(), Counter()
+    alternatives = 0
+    model_cost = Counter()
+    routes = {}
+    peak, active, times, interrupted = 0, set(), [], set()
+    requests = unknown = 0
+    clock = RunClock()
+    setup = prepared = None
+    busy_ms = accepted = slot_adjustment = 0
+    models, threads, metered, totals = set(), set(), set(), {}
+    counters = ("input_tokens", "cached_input_tokens", "output_tokens")
+    incomplete = False
+    current, finished, groups, misses = {}, {}, {}, []
+    generation = 0
+    for e in conn.execute("""SELECT id,time,kind,agent,data FROM events WHERE kind IN
+            ('setup','prepared','start','model_request','chat_request','model_result','turn_interrupted','state',
+             'accepted','thread_resumed','turn_started','token_usage','context_compacted','concurrency_changed') ORDER BY id"""):
+        if e["kind"] in ("setup", "prepared"):
+            if e["kind"] == "setup" and setup is None:
+                setup = datetime.fromisoformat(e["time"].replace("Z", "+00:00"))
+            elif e["kind"] == "prepared" and setup:
+                prepared = datetime.fromisoformat(e["time"].replace("Z", "+00:00"))
+        elif e["kind"] == "start":
+            generation += 1
+            current.clear()
+            clock.observe(e)
+            unknown += len(active)
+            active.clear()
+            interrupted.clear()
+        elif e["kind"] == "state":
+            clock.observe(e)
+        elif e["kind"] == "concurrency_changed":
+            # The config holds the final limit. Correct only the active seconds
+            # preceding each change, including changes made during a pause.
+            change = json.loads(e["data"])
+            stamp = datetime.fromisoformat(e["time"].replace("Z", "+00:00"))
+            elapsed = clock.at(stamp)
+            slot_adjustment += elapsed * (change.get("previous", change["max_agents"]) - change["max_agents"])
+        elif e["kind"] == "accepted":
+            accepted += 1
+        elif e["kind"] == "context_compacted":
+            incomplete |= not json.loads(e["data"]).get("local", False)
+        elif e["kind"] == "thread_resumed":
+            if e["agent"] in current:
+                current[e["agent"]]["resumed"] = True
+        elif e["kind"] in ("turn_started", "token_usage"):
+            usage = json.loads(e["data"])
+            thread = usage.get("thread_id")
+            if thread:
+                threads.add(thread)
+            if e["kind"] == "turn_started" and thread and e["agent"] in current:
+                call = current[e["agent"]]
+                call.update(
+                    thread=thread,
+                    template=usage.get("template"),
+                    turn=usage.get("turn_id"),
+                    base=totals.get(thread),
+                )
+            if e["kind"] == "token_usage" and thread:
+                if usage.get("turn_id"):
+                    metered.add((thread, usage["turn_id"]))
+                if usage["total"] > totals.get(thread, {}).get("total", -1):
+                    previous = totals.get(thread)
+                    totals[thread] = usage
+                    model = current.get(e["agent"], {}).get("model")
+                    if model and model in routes:
+                        entry = routes[model]
+                        for field in counters:
+                            if field not in usage or previous and field not in previous:
+                                entry["partial"] = True
+                            else:
+                                entry[field] += usage[field] - (previous or {}).get(field, 0)
+                        if "api_cents" in usage:
+                            entry["api_cents"] += usage["api_cents"]
+        elif e["kind"] == "turn_interrupted":
+            interrupted.add(e["agent"])
+        elif e["kind"] == "model_result":
+            active.discard(e["agent"])
+            times.append(dict(json.loads(e["data"]), interrupted=e["agent"] in interrupted))
+            call = current.pop(e["agent"], None)
+            if call and call.get("thread"):
+                thread = call["thread"]
+                previous = finished.pop(thread, None)
+                if times[-1]["success"] and not times[-1]["interrupted"]:
+                    call["end"] = datetime.fromisoformat(e["time"].replace("Z", "+00:00"))
+                    _record_continuation(call, previous, totals.get(thread), groups, misses)
+                    finished[thread] = call
+            if clock.since is not None:
+                busy_ms += times[-1]["duration_ms"]
+            interrupted.discard(e["agent"])
+        else:
+            requests += 1
+            unknown += int(e["agent"] in active)
+            active.add(e["agent"])
+            peak = max(peak, len(active))
+            request = json.loads(e["data"])
+            modes[request.get("mode", "legacy")] += 1
+            alternatives += int(bool(request.get("alternative_job")))
+            current[e["agent"]] = dict(
+                event=e["id"],
+                model=request.get("model"),
+                effort=request.get("effort"),
+                generation=generation,
+                start=datetime.fromisoformat(e["time"].replace("Z", "+00:00")),
+            )
+            model = request.get("model")
+            models.add(model)
+            if model and e["kind"] == "model_request":
+                routes.setdefault(model, Counter())["requests"] += 1
+            for field in ("queue_ms", "prompt_chars"):
+                if request.get(field) is not None:
+                    model_cost[field] += request[field]
+            effort = request.get("effort")
+            if effort:
+                efforts[effort] += 1
+    pending = len(active) if state in LIVE else 0
+    unknown += len(active) - pending
+    metrics = dict(
+        threads=len(threads),
+        accepted=accepted,
+        zero_cache_repeats=misses,
+        large_continuations=groups,
+        calls_by_mode=dict(modes),
+        alternative_calls=alternatives,
+    )
+    first = clock.first
+    if setup and prepared and setup <= prepared and (not first or prepared <= first):
+        metrics["setup_s"] = round((prepared - setup).total_seconds(), 3)
+        first = setup
+    last = datetime.now(timezone.utc) if clock.since else clock.last
+    if conn.execute("SELECT (SELECT count(*) FROM events) != (SELECT max(id) FROM events)").fetchone()[0]:
+        clock.valid = False
+    if first and last and clock.snapshot(state) and last >= (clock.since or first):
+        running_s = clock.at(last)
+        slot_seconds = slots * running_s + slot_adjustment
+        metrics.update(
+            active_s=round(running_s, 3),
+            elapsed_s=round((last - first).total_seconds(), 3),
+            occupancy_pct=round(busy_ms / (10 * slot_seconds), 2) if slot_seconds > 0 else None,
+            accepted_per_hour=round(accepted * 3600 / running_s, 2) if running_s else 0,
+        )
+    if any(model.startswith("api:") for model in routes):
+        metrics["by_model"] = {}
+        for model, entry in routes.items():
+            result = dict(requests=entry["requests"])
+            if not entry["partial"] and entry["input_tokens"] > 0:
+                result.update(token_metrics(*(entry[k] for k in counters), [model]))
+            if "api_cents" in entry:
+                result["api_cents"] = entry["api_cents"]
+            metrics["by_model"][model] = result
+    if totals and all(k in entry for entry in totals.values() for k in counters):
+        metrics["usage"] = token_metrics(
+            *(sum(entry[k] for entry in totals.values()) for k in counters), models
+        )
+        metrics["usage"]["partial"] = (
+            incomplete or not clock.valid or len(metered) != requests or len(totals) != len(threads)
+        )
+    return dict(
+        efforts=efforts,
+        model_cost=model_cost,
+        performance=metrics,
+        calls=requests,
+        unknown_calls=unknown,
+        pending_calls=pending,
+        failed_calls=sum(not c["success"] and not c["interrupted"] for c in times),
+        interrupted_calls=sum(c["interrupted"] for c in times),
+        peak_agents=peak,
+        model_ms=sum(c["duration_ms"] for c in times),
+        max_agents=slots,
+    )
+
+
+def review(db):
+    row = db.info()
+    work = db.rows("SELECT id,agent,goal,workspace,state,detail FROM jobs ORDER BY id")
+    stats = Counter(job["state"] for job in work)
+    with db.connect() as conn:
+        calls = model_stats(conn, row["state"], row["config"]["max_agents"])
+    conditions = [
+        dict(
+            event=e["id"],
+            kind=e["kind"],
+            **{k: v for k, v in json.loads(e["data"]).items() if k in ("goal", "job", "premises", "detail")},
+        )
+        for e in db.rows("""SELECT id,kind,data FROM events WHERE kind IN
+                           ('conditional','condition_closed','invalidated','refuted','replanned') ORDER BY id""")
+    ]
+    batches = [
+        dict(event=e["id"], **json.loads(e["data"]))
+        for e in db.rows("SELECT id,data FROM events WHERE kind='checkpoint_verified' ORDER BY id")
+    ]
+    published = [b for b in batches if b["outcome"] == "success"]
+    routing = [
+        dict(
+            event=e["id"],
+            kind=e["kind"],
+            **{
+                k: v
+                for k, v in json.loads(e["data"]).items()
+                if k
+                in (
+                    "goal",
+                    "goals",
+                    "mode",
+                    "previous",
+                    "to",
+                    "reason",
+                    "preserved",
+                    "ok",
+                    "failed",
+                    "duration_ms",
+                    "definitions",
+                    "limit",
+                    "early_parent",
+                    "restored",
+                    "job",
+                    "proposed_by",
+                    "obstacle",
+                    "recommendation",
+                    "completed",
+                    "remaining",
+                    "outcome",
+                )
+            },
+        )
+        for e in db.rows("""SELECT id,kind,data FROM events WHERE kind IN
+                           ('proof_batch','batch_checked','proof_handoff','direct_trial','proposal','checked_handoff','replanned',
+                            'mode_changed','alternative_ready','alternative_skipped','alternative_checked',
+                            'trial_extended','progress_report')
+                           OR (kind='delivered' AND json_extract(data,'$.proposed_by') IS NOT NULL
+                               AND json_extract(data,'$.source') IS NULL)
+                           OR (kind='rejected' AND json_extract(data,'$.outcome') IS NOT NULL)
+                           OR (kind IN ('task_ready','assigned') AND json_extract(data,'$.early_parent') IS NOT NULL)
+                           OR (kind='route' AND (json_array_length(data,'$.restored')>0
+                               OR json_array_length(data,'$.previous')>0)) ORDER BY id""")
+    ]
+    selected = {e["job"] for e in routing if e["kind"] == "delivered"}
+    calls["performance"].update(
+        alternative_selected=len(selected),
+        alternative_accepted=sum(j["id"] in selected and j["state"] == "accepted" for j in work),
+    )
+    checkpoints = dict(
+        attempts=len(batches),
+        published=len(published),
+        goals=sum(len(b["goals"]) for b in published),
+        parameterized=sum(len(b["cores"]) for b in published),
+        duration_ms=sum(b["duration_ms"] for b in batches),
+        outcomes=Counter(b.get("error_type") or b["outcome"] for b in batches),
+        batches=batches,
+    )
+    source = db.project / row["config"]["plan"]
+    goals = json.loads(source.read_text(encoding="utf-8"))["goals"]
+    targets = json.loads((db.project / META).read_text(encoding="utf-8"))["targets"]
+    scope, todo = set(), [row["goal"]]
+    while todo:
+        goal = todo.pop()
+        if goal not in scope:
+            todo.extend(goals.get(goal, {}).get("children", []))
+            scope.add(goal)
+    declared = {
+        json.loads(e["data"])["goal"]
+        for e in db.rows("SELECT data FROM events WHERE kind IN ('declare','declare_bundle')")
+    }
+    fixed = set(row["config"].get("fixed", set(targets) - declared))
+    declarations = {
+        key: dict(
+            fixed=key in fixed,
+            workspace=t["workspace"],
+            file=t["file"],
+            decl=t["decl"],
+            header=t["header"],
+            modules=t.get("modules", []),
+        )
+        for key, t in targets.items()
+        if key in scope
+    }
+    invalid = [
+        json.loads(e["data"])["reason"]
+        for e in db.rows("SELECT data FROM events WHERE kind='invalid_action' ORDER BY id")
+    ]
+    automatic = db.rows("SELECT count(*) AS n FROM events WHERE kind='model_request'")[0]["n"]
+    for job in work:
+        item = goals.get(job["goal"], {})
+        job["source"] = item.get("source")
+        job["parents"] = [k for k, g in goals.items() if job["goal"] in g.get("children", [])]
+        job["inputs"] = item.get("children", [])
+        job["proof"] = item.get("proof")
+    integrations = [
+        json.loads(r["data"]) for r in db.rows("SELECT data FROM events WHERE kind='integrated' ORDER BY id")
+    ]
+    conflicts = [
+        json.loads(r["data"])
+        for r in db.rows("SELECT data FROM events WHERE kind='conflict_resolved' ORDER BY id")
+    ]
+    builds = [
+        json.loads(b["data"])
+        for b in db.rows("SELECT data FROM events WHERE kind='background_built' ORDER BY id")
+    ]
+    managers, issues = management_log(db)
+    usage, requested = _usage(db)
+    return dict(
+        id=row["id"],
+        state=row["state"],
+        detail=row["detail"],
+        goal=row["goal"],
+        strategy=row["config"].get("strategy", "hierarchical"),
+        proof_routing=routing,
+        mode=effective_mode(row["config"].get("mode"), row["state"]),
+        managers=managers,
+        issues=issues,
+        budget=budget_snapshot(db),
+        background_builds=builds,
+        checkpoints=checkpoints,
+        integrations=integrations,
+        conflicts=conflicts,
+        conditions=conditions,
+        delivery=delivery(db),
+        statement=goals[row["goal"]]["statement"],
+        source=row["source"],
+        project=str(db.project),
+        progress=row["progress"],
+        counts=stats,
+        agents=db.agents(),
+        decisions=db.decisions(),
+        jobs=work,
+        declarations=declarations,
+        invalid_actions=invalid,
+        automatic_calls=automatic,
+        tool_usage=usage,
+        requested_tools=requested,
+        **calls,
+    )
+
+
+def markdown(result):
+    lines = [
+        f"# {result['goal']} · {result['id']}",
+        "",
+        result["statement"],
+        "",
+        f"- 运行状态 {result['state']}　{result['detail']}",
+        f"- 独立工程 `{result['project']}`",
+        f"- 模型并发峰值 {result['peak_agents']} / {result['max_agents']}，"
+        f"模型调用 {result['calls']} 次，中断 {result['interrupted_calls']} 次，失败 {result['failed_calls']} 次，"
+        f"累计 {result['model_ms'] / 1000:.1f} 秒（包含并行时间）",
+        "",
+    ]
+    if result.get("unknown_calls") or result.get("pending_calls"):
+        lines.append(
+            f"- 进行中 {result['pending_calls']} 次，结果未知 {result['unknown_calls']} 次。"
+            "已登记的自动请求仍占用预算，不能据此判断实际扣费。"
+        )
+    if result.get("efforts"):
+        lines.extend(["- 推理强度 " + "、".join(f"{k} × {n}" for k, n in result["efforts"].items()), ""])
+    if result.get("strategy"):
+        routing = result["proof_routing"]
+        groups = [e for e in routing if e["kind"] == "proof_batch"]
+        changes = [e for e in routing if e["kind"] == "proof_handoff"]
+        checks = [e for e in routing if e["kind"] == "batch_checked"]
+        lines.append(f"- 证明策略 `{result['strategy']}`")
+        for e in routing:
+            if e["kind"] == "direct_trial":
+                lines.append(f"- 题面直证 `{e['goal']}`，给定定义 {len(e['definitions'])} 项")
+        counts = Counter(e["kind"] for e in routing)
+        perf = result.get("performance", {})
+        if result.get("mode"):
+            lines.append(f"- 当前模式 `{result['mode']}`，切换 {counts['mode_changed']} 次")
+        if perf.get("calls_by_mode"):
+            lines.append("- 各模式请求 " + "、".join(f"{k} × {n}" for k, n in perf["calls_by_mode"].items()))
+        if perf.get("alternative_calls"):
+            lines.append(
+                f"- 备选路线 {perf['alternative_calls']} 次请求，{perf['alternative_selected']} 项送验，"
+                f"{perf['alternative_accepted']} 项通过"
+            )
+        lines.append(
+            f"- 提前放行 {sum('early_parent' in e for e in routing)} 项，"
+            f"单项上报 {counts['proposal']} 次，路线调整 {counts['route'] + counts['replanned']} 次，"
+            f"复挂 {sum(len(e.get('restored', ())) for e in routing)} 项，"
+            f"自动送验 {counts['checked_handoff']} 次"
+        )
+        if groups:
+            lines.append(f"- 整组启动 {len(groups)} 次，联合试编译 {len(checks)} 次，交接 {len(changes)} 次")
+        for item in changes:
+            lines.append(
+                f"  - {item['previous']} → {item['to']} · {item['reason']} · "
+                f"移交 {len(item['goals'])} 项，保留送验 {len(item['preserved'])} 项"
+            )
+        lines.append("")
+    metrics = result.get("performance", {})
+    if "active_s" in metrics:
+        lines.extend(
+            [
+                f"- 活跃运行 {metrics['active_s']:.1f} 秒，跨度 {metrics['elapsed_s']:.1f} 秒，"
+                f"模型槽位占用 {metrics['occupancy_pct']:.1f}%，通过 {metrics['accepted']} 项",
+                "",
+            ]
+        )
+    for entry in metrics.get("zero_cache_repeats", ()):
+        cost = entry["standard_credits"]
+        suffix = f"，{cost:.2f} 标准积分" if cost is not None else ""
+        scope = {"restart": "重启后续接", "resumed": "会话重连", "continuous": "连续会话"}.get(
+            entry.get("connection"), "续接会话"
+        )
+        gap = f" · 间隔 {entry['gap_s']:g} 秒" if "gap_s" in entry else ""
+        lines.append(
+            f"- {scope}零命中 · 请求 #{entry['event']}{gap} · 输入 {entry['uncached_input']:,}{suffix}"
+        )
+    usage = metrics.get("usage")
+    if usage:
+        label = "已记录用量（部分）" if usage["partial"] else "已记录用量"
+        hit, credits = usage["cache_hit_pct"], usage["standard_credits"]
+        text = (
+            f"- {label}　未缓存输入 {usage['uncached_input']:,}、缓存输入 {usage['cached_input']:,}、"
+            f"输出 {usage['output']:,}"
+        )
+        if hit is not None:
+            text += f"，输入命中率 {hit:.1f}%"
+        if credits is not None:
+            text += f"，估算 {credits:,.2f} 标准积分（仅供对比）"
+        lines.extend([text, ""])
+    for model, entry in metrics.get("by_model", {}).items():
+        cost = entry.get("standard_credits")
+        suffix = f"，{cost:.3f} 标准积分" if cost is not None else ""
+        if "api_cents" in entry:
+            suffix += f"，API 预估 ¥{entry['api_cents'] / 100:.5f}"
+        label = model.split(":", 2)[-1] if model.startswith("api:") else model
+        lines.append(f"- {label} · {entry['requests']} 次自动请求{suffix}")
+    cost = result.get("model_cost", {})
+    if cost:
+        lines.extend(
+            [
+                f"- 已记录的模型排队累计 {cost.get('queue_ms', 0) / 1000:.2f} 秒，"
+                f"请求正文合计 {cost.get('prompt_chars', 0):,} 字符（不含历史与输出格式）",
+                "",
+            ]
+        )
+    if result.get("budget"):
+        if lines[-1]:
+            lines.append("")
+        lines.extend(["## 运行预算", ""])
+        lines.extend("- " + line for line in budget_lines(result["budget"]))
+        lines.append("")
+    if result.get("requested_tools"):
+        lines.extend(
+            [
+                "## 模型主动调用的工具",
+                "",
+                "累计时长包含并行工作。返回大小按工具原始 JSON 统计。",
+                "",
+                "| 工具 | 次数 | 项目等待 ms | Lean 等待 ms | 加载与授权 ms | 执行 ms | 返回字节 |",
+                "|---|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for name, data in result["requested_tools"].items():
+            wait = data.get("outer_wait_ms", 0) + data.get("queue_ms", 0)
+            prepare = data.get("auth_ms", 0) + data.get("load_ms", 0)
+            lean = data.get("lean_wait_ms", 0)
+            work = max(0, data.get("execute_ms", 0) - lean)
+            lines.append(
+                f"| `{name}` | {data['calls']} | {wait} | {lean} | {prepare} | "
+                f"{work} | {data.get('result_bytes', 0):,} |"
+            )
+        lines.append("")
+    if result.get("background_builds"):
+        builds = result["background_builds"]
+        hits = sum(b["cache"] == "hit" for b in builds)
+        elapsed = sum(b["duration_ms"] for b in builds) / 1000
+        lines.extend([f"- Lean 背景构建 {len(builds)} 次，缓存命中 {hits} 次，累计 {elapsed:.1f} 秒", ""])
+    if result.get("managers"):
+        lines.extend(["## 分层协作", ""])
+        for item in result["managers"].values():
+            lines.append(f"- M{item['level']} · {item['goal']} · v{item['version']} · {item['status']}")
+        for issue in result["issues"]:
+            lines.append(f"- {issue['source']} → {issue['goal']} · {issue['detail']}")
+        lines.append("")
+    stats = result.get("checkpoints", {})
+    if stats.get("attempts"):
+        lines.extend(
+            [
+                "## 阶段核验",
+                "",
+                f"- 共 {stats['attempts']} 批，成功发布 {stats['published']} 批，"
+                f"累计 {stats['duration_ms'] / 1000:.1f} 秒。",
+                f"- 正式通过 {stats['goals']} 项，其中 {stats['parameterized']} 项使用参数化证明。",
+                "",
+            ]
+        )
+    if result.get("conditions"):
+        titles = dict(
+            conditional="条件核验通过",
+            condition_closed="逻辑闭合",
+            invalidated="条件失效",
+            refuted="已反驳",
+            replanned="重新规划",
+        )
+        lines.extend(["## 条件核验和路线变化", ""])
+        for event in result["conditions"]:
+            note = "、".join(event.get("premises", [])) or event.get("detail", "")
+            lines.append(f"- #{event['event']} {event['goal']} · {titles[event['kind']]} · {note}")
+        lines.append("")
+    if result.get("delivery"):
+        lines.extend(["## 委托与交付", "", delivery_markdown(result["delivery"], heading=False), ""])
+    if result.get("conflicts"):
+        lines.extend(["## 声明冲突裁决", ""])
+        for conflict in result["conflicts"]:
+            lines.append(f"- Manager · {conflict['text']}")
+        lines.append("")
+    if result.get("tool_usage"):
+        lines.extend(["## 角色与工具", ""])
+        for item in result["tool_usage"]:
+            tasks = "、".join(item["tasks"]) or "本轮"
+            lines.append(
+                f"- {item['actor']}（{item['actor_type']} / {item['role']}）· {tasks} · "
+                f"调用 {item['calls']}，拒绝 {item['denied']}，失败 {item['failed']}"
+            )
+            if item["hot_checks"]:
+                lines.append(f"  - Lean 草稿查询 {item['hot_checks']} 次，复用 {item['reused']} 次")
+        lines.append("")
+    if result["declarations"]:
+        lines.extend(["## 本轮声明", ""])
+        for key, decl in result["declarations"].items():
+            mode = "预设" if decl["fixed"] else "本轮拟定"
+            lines.append(f"- {key} · {mode} `{decl['decl']}` · `{decl['workspace']}/{decl['file']}`")
+            if not decl["fixed"]:
+                lines.extend(["", "```lean", decl["header"].removesuffix(" := by"), "```", ""])
+            for module in decl.get("modules", []):
+                lines.extend([module["file"], "", "```lean", module["header"], "```", ""])
+        lines.extend(["", "核验范围以列出的 Lean 声明为准。自然语言陈述与原文覆盖度另行判断。", ""])
+    if result.get("integrations"):
+        lines.extend(["## 成果集成", ""])
+        for row in result["integrations"]:
+            assignment = " · 派工 " + row["assigned_by"] if row.get("assigned_by") else ""
+            lines.append(
+                f"- {row['task']}{assignment} · 作者 {row['author']} · 提交 {row['submitter']} · "
+                f"写入 {row['actor']} · 核验 {row['verifier']} · {len(row['files'])} 个文件 · "
+                f"候选 {row['candidate'][:12]}"
+            )
+        lines.append("")
+    lines.extend(["## 交接与验收", ""])
+    for job in result["jobs"]:
+        lines.append(f"- {job['id']}. {job['agent']} → {job['goal']} · {job['state']}")
+        if job["source"]:
+            lines.append(f"  - 原文 {job['source']}")
+        if job["state"] == "accepted":
+            lines.append(f"  - 绑定 `{job['proof']}`")
+            if job["inputs"]:
+                lines.append("  - 已核对调用 " + "、".join(job["inputs"]))
+            if job["parents"]:
+                lines.append("  - 回到 " + "、".join(job["parents"]))
+        if job["detail"]:
+            lines.append("  - " + job["detail"].replace("\n", "\n    "))
+    if not result["jobs"]:
+        lines.append("尚无候选交接。")
+    if result["decisions"]:
+        lines.extend(["", "## 决策", ""])
+        for item in result["decisions"]:
+            lines.append(f"- D-{item['id']:03d} {item['state']}　{item['question']} {item['note'] or ''}")
+    if result["invalid_actions"] or result["failed_calls"]:
+        lines.extend(["", "## 调度诊断", ""])
+        for reason in result["invalid_actions"]:
+            lines.append(f"- 拒绝的计划动作　{reason}")
+        if result["failed_calls"]:
+            lines.append(f"- 模型调用未成功 {result['failed_calls']} 次，详情见本轮 logs")
+    lines.extend(["", "## 下一步", ""])
+    if result["state"] == "completed" and not result["delivery"]["accepted"]:
+        lines.append("上次验收后证据或委托发生变化，当前结果需重新核验。")
+    elif result["state"] == "completed":
+        lines.append("所选目标已闭合。本次只对本轮选定范围作结论。")
+    elif result["state"] == "blocked" and result["delivery"]["all_answered"]:
+        lines.append("每项均已判定。原命题中有反驳证据，不能报告原目标全部证成。")
+    else:
+        for kind in ("ready", "blocked"):
+            for entry in result["progress"].get(kind, []):
+                lines.append(f"- {entry['id']} · {entry['action']} {entry.get('reason', '')}")
+        if result["state"] == "waiting":
+            lines.append("处理待确认决策后恢复。")
+    return "\n".join(lines) + "\n"
+
+
+def delivery_markdown(data, *, heading=True):
+    scope = data.get("scope")
+    lines = [f"# Tenon 交付 · {data['id']}", ""] if heading else []
+    if scope:
+        lines.extend(
+            [
+                scope["request"],
+                "",
+                f"受托人 {scope['owner']} · 工作主代理 {scope.get('manager', 'Manager')}",
+                "",
+                "**允许的假设**　" + scope["assumptions"],
+                "",
+            ]
+        )
+    verdict = "通过" if data["accepted"] else "未通过"
+    lines += [
+        f"**原目标整体验收{verdict}**　运行状态 {data['state']}，共 {len(data['items'])} 项。",
+        "验收依据为本轮计划、Lean 声明和实际引用。原文覆盖与语义对应需另行判断。",
+        "",
+    ]
+    labels = {"proved": "已证", "refuted": "已反驳", "blocked": "受阻", "pending": "待办"}
+    for entry in data["items"]:
+        lines.append(f"- **{labels[entry['status']]}**　{entry['statement']}")
+        lines.append(f"  - {entry['goal']}　{entry.get('source', '')}")
+        e = entry["evidence"]
+        if e:
+            lines.append(f"  - `{e['proof']}`　`{e['decl']}`　`{e['file']}`")
+            if e["calls"] or e["imports"]:
+                lines.append("  - 实际调用 " + "、".join(e["calls"] + e["imports"]))
+            for dep in e.get("dependencies", []):
+                lines.append(f"  - 依赖 `{dep['node']}`　`{dep['decl']}`　`{dep['file']}`")
+        if entry.get("reason"):
+            lines.append("  - " + entry["reason"].replace("\n", "\n    "))
+    if data.get("note"):
+        lines += ["", "**Owner 说明**　" + data["note"]]
+    if not data["items"]:
+        lines.append("尚未登记用户委托清单。")
+    lines += [
+        "",
+        f"独立工程 `{data['project']}`",
+        "",
+        "在安装 Tenon 的环境中复查本轮计划",
+        "",
+        "```sh",
+        "tenon plan check " + shlex.quote(data["plan"]) + " --goal " + shlex.quote(data["goal"]),
+        "```",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def save_review(db, *, project_path=None, finish=False):
+    result = review(db)
+    data = result["delivery"]
+    if project_path is not None:
+        result["project"] = data["project"] = str(project_path)
+        data["plan"] = str(project_path / db.info()["config"]["plan"])
+    if data["scope"]:
+        write(db.path / "scope.json", json.dumps(data["scope"], ensure_ascii=False, indent=2) + "\n")
+    write(db.path / "delivery.json", json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    write(db.path / "delivery.md", delivery_markdown(data))
+    body = markdown(result)
+    write(db.path / "review.md", body)
+    if finish:
+        try:
+            from .doctor import finish_run
+
+            finish_run(db, result)
+        except Exception as exc:
+            # A local reporting failure must never alter a verification result.
+            import sys
+
+            print(
+                f"Doctor 本机报告写入失败 ({type(exc).__name__})，可用 doctor --evaluate 重试",
+                file=sys.stderr,
+            )
+    return body

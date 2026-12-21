@@ -1,0 +1,198 @@
+"""Interactive loopback login. Codex alone talks to the identity provider."""
+
+import fcntl
+import os
+from pathlib import Path
+import re
+import tempfile
+import threading
+import time
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from tenon.store import write
+from .codex import Codex, CodexError, CodexTimeout, profile_path
+from .connections import _read, public, route_guard
+from .state import RunError
+
+
+_lock = threading.Lock()
+_pending = {}
+
+
+def _check(home, version):
+    state = _read(home)
+    if type(version) is not int or state["version"] != version:
+        raise RunError("模型设置已更新，请重新打开设置")
+    return state
+
+
+def _install(home, version, source=None, *, local=False, models=None):
+    # A server completing a stale OAuth flow must not override a new login
+    # or switch accounts beneath a running project.
+    with (home / ".connections.lock").open("ab") as fd, route_guard(home, switching=True):
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        state = _check(home, version)
+        prior = profile_path(home, state=state)
+        state.pop("codex_models", None)
+        auth = None
+        if local:
+            state.pop("codex_profile", None)
+        elif source is None:
+            state["codex_profile"] = "signed-out"
+        else:
+            src = source / "auth.json"
+            if src.is_symlink() or not src.is_file() or not src.stat().st_size or src.stat().st_nlink != 1:
+                raise RunError("Codex 未保存登录凭证，请重新登录")
+            key = uuid4().hex
+            folder = home / "codex" / key
+            folder.mkdir(mode=0o700)
+            src.chmod(0o600)
+            auth = folder / "auth.json"
+            state["codex_profile"] = key
+            if models:
+                state["codex_models"] = models
+        state["version"] += 1
+        try:
+            if auth:
+                cache = source / "models_cache.json"
+                if cache.is_file() and not cache.is_symlink():
+                    os.replace(cache, folder / cache.name)
+                os.replace(src, auth)
+            write(home / "connections.json", state)
+        except Exception:
+            if auth:
+                auth.unlink(missing_ok=True)
+            raise
+        # Leave previous session records alone. Never touch the CLI's own home.
+        if prior and prior.name != "signed-out":
+            (prior / "auth.json").unlink(missing_ok=True)
+
+
+def _challenge(result, method):
+    device = method == "chatgptDeviceCode"
+    url = result.get("verificationUrl" if device else "authUrl")
+    if (
+        result.get("type") != method
+        or not result.get("loginId")
+        or not isinstance(url, str)
+        or not url.isascii()
+        or not url.isprintable()
+        or "\\" in url
+        or len(url) > 8192
+        or urlsplit(url).scheme != "https"
+        or urlsplit(url).netloc != "auth.openai.com"
+    ):
+        raise RunError("Codex 未返回有效授权地址")
+    result_view = dict(status="waiting", url=url)
+    if device:
+        code = result.get("userCode")
+        if not isinstance(code, str) or not re.fullmatch("[A-Za-z0-9-]{4,32}", code):
+            raise RunError("无效的设备码")
+        result_view["code"] = code
+    return result_view
+
+
+def _models(client):
+    """Get picker metadata once at login. An unavailable list cannot invalidate OAuth."""
+    from .role_models import CODEX_EFFORTS, _name
+
+    client._deadline = min(client._deadline, time.monotonic() + 4)
+    try:
+        rows = client._rpc("model/list", dict(limit=100, includeHidden=False)).get("data")
+    except (CodexError, OSError, ValueError):
+        return {}
+    models = {}
+    for row in rows[:100] if isinstance(rows, list) else ():
+        if not isinstance(row, dict) or row.get("hidden") or not _name(row.get("model")):
+            continue
+        options = row.get("supportedReasoningEfforts")
+        if isinstance(options, list):
+            models[row["model"]] = [
+                x["reasoningEffort"]
+                for x in options
+                if isinstance(x, dict) and x.get("reasoningEffort") in CODEX_EFFORTS
+            ]
+    return models
+
+
+def _login(home, session, method, version, executable):
+    outcome = dict(status="failed", error="授权未完成，请重试或换用另一种登录方式")
+    try:
+        with tempfile.TemporaryDirectory(prefix=".login-", dir=home / "codex") as directory:
+            folder = Path(directory)
+            with Codex(folder, executable=executable, timeout=300, login_profile=folder) as client:
+                client._connect(session["cancel"])
+                early = []
+                pending = client._rpc("account/login/start", dict(type=method), early=early)
+                challenge = _challenge(pending, method)
+                with _lock:
+                    session["view"] = challenge
+                while True:
+                    event = early.pop(0) if early else client._receive()
+                    if not event or event.get("method") != "account/login/completed":
+                        continue
+                    params = event["params"]
+                    if params.get("loginId") != pending["loginId"]:
+                        continue
+                    if params.get("success") is not True:
+                        return
+                    result = client._rpc("account/read", dict(refreshToken=False))
+                    if (result.get("account") or {}).get("type") != "chatgpt":
+                        return
+                    models = _models(client)
+                    break
+            with _lock:
+                if not session["cancel"].is_set():
+                    _install(home, version, folder, models=models)
+                    outcome = dict(status="complete")
+    except CodexTimeout:
+        outcome["error"] = "授权超时，请重新登录"
+    except RunError as exc:
+        outcome["error"] = str(exc)
+    except (CodexError, OSError, KeyError, ValueError, TypeError, AttributeError):
+        pass  # Never surface URLs, account identity, tokens or server diagnostics.
+    finally:
+        with _lock:
+            if not session["cancel"].is_set():
+                session["view"] = outcome
+
+
+def account(home, data):
+    action, version = data["action"], data.get("version")
+    home = Path(home).resolve()
+    with _lock:
+        active = _pending.get(home)
+        if action in ("codex_status", "codex_cancel"):
+            if not active or data.get("ticket") != active["ticket"]:
+                raise RunError("登录已失效，请重新登录")
+            if action == "codex_cancel":
+                active["cancel"].set()
+                _pending.pop(home)
+                return dict(status="cancelled")
+            return dict(active["view"])
+        _check(home, version)
+        if active:
+            active["cancel"].set()
+            _pending.pop(home)
+        if action == "codex_login":
+            from .cli import codex_path
+
+            executable = codex_path(None)
+            method = "chatgptDeviceCode" if data.get("device") is True else "chatgpt"
+            with route_guard(home, switching=True):
+                folder = home / "codex"
+                if folder.is_symlink():
+                    raise RunError("登录目录不可用")
+                folder.mkdir(mode=0o700, exist_ok=True)
+            session = dict(ticket=uuid4().hex, cancel=threading.Event(), view=dict(status="starting"))
+            _pending[home] = session
+            threading.Thread(
+                target=_login,
+                args=(home, session, method, version, executable),
+                daemon=True,
+                name="tenon-codex-login",
+            ).start()
+            return dict(status="starting", ticket=session["ticket"])
+        _install(home, version, local=action == "codex_local")
+    return public(home)

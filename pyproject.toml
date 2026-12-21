@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tenon-lean"
+dynamic = ["version"]
+description = "Goal planning, agent orchestration and proof verification for Lean 4"
+readme = "README.md"
+requires-python = ">=3.9"
+classifiers = ["Operating System :: POSIX"]
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/Shealizon/Tenon"
+Panel = "https://github.com/Shealizon/Tenon-Panel"
+
+[project.scripts]
+tenon = "tenon_runtime.cli:main"
+
+[tool.setuptools]
+packages = ["tenon", "tenon_runtime"]
+include-package-data = false
+
+[tool.setuptools.dynamic]
+version = {attr = "tenon_runtime.version.__version__"}
+
+[tool.setuptools.package-data]
+tenon = ["Probe.lean", "ProofUse.lean.inc"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]

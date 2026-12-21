@@ -1,0 +1,610 @@
+"""Local model connections. Projects store immutable destination IDs, never secrets."""
+
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+import ctypes as ct
+import fcntl
+import ipaddress
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from tenon.store import write
+from .codex import DEFAULT_MODEL, CodexError
+from .slots import model_slot, validate_slots
+from .state import RunError, run_ids, run_path
+
+ROLES = {"owner", "manager", "prover", "doctor", "pilot", "curator"}
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+MODEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:/+-]{0,127}")
+API = re.compile(r"api:([0-9a-f]{16}):(.+)")
+PRICES = ("input_price", "cache_price", "output_price")
+GO_URL = "https://opencode.ai/inference/go/openai/v1"
+GO_CATALOG = "https://opencode.ai/inference/go/v1"
+
+
+def is_api(model):
+    return isinstance(model, str) and model.startswith("api:")
+
+
+def connection_id(model):
+    if not is_api(model):
+        return "codex"
+    match = API.fullmatch(model)
+    if not match:
+        raise RunError("模型连接标识无效")
+    return match[1]
+
+
+def active_id(home):
+    return connection_id(_read(home)["defaults"].get("model")) if home else "codex"
+
+
+def compatible(active, model, roles=None):
+    # A missing project default means legacy Codex. Null role overrides inherit it.
+    return connection_id(model) == active and all(
+        connection_id(m) == active for m in (roles or {}).values() if m
+    )
+
+
+def require_active(home, model, roles=None, *, ready=False):
+    state = _read(home) if home else None
+    active = connection_id(state["defaults"].get("model")) if state else "codex"
+    if not compatible(active, model, roles):
+        raise RunError("项目或会话使用了其他模型连接。请切回原连接，或在项目设置确认切换后再继续。")
+    if ready and active == "codex":
+        from .codex import checked_profile
+
+        try:
+            checked_profile(home, state=state)
+        except CodexError:
+            raise RunError("请在设置中登录 Codex") from None
+
+
+@contextmanager
+def route_guard(home, *, switching=False):
+    """Pin the destination for a request, independently of key and price edits.
+
+    No lock contention between normal turns. A switch must also respect
+    projects launched by an older supervisor that only owns owner.lock.
+    """
+    home = Path(home)
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (home / ".model-route.lock").open("ab") as fd:
+        if switching:
+            from .monitor_data import _alive
+
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RunError("模型正在使用中，请稍后切换连接") from None
+            if any(_alive(run_path(home, key)) for key in run_ids(home)):
+                raise RunError("有项目正在运行，请暂停后再切换连接或账号")
+        else:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+        yield
+
+
+def validate_url(url):
+    if (
+        not isinstance(url, str)
+        or len(url) > 512
+        or not url.isascii()
+        or re.search(r"[\s\\@?#%\x00-\x1f\x7f]", url)
+    ):
+        raise RunError("请填写完整 API 地址，不含凭据、参数或片段")
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        if not host or not parts.netloc or parts.port == 0:
+            raise ValueError()
+        try:
+            loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = host == "localhost"
+        if parts.scheme != "https" and not (loopback and parts.scheme == "http"):
+            raise RunError("仅本机回环地址可使用 HTTP，其他连接请使用 HTTPS")
+        if not re.fullmatch(r"[a-zA-Z0-9./_~-]*", parts.path) or ".." in parts.path.split("/"):
+            raise ValueError()
+    except ValueError:
+        raise RunError("API 地址无效") from None
+    return url.rstrip("/")
+
+
+def _vault(ref, op, key=None):
+    """No secrets in argv, inherited environments, project files or events."""
+    if not re.fullmatch("[0-9a-f]{32}", ref):
+        raise RunError("凭据引用无效")
+    try:
+        if sys.platform != "darwin":
+            cmd = ["secret-tool", {"set": "store", "get": "lookup", "delete": "clear"}[op]]
+            if op == "set":
+                cmd.append("--label=Tenon API")
+            p = subprocess.run(
+                cmd + ["application", "tenon", "connection", ref],
+                input=key,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=True,
+            )
+            return p.stdout.strip()
+        # Pass byte buffers directly to Security.framework, including on rotation.
+        lib = ct.CDLL("/System/Library/Frameworks/Security.framework/Security")
+        service, account = b"Tenon API", ref.encode()
+        args = (None, len(service), service, len(account), account)
+        if op == "set":
+            data = key.encode()
+            if not lib.SecKeychainAddGenericPassword(*args, len(data), data, None):
+                return
+        else:
+            length, ptr, item = ct.c_uint32(), ct.c_void_p(), ct.c_void_p()
+            status = lib.SecKeychainFindGenericPassword(
+                *args, ct.byref(length), ct.byref(ptr), ct.byref(item)
+            )
+            if op == "delete" and status == -25300:
+                return  # Already removed.
+            if status == 0:
+                try:
+                    if op == "get":
+                        return ct.string_at(ptr, length.value).decode()
+                    if not lib.SecKeychainItemDelete(item):
+                        return
+                finally:
+                    lib.SecKeychainItemFreeContent(None, ptr)
+                    ct.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation").CFRelease(
+                        item
+                    )
+    except (OSError, AttributeError, ValueError, subprocess.SubprocessError):
+        pass
+    raise RunError("无法访问系统钥匙串，请解锁后重试")
+
+
+def _read(home):
+    path = Path(home) / "connections.json"
+    if path.is_symlink():
+        raise RunError("模型连接文件无效")
+    if not path.exists():
+        return dict(version=0, connections=[], defaults={})
+    try:
+        state = json.loads(path.read_text())
+        if (
+            not isinstance(state.get("connections"), list)
+            or type(state.get("version")) is not int
+            or (
+                "codex_profile" in state
+                and (
+                    not isinstance(state["codex_profile"], str)
+                    or not re.fullmatch("[0-9a-f]{32}|signed-out", state["codex_profile"])
+                )
+            )
+            or not isinstance(state.get("defaults"), dict)
+            or any(not isinstance(state["defaults"].get(k, {}), dict) for k in ("roles", "efforts"))
+            or any(
+                not isinstance(c, dict)
+                or not {"id", "name", "models", "provider", "base_url", "limit"} <= c.keys()
+                or not isinstance(c["models"], list)
+                or any(not isinstance(m, dict) or not isinstance(m.get("model"), str) for m in c["models"])
+                for c in state["connections"]
+            )
+        ):
+            raise ValueError()
+        return state
+    except (ValueError, OSError, AttributeError):
+        raise RunError("无法读取本机模型连接") from None
+
+
+def defaults(home, *, version=None, state=None):
+    if state is None:
+        state = _read(home)
+    if version is not None and (type(version) is not int or version != state["version"]):
+        raise RunError("模型设置已更新，请重新确认委托")
+    value = state["defaults"]
+    return dict(
+        version=state["version"],
+        model=value.get("model") or DEFAULT_MODEL,
+        roles=value.get("roles", {}),
+        efforts=value.get("efforts", {}),
+    )
+
+
+def catalog(home, *, active=None, state=None):
+    if not home or active == "codex":
+        return {}
+    if state is None:
+        state = _read(home)
+    return {
+        f"api:{c['id']}:{m['model']}": dict(name=c["name"], base_url=c["base_url"], **m)
+        for c in state["connections"]
+        if active is None or c["id"] == active
+        for m in c["models"]
+    }
+
+
+# Freeze non-secret terms (including token limits and prices) for exactly one RPC.
+_ADMITTED = ContextVar("tenon_connection", default=None)
+
+
+def resolve(home, model):
+    current = _ADMITTED.get()
+    if current and current[:2] == (home, model):
+        return current[2]
+    match = API.fullmatch(model or "")
+    if match:
+        for c in _read(home)["connections"]:
+            if c["id"] == match[1]:
+                for m in c["models"]:
+                    if m["model"] == match[2]:
+                        return {**c, **m}
+    raise RunError("所选模型连接不可用，请检查设置或重新选择模型")
+
+
+def secret(home, config):
+    return _vault(config["key_id"], "get") if config.get("key_id") else ""
+
+
+def client(cwd, *, home, model, **kwargs):
+    from .api_client import ApiClient
+
+    return ApiClient(cwd, home=home, model=model, **kwargs)
+
+
+def effort(home, model, value):
+    if value in (None, "auto", ""):
+        return None
+    if is_api(model):
+        supported = resolve(home, model).get("efforts", [])
+    else:
+        from .role_models import codex_options
+
+        supported = codex_options(home)[1].get(model, EFFORTS)
+    if value not in supported:
+        raise RunError("模型不支持所选思考强度")
+    return value
+
+
+@contextmanager
+def connection_slot(home, model, cancelled=None, *, roles=None):
+    with route_guard(home):
+        require_active(home, model, roles, ready=True)
+        if not is_api(model):
+            yield None
+            return
+        c = resolve(home, model)
+        folder = Path(home) / "connections" / c["id"]
+        with model_slot(folder, "api", limit=lambda: resolve(home, model)["limit"], cancelled=cancelled):
+            c = resolve(home, model)
+            token = _ADMITTED.set((home, model, c))
+            try:
+                yield c
+            finally:
+                _ADMITTED.reset(token)
+
+
+def reserve_cents(config):
+    """Upper bound for one call given the configured context and output limits."""
+    if not {"input_price", "output_price", "context_window", "max_tokens"} <= config.keys():
+        return None
+    return (
+        max(config["input_price"], config.get("cache_price", 0)) * config["context_window"]
+        + config["output_price"] * config["max_tokens"]
+    ) / 10000
+
+
+def cost_cents(config, usage_event):
+    """CNY fen. Cache tokens are part of input, reasoning tokens part of output."""
+    a, b, cached = (usage_event.get(k) for k in ("input_last", "output_last", "cached_last"))
+    ip, cp, op = (config.get(k) for k in PRICES)
+    if None in (ip, op, a, b) or min(a, b) < 0:
+        return None
+    if cp is not None and cp != ip and cached is None:
+        return None
+    cached = cached or 0
+    if not 0 <= cached <= a:
+        return None
+    return ((a - cached) * ip + cached * (cp if cp is not None else ip) + b * op) / 10000
+
+
+def _model(data):
+    if isinstance(data, str):
+        data = dict(model=data)
+    if not isinstance(data, dict) or not isinstance(data.get("model"), str):
+        raise RunError("请填写模型 ID")
+    name = data["model"]
+    if not MODEL.fullmatch(name) or name.lower().startswith(("sk-", "bearer")) or ".." in name:
+        raise RunError("模型 ID 无效")
+    efforts = data.get("efforts", [])
+    if not isinstance(efforts, list) or any(e not in EFFORTS for e in efforts):
+        raise RunError("思考强度无效")
+    item = dict(
+        model=name,
+        efforts=list(dict.fromkeys(efforts)),
+        format=data.get("format", "json"),
+        images=data.get("images") is True,
+    )
+    if item["format"] not in ("json", "schema", "text"):
+        raise RunError("响应格式无效")
+    for k in ("context_window", "max_tokens", *PRICES):
+        n = data.get(k)
+        if n is None or n == "":
+            continue
+        if (
+            type(n) not in (float, int)
+            or not 0 <= n <= 100000000
+            or (k not in PRICES and (type(n) is not int or n < 1))
+        ):
+            raise RunError("请检查上下文、输出上限和价格")
+        item[k] = n
+    if item.get("max_tokens", 0) > item.get("context_window", 100000000):
+        raise RunError("输出上限不能超过上下文窗口")
+    return item
+
+
+def _connection(data, rows):
+    if not isinstance(data, dict):
+        raise RunError("连接格式错误")
+    name, provider = data.get("name"), data.get("provider")
+    if not isinstance(name, str) or not name.strip() or len(name) > 64 or not name.isprintable():
+        raise RunError("请输入连接名称")
+    url = validate_url(data.get("base_url"))
+    if provider not in ("openai", "deepseek", "opencode-go"):
+        raise RunError("请选择接口类型")
+    if provider == "opencode-go" and url != GO_URL:
+        raise RunError("OpenCode Go 仅支持官方订阅地址")
+    if provider == "deepseek" and url not in ("https://api.deepseek.com", "https://api.deepseek.com/v1"):
+        raise RunError("第三方地址请选择自定义连接")
+    prior = next((c for c in rows if c["id"] == data.get("id")), {})
+    if data.get("id") and (not prior or prior["base_url"] != url or prior["provider"] != provider):
+        raise RunError("更换接口地址或协议请新建连接，并重新授权项目")
+    models = data.get("models", [])
+    if not isinstance(models, list) or len(models) > 256:
+        raise RunError("模型列表无效")
+    items = [_model(m) for m in models]
+    if len({m["model"] for m in items}) != len(items):
+        raise RunError("请删除重复的模型 ID")
+    c = dict(
+        id=prior.get("id") or uuid4().hex[:16],
+        name=name.strip(),
+        provider=provider,
+        base_url=url,
+        models=items,
+        limit=validate_slots("max_agents", data.get("limit", 4)),
+        stream=data.get("stream", True) is not False,
+        key_id=prior.get("key_id"),
+    )
+    key = data.get("key") or ""
+    if not isinstance(key, str) or (key and not re.fullmatch("[!-~]{1,4096}", key)):
+        raise RunError("API Key 格式无效")
+    for field in [name, url, *(m["model"] for m in items)]:
+        if (len(key) >= 6 and key in field) or re.search(r"(?i)\b(?:sk-|bearer )[-a-z0-9_]{6,}", field):
+            raise RunError("请仅在 API Key 字段填写凭据")
+    if not key and not c["key_id"] and urlsplit(url).hostname not in ("localhost", "127.0.0.1", "::1"):
+        raise RunError("请填写 API Key")
+    return c, key
+
+
+def public(home):
+    from .codex import checked_profile
+    from .role_models import codex_options
+
+    state = _read(home)
+    active = connection_id(state["defaults"].get("model"))
+    try:
+        login = "managed" if checked_profile(home, state=state) else "local"
+    except CodexError:
+        login = "signed-out"
+    native, levels = codex_options(home, state)
+    choices = native if active == "codex" else list(catalog(home, active=active, state=state))
+    return dict(
+        version=state["version"],
+        active=active,
+        codex_login=login,
+        codex_efforts=levels,
+        choices=choices,
+        codex_choices=native,
+        defaults=defaults(home, state=state),
+        connections=[
+            dict({k: v for k, v in c.items() if k != "key_id"}, has_key=bool(c.get("key_id")))
+            for c in state["connections"]
+        ],
+    )
+
+
+def _probe(home, c, key, paid):
+    from .api_client import get_json, probe
+
+    key = key or secret(home, c)
+    if paid:
+        if not c["models"]:
+            raise RunError("请选择一个测试模型")
+        return probe(home, {**c, **c["models"][0]}, key)
+    go = c["provider"] == "opencode-go"
+    rows = get_json(dict(c, base_url=GO_CATALOG) if go else c, key).get("data")
+    if not isinstance(rows, list):
+        raise RunError("未识别模型列表，可手动填写模型 ID")
+    models = []
+    for row in rows[:256]:
+        if not isinstance(row, dict):
+            continue
+        if go:
+            if (
+                row.get("type") != "chat"
+                or not isinstance(row.get("api"), dict)
+                or "chat-completions" not in row["api"]
+            ):
+                continue
+            # Only capabilities, never accept a destination or rate from discovery.
+            limits = row.get("limit") or {}
+            context, output = limits.get("context"), limits.get("output")
+            # Go can advertise the whole window as an output ceiling. The
+            # configured generation budget is reserved before loading history.
+            if type(context) is int and type(output) is int:
+                output = min(output, context // 2)
+            reasoning = (row.get("capabilities") or {}).get("reasoning") or {}
+            row = dict(
+                id=row.get("id"),
+                context_window=context,
+                max_output_tokens=output,
+                input_modalities=(row.get("modalities") or {}).get("input"),
+                reasoning_efforts=reasoning.get("effort") if isinstance(reasoning, dict) else None,
+            )
+        effort_info = row.get("effort")
+        levels = (
+            effort_info.get("supported_levels")
+            if isinstance(effort_info, dict)
+            else row.get("reasoning_efforts")
+        )
+        item = dict(
+            model=row.get("id"),
+            images="image" in (row.get("input_modalities") or []),
+            efforts=[x for x in (levels or []) if x in EFFORTS],
+            context_window=row.get("context_window"),
+            max_tokens=row.get("max_output_tokens"),
+        )
+        try:
+            models.append(_model(item))
+        except RunError:
+            continue
+    if not models:
+        raise RunError("未发现可用模型，可手动填写模型 ID")
+    return dict(ok=True, models=models)
+
+
+def dispatch(home, data):
+    """Only the local interactive monitor can write this file. Never echo a key."""
+    home = Path(home)
+    action = data.get("action")
+    if action == "list":
+        return public(home)
+    if action in ("codex_login", "codex_status", "codex_cancel", "codex_logout", "codex_local"):
+        from .codex_login import account
+
+        return account(home, data)
+    if action in ("test", "probe"):
+        c, key = _connection(data.get("connection"), _read(home)["connections"])
+        try:
+            return _probe(home, c, key, action == "probe")
+        except (CodexError, ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
+            if getattr(exc, "category", None) == "authentication":
+                raise RunError("鉴权失败，请检查 API Key") from None
+            raise RunError("模型测试失败，请检查地址、密钥和模型设置") from None
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (home / ".connections.lock").open("ab") as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        state = _read(home)
+        if data.get("version") != state["version"] or type(data["version"]) is not int:
+            raise RunError("模型连接已更新，请重新打开设置")
+        rows = state["connections"]
+        retire = added = None
+        switching = False
+        if action == "defaults":
+            value = data.get("defaults")
+            if not isinstance(value, dict):
+                raise RunError("默认模型设置无效")
+            roles, efforts = value.get("roles", {}), value.get("efforts", {})
+            if any(not isinstance(x, dict) or x.keys() - ROLES for x in (roles, efforts)):
+                raise RunError("角色无效")
+            model = value.get("model") or DEFAULT_MODEL
+            from .role_models import codex_options
+
+            if not isinstance(model, str) or any(
+                v is not None and not isinstance(v, str) for v in roles.values()
+            ):
+                raise RunError("请选择可用模型")
+            target = connection_id(model)
+            allowed = (
+                codex_options(home, state)[0]
+                if target == "codex"
+                else catalog(home, active=target, state=state)
+            )
+            if model not in allowed or any(v and v not in allowed for v in roles.values()):
+                raise RunError("所有角色须使用同一个连接中的可用模型")
+            switching = target != connection_id(state["defaults"].get("model"))
+            state["defaults"] = dict(
+                model=model,
+                roles={k: v for k, v in roles.items() if v},
+                efforts={
+                    k: effort(home, roles.get(k) or model, v) for k, v in efforts.items() if v and v != "auto"
+                },
+            )
+        elif action in ("save", "delete"):
+            if action == "save":
+                c, key = _connection(data.get("connection"), rows)
+                if not c["models"]:
+                    raise RunError("请添加至少一个模型")
+                ident = c["id"]
+            else:
+                ident = data.get("id")
+            prior = next((x for x in rows if x["id"] == ident), None)
+            if prior is None and action == "delete":
+                raise RunError("连接不存在")
+            default = defaults(home, state=state)
+            for route in [default["model"], *default["roles"].values()]:
+                if route.startswith(f"api:{ident}:") and (
+                    action == "delete" or not any(route == f"api:{ident}:" + m["model"] for m in c["models"])
+                ):
+                    raise RunError("请先更改正在使用此连接的默认模型")
+            for role, level in default["efforts"].items():
+                target = default["roles"].get(role, default["model"])
+                if target.startswith(f"api:{ident}:") and level not in next(
+                    m["efforts"] for m in c["models"] if target == f"api:{ident}:" + m["model"]
+                ):
+                    raise RunError("请先调整使用此模型的默认思考强度")
+            if action == "delete":
+                retire = prior.get("key_id")
+                rows.remove(prior)
+            else:
+                if key:
+                    retire = c["key_id"]
+                    added = c["key_id"] = uuid4().hex
+                    _vault(added, "set", key)
+                if prior:
+                    rows[rows.index(prior)] = c
+                else:
+                    rows.append(c)
+        else:
+            raise RunError("不支持的连接操作")
+        state["version"] += 1
+        try:
+            with route_guard(home, switching=True) if switching else nullcontext():
+                write(home / "connections.json", state)
+        except Exception:
+            if added:
+                _vault(added, "delete")
+            raise
+        if retire:
+            _vault(retire, "delete")
+    return public(home)
+
+
+def domains(home, model, roles):
+    require_active(home, model, roles)
+    routes = {roles.get(k) or model for k in ROLES - {"pilot"}}
+    return sorted({urlsplit(resolve(home, route)["base_url"]).netloc for route in routes if is_api(route)})
+
+
+def for_project(default, changes=None, *, home=None, efforts=None):
+    roles = {**default["roles"], **(changes or {})}
+    levels = {
+        k: v
+        for k, v in default["efforts"].items()
+        if k != "pilot" and roles.get(k) == default["roles"].get(k)
+    }
+    if efforts is not None:
+        if not isinstance(efforts, dict) or efforts.keys() - (ROLES - {"pilot"}):
+            raise RunError("请选择有效的角色和思考强度")
+        for role, requested in efforts.items():
+            level = effort(home, roles.get(role) or default["model"], requested)
+            if level:
+                levels[role] = level
+            else:
+                levels.pop(role, None)
+    return dict(role_models={k: m for k, m in roles.items() if m and k != "pilot"}, role_efforts=levels)
+
+
+def api_only(model, roles):
+    return all(is_api(roles.get(k) or model) for k in ("owner", "manager", "prover", "doctor"))

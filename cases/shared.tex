@@ -1,0 +1,20 @@
+\documentclass{article}
+\usepackage{amsthm}
+\newtheorem{lemma}{Lemma}
+\newtheorem{theorem}{Theorem}
+\begin{document}
+\section{A common implication}
+Let $P,Q,R$ be arbitrary propositions.
+\begin{lemma}\label{lem:common}
+$P \land Q \to Q \land P$.
+\end{lemma}
+
+The two theorems below have Lemma~\ref{lem:common} as their shared prerequisite.
+\begin{theorem}\label{thm:first}
+$(P \land Q) \land R \to (Q \land P) \land R$.
+\end{theorem}
+
+\begin{theorem}\label{thm:second}
+$(P \land Q) \lor R \to (Q \land P) \lor R$.
+\end{theorem}
+\end{document}
