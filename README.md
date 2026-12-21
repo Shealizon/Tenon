@@ -2,7 +2,7 @@
 
 **Tenon 是一个多 Agent 协作的 Lean 4 证明框架。** 它把从单条定理到整篇论文的证明组织成有向无环图（DAG）。多个 Agent 沿不同分支并行工作，共享已证引理。调度器分别安排模型请求和 Lean 核验，根据依赖、负载和预算决定下一步。
 
-[项目总览](https://github.com/users/Shealizon/projects/1) · [安装向导](https://github.com/Shealizon/Tenon-Skill) · [交互面板](https://github.com/Shealizon/Tenon-Panel) · [对比实验](docs/benchmarks/) · [CLI](docs/CLI.md) · [Agent API](docs/API.md)
+[仓库合集](https://github.com/stars/Shealizon/lists/tenon) · [安装向导](https://github.com/Shealizon/Tenon-Skill) · [交互面板](https://github.com/Shealizon/Tenon-Panel) · [对比实验](docs/benchmarks/) · [CLI](docs/CLI.md) · [Agent API](docs/API.md)
 
 ## 从一个问题开始
 
@@ -61,7 +61,7 @@ flowchart TD
 
 ## 数学项目
 
-**三维挂谷猜想。** 完整 Lean 证明源码正在独立整理。发布后将在此链接工程和复验说明。
+**三维挂谷猜想。** 这次运行从选定论文、确认委托开始，经管族估计与覆盖论证，最终核验七项结论。可以[从第一次提问开始回放](https://shealizon.github.io/Tenon-Panel/examples/kakeya/?panel=intro)，或直接查看[辅助命题被反驳后如何调整路线](https://github.com/Shealizon/Tenon-Panel/tree/main/examples/kakeya)。[Kakeya-Lean](https://github.com/Shealizon/Kakeya-Lean) 是可独立构建的 Lean 工程，提供完整证明、调用示例和公理检查。
 
 ## 运行本地示例
 
