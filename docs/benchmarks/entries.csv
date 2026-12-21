@@ -1,0 +1,34 @@
+entry,name,tier,scope,url
+tenon,Tenon,控制器,主程序 fast / auto，单证明者,../../README.md
+humanfia,Humanfia Recursive,单节点,递归 Runtime、自然语言复核、工作树与合并，替换内部角色及比较器,https://github.com/humanfia/recursive-lean-prover-flow/tree/0631b189ea4137f93b7e597f03d2bee36bb7f22a
+ensemble,Ensemble Mini,证明循环,原生 Mini 证明和修复，关闭跨题检索，适配 Lean 4.35,https://github.com/graviterra/ensemble-prover/tree/778106baee36a04d6fdc5b86fccf006a41687cbd
+quickmaths,QuickMaths,组件诊断,单路证明指令、预算账本、反馈分类与停止逻辑，无 Claude 集群,https://github.com/genproof/QuickMaths/tree/c2dbb59e13b3cce451b86e600345361b34e8c5ba
+autoform,Meta AutoformBot,单节点,就绪清单、上下文、证明与复核，未启用远端协作,https://github.com/facebookresearch/autoform-bot/tree/380e8b76b8fe25d221ec5f99cba626705c1cc175
+eureka,Eureka,组件诊断,官方工作流指令与战术探针，未运行 Linux 控制器,https://github.com/by-eureka/eureka/tree/1f93c28b45e0f1d4c169b9847c28ef29ff790a82
+proofmesh,ProofMesh,组件诊断,本地主控加上游 Verifier，未运行分布式调度,https://github.com/ProofMesh-org/ProofMesh/tree/555b1d00f5d0c885f3b1423790936026bfc15de1
+mini-lean,mini-Lean-agent,证明循环,Bash 和原生循环，独立 Lean 替代 Linux Comparator,https://github.com/TomasOrtega/mini-lean-agent/tree/7911810e626cff81c0de4cbea697110623e6c010
+near,NEAR AI,证明循环,原生 Agent 与工具循环，替换 Bash、终审与题面,https://github.com/nearai/putnambench-deepseek/tree/bedec8e43507a398d873f42a2d33b1f543cee50a
+hoa,Humanfia HOA,单节点,原生 run_job，替换执行者和复核，不含 AXLE,https://github.com/humanfia/hoa/tree/656bcc41242d2048f7427cefd064db1476a81485
+proof-finder,Nous Proof Finder,单节点,SQLite 账本、轮次指令与 submit_lemma,https://github.com/NousResearch/proof-finder/tree/05d96d33b045a668c5a8644f8f550a940fb91f57
+constellation,Lean Constellation,单节点,声明图、执行及复核状态，不含跨库调度,https://github.com/iiis-lean/lean-constellation/tree/470fceed0243a71b77ca8e5c857e735d175c8eef
+formalization,LEAN-formalization-loop,单节点,原生规划、执行与复核派发，替换 CLI,https://github.com/hregahego/LEAN-formalization-loop/tree/6a25b9c83446eb0ddc8f9a6d7357a2114b36eff7
+leap,LEAP-CLI,单节点,固定两阶段调用，原生建图派工与组装,https://github.com/billkunghappy/LEAP-CLI/tree/afc016d23579d8236050a157fe6cac8f17b13096
+hilbert,Apple Hilbert,证明循环,HILBERTWorker 同模型尝试与递归回退，本地 Lean,https://github.com/apple-aiml-research/ml-hilbert/tree/86360f90260613d21e08a001c83971a1998a5b5e
+ax,AxProverBase,证明循环,原生提案、LeanInteract、复核与记忆,https://github.com/Axiomatic-AI/ax-prover-base/tree/b32351bece93fef1068efa88dcee13c713689330
+leanimum,CMU Leanimum,证明循环,原生 Bash 循环与本地环境,https://github.com/cmu-l3/Leanimum-agent/tree/d12ddf31cfc9beb714fdf8e035aa051ea48a4617
+copra,COPRA,证明循环,SimpleLean4Runner、DFS、战术解析与本地 Lean,https://github.com/trishullab/copra/tree/a18abf07f8c47dbf8e8f94a8a08d4d65ba6e2efa
+dap,Discover and Prove,证明循环,仅测给定目标后的原生证明流程,https://github.com/liuchengwucn/discover-and-prove/tree/6dd99de41d837426f67967cea5b667143414afc9
+openproof,OpenProof,组件诊断,Rust 战术请求和候选过滤，宿主管理搜索，未运行完整 CLI,https://github.com/mxthematic/openproof/tree/d49b7e3223962f806aeabf330f6717b3ecdc914b
+autolean,AutoLean,证明循环,固定命题后的原生编译修复，单次采样,https://github.com/T3S1AMAX/autolean/tree/eef6242eb148dec20ffb9f592aaa76a967b01079
+numina,Numina-Lean-Agent,单节点,单文件原生任务提示、一次编辑与终检,https://github.com/project-numina/numina-lean-agent/tree/1c9af8a52e715f22fede766425ba3d3b95526132
+merlean,MerLean,单节点,离线计划、编译修复与同步，未跑完整 Heavy,https://github.com/MerLeanProver/MerLean/tree/4d9c24a72d988e57867d67cd825bd4b0299780c7
+theoremos,TheoremOS,组件诊断,单证明者交接与声明校验，未启用 Linux 团队,https://github.com/HuggingMath/theorem-os-harness/tree/722038d044062bc514bfb99f3d803c75a2f23e23
+repoprover,Meta RepoProver,单节点,ContributorAgent PROVE 原生工具循环,https://github.com/facebookresearch/repoprover/tree/386adba3df572cb71df534add2c764e071898a2e
+marathon,LeanMarathon,单节点,单节点工作流与分类，替换集群和远端发布,https://github.com/YuanheZ/LeanMarathon/tree/e2febe2ce717ef5d8410909683f6f5b301bda4c2
+unsorry,unsorry,单节点,原生工具循环和全文回退，关闭 Git 协作,https://github.com/agenticsnz/unsorry/tree/46aef4b59ed68d83ee726218332666b70999f208
+choir,Choir,组件诊断,上游投稿约束和差异检查，宿主驱动,https://github.com/Weber-GeoML/Choir/tree/75bc39e40c55542d445653356778c21ada4a66ff
+horizon,Archon Horizon,单节点,执行者指令、构建控制与持久日志，单机模式,https://github.com/frenzymath/Archon-Horizon/tree/50989563c6577356cd6fd5c916270d8a031fc2fb
+archon,Archon,单节点,单轮规划，最多三次正文尝试和复核,https://github.com/frenzymath/Archon/tree/3fe2618870808d8c20912ab8b5aff80af275a1de
+leanflow,EPFL LeanFlow,控制器,Standard 单证明者与原生 Codex,https://github.com/epfl-lara/LeanFlow/tree/9a2b6b47ac0b54c2478088a4f6bfb44130f1d650
+goedel,Goedel-Architect,证明循环,原生蓝图、子证明与组装，改用本地冷启动 Lean,https://github.com/goedelarchitect/goedel-architect/tree/300d69e97c91a2a498091c898e736af69f391960
+openprover,OpenProver,证明循环,原生自主规划、工具执行与复核，单执行者,https://github.com/Kripner/openprover/tree/e200251b34349ab6c34548d30319abde86cb6bc6
