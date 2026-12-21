@@ -61,7 +61,7 @@ flowchart TD
 
 ## 数学项目
 
-**三维挂谷猜想。** 这次运行从选定论文、确认委托开始，经管族估计与覆盖论证，最终核验七项结论。可以[从第一次提问开始回放](https://shealizon.github.io/Tenon-Panel/examples/kakeya/?panel=intro)，或直接查看[辅助命题被反驳后如何调整路线](https://github.com/Shealizon/Tenon-Panel/tree/main/examples/kakeya)。[Kakeya-Lean](https://github.com/Shealizon/Kakeya-Lean) 是可独立构建的 Lean 工程，提供完整证明、调用示例和公理检查。
+**三维挂谷猜想。** 这次运行从选定论文、确认委托开始，经管族估计与覆盖论证，最终核验七项结论。可以[从第一次提问开始回放](https://shealizon.github.io/Tenon-Panel/examples/kakeya/?opening=home&play=1)，或直接查看[辅助命题被反驳后如何调整路线](https://github.com/Shealizon/Tenon-Panel/tree/main/examples/kakeya)。[Kakeya-Lean](https://github.com/Shealizon/Kakeya-Lean) 是可独立构建的 Lean 工程，提供完整证明、调用示例和公理检查。
 
 ## 运行本地示例
 
