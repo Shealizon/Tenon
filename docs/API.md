@@ -119,6 +119,7 @@ printf '%s\n' '{"task":"zero"}' | tenon call plan.show --run "$id" --input - --j
 ```python
 from tenon_runtime import Session
 
+
 def inspect_task(run_id, goal, since=""):
     with Session.open(run_id, task=goal) as session:
         tools = {t["name"]: t for t in session.tools()}

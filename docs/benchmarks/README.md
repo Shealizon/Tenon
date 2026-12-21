@@ -1,121 +1,154 @@
-# Tenon 证明效率与调度实验
+# Tenon benchmarks
 
-[逐次结果](results.csv) · [32 个外部项目的版本与接入方式](entries.csv) · [并发试验](slots.csv) · [统计脚本](summarize.py)
+[简体中文](README.zh-CN.md)
 
-本组实验分别测量给定 Lean 声明后的求证效率、多文件工程的交付能力和调度策略的影响。每次使用新工作区。单定理组固定声明和假设，工程组还固定指定依赖。多次运行同一道题用于观察波动。
+[473 runs](results.csv) · [Versions and integration details for 32 other projects](entries.csv) · [CPU time and output tokens](resources.csv) · [8 concurrency trials](slots.csv) · [Reproduce the results](#reproduce-the-results)
 
-## 同模型配对
+**Tenon finished faster and used fewer tokens in each of the 45 pairs where both systems delivered a proof within budget.** On projects with shared lemmas, waiting for the root’s direct dependencies raised the number of fully verified graphs from 0/12 to 12/12.
 
-每轮用 4 道列表题，从反转拼接、映射累加、分区守恒到带状态的分段合并。每道题在 3 个模型上各运行 3 次，同题、同模型、同重复编号为一对。两轮各自重新运行 Tenon。模型为 GPT-6.3 Astra、GPT-6.2 Sol 的 medium 档和 Kimi K3.1 Pro 的 high 档。
+Use the [paired comparisons](#paired-comparisons) to estimate the time and tokens needed for a single theorem. For larger projects, compare [batch sizes](#multi-file-projects) and [scheduling strategies](#scheduling). Each run started in a fresh workspace with fixed statements and hypotheses. The project tests also specified which lemmas each proof had to use.
 
-| 对照 | 预算内交付，Tenon / 对照 | 独立核验通过，Tenon / 对照 | 共同交付 |
+## Paired comparisons
+
+We ran Tenon separately against Archon and LeanFlow. Each comparison covered four list theorems, three models and three repetitions per combination. A pair shares the same theorem, model and repetition number. We used medium reasoning effort for GPT-6.3 Astra and GPT-6.2 Sol and high effort for Kimi K3.1 Pro.
+
+| Comparison | Within budget, Tenon / other | Passed independent checks, Tenon / other | Both within budget |
 | --- | ---: | ---: | ---: |
-| [Archon 0.3.3](https://github.com/frenzymath/Archon/tree/3fe2618870808d8c20912ab8b5aff80af275a1de) | 33/36 · 27/36 | 34/36 · 27/36 | 27 对 |
-| [LeanFlow 0.3.0](https://github.com/epfl-lara/LeanFlow/tree/9a2b6b47ac0b54c2478088a4f6bfb44130f1d650) | 34/36 · 18/36 | 35/36 · 30/36 | 18 对 |
+| [Archon 0.3.3](https://github.com/frenzymath/Archon/tree/3fe2618870808d8c20912ab8b5aff80af275a1de) | 33/36 · 27/36 | 34/36 · 27/36 | 27 |
+| [LeanFlow 0.3.0](https://github.com/epfl-lara/LeanFlow/tree/9a2b6b47ac0b54c2478088a4f6bfb44130f1d650) | 34/36 · 18/36 | 35/36 · 30/36 | 18 |
 
-交付率包含全部尝试。下表只比较双方都在预算内交付的配对，累计框架时间包含各自的内部核验，独立复核另计。
+Delivery rates count every attempt. The [time and token comparison](paired.svg) covers only pairs where both systems passed within budget. Elapsed time includes the framework’s own checks. We timed independent verification separately.
 
-| 配对组 | 入口 | 框架秒数 | 模型调用 | 含缓存 Token | 扣除缓存读取 | 峰值 RSS，MiB |
+| Pairs | System | Elapsed (s) | Model calls | Total tokens | Tokens excluding cache reads | Peak RSS (MiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 27 对 | Tenon | 602.99 | 37 | 251,733 | 150,132 | 1,436.88 |
+| 27 | Tenon | 602.99 | 37 | 251,733 | 150,132 | 1,436.88 |
 | | Archon | 1,093.35 | 83 | 1,065,438 | 871,134 | 529.94 |
-| 18 对 | Tenon | 358.68 | 24 | 148,436 | 102,290 | 1,423.78 |
+| 18 | Tenon | 358.68 | 24 | 148,436 | 102,290 | 1,423.78 |
 | | LeanFlow | 1,571.43 | 175 | 2,263,026 | 281,022 | 4,882.05 |
 
-- **Archon 组**的 27 对中，Tenon 累计框架时间少 44.85%，含缓存 Token 少 76.37%，峰值 RSS 为对照的 2.71 倍。Tenon 用一个证明者直接试证固定声明，Archon 单轮执行规划、最多三次正文尝试和复核。
-- **LeanFlow 组**的 18 对中，Tenon 累计框架时间少 77.18%，含缓存 Token 少 93.44%，扣除缓存读取后少 63.60%。LeanFlow 用 Standard 模式与一个证明者。Sol 的 12 对中，双方各有 12 份正确答卷，LeanFlow 有 11 份超过含缓存 Token 上限。
-- **超限的正确答卷**会保留独立通过记录。Archon 组中，Tenon 有一次用 Kimi 完成分段合并证明，用量为 204,693 Token，超出上限 4,693。此次计入预算失败。
+- **Archon.** Across 27 pairs, Tenon used 44.85% less time and 76.37% fewer tokens. Its peak RSS was 2.71 times Archon’s. Tenon assigned one prover to the given statement. Archon ran one cycle of planning, up to three proof attempts and review.
+- **LeanFlow.** Across 18 pairs, Tenon used 77.18% less time and 93.44% fewer tokens. Excluding cache reads, the token difference was 63.60%. LeanFlow ran in Standard mode with one prover. Both systems produced correct proofs on all 12 Sol runs, but 11 LeanFlow runs exceeded the token limit when cache reads counted.
+- **Correct proofs over budget.** In the Archon comparison, Tenon solved the stateful list problem with Kimi in 204,693 tokens. That proof passed independent verification but exceeded the budget by 4,693 tokens.
 
-## 中型与大型单定理
+### What one theorem costs
 
-统一使用 GPT-6.3 Astra medium。中型组包括列表折叠、指数下界和唯一原像三题，各一轮。33 个入口覆盖 2 个控制器、11 个证明循环、14 个单节点流程和 6 项组件诊断。**99 次运行通过 94 次，28 个入口三题全过**。组件诊断只测试指定部件。
+The [resource table](../../README.md) covers all 24 Tenon runs with GPT-6.3 Astra in these two comparisons. We used four list theorems written for these experiments using only Lean’s `Init` library. The first three come from the pilot and the fourth from the extended trial. Each size represents one theorem, repeated three times per comparison. The task IDs match [results.csv](results.csv).
 
-大型组从中型全过的非诊断入口中，选取累计时间不超过这批入口中位数两倍的 20 个。每个入口对 Pell 递推和有序列表区间分段各做三轮。120 次运行通过 106 次，13 个入口全过。Tenon 的 **6 次累计用时 159.21 秒、65,648 Token**，两项在 13 个全过入口中最低。扣除缓存读取后，LeanMarathon 为 41,444 Token，低于 Tenon 的 45,887。
+| Size and task ID | Lean theorem | Proof obligations |
+| --- | --- | --- |
+| Small · `small` | `rev_join` | Show how reversing a concatenation changes the order of the two lists. |
+| Medium · `medium` | `rev_acc` | Show that a left fold produces the reversed mapped list followed by the initial accumulator. |
+| Large · `large` | `rev_partition` | Characterize both outputs of a partition and prove that it preserves total length, counts and membership. |
+| Extra large · `xl` | `route_chunks` | Combine two chunks processed with a Boolean state. Prove the final state, both output lists, parity, length, counts and membership. |
+
+The [reproduction steps](#reproduce-the-results) show how to compute totals and per-run means from the two CSV files. Tenon used `fast` mode, the `auto` strategy, one model slot and one Lean slot. All 24 runs passed. Together they took 589.37 seconds of framework time and used 303,953 tokens. The small task used more tokens than the medium one. Two of its six runs needed a second model call, while the medium task took one call each time.
+
+## Medium and large theorems
+
+We tested 33 configurations with GPT-6.3 Astra at medium effort. The medium suite ran three tasks once each. They covered a list fold, a linear lower bound for an exponential and uniqueness of a preimage. **94 of 99 runs passed, with 28 configurations solving all three tasks.** The configurations included 2 controllers, 11 proof loops, 14 workflows for a single proof node and 6 tests of individual components.
+
+For the large suite, we took the 23 configurations that passed all three tasks after excluding component tests. We kept the 20 whose total time was at most twice the median of those 23. Each ran three attempts on a Pell recurrence and three on splitting a sorted list into intervals.
+
+**106 of 120 runs passed.** Among the [13 configurations that passed all six runs](large.svg), Tenon had the lowest total time and token count at **159.21 seconds and 65,648 tokens**. Excluding cache reads, LeanMarathon used 41,444 tokens and Tenon used 45,887.
 
 <details>
-<summary>展开 33 个入口的逐组结果和上游版本</summary>
+<summary>Results and upstream revisions for all 33 configurations</summary>
 
-时间为该入口本组全部尝试的框架墙钟加首次独立复核，单位为秒。失败可能提前退出，比较速度时应选取共同通过的题目。大型组有 4 次响应链路异常，用量不全的汇总留空。未进入大型组的入口以横线标记。
+Each time includes all attempts in that suite and their first independent checks. A failed attempt can stop early, so compare speed on tasks that both configurations solved. A dash marks an untested configuration or an incomplete token count. Four large-suite runs encountered errors while receiving model responses.
 
-| 入口 | 接入范围 | 中型通过 | 中型秒数 | 中型 Token | 大型通过 | 大型秒数 | 大型 Token |
+| Project | Scope | Medium passed | Seconds | Tokens | Large passed | Seconds | Tokens |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| [Tenon](../../README.md) | 控制器 | 3/3 | 37.33 | 19,919 | 6/6 | 159.21 | 65,648 |
-| [EPFL LeanFlow](https://github.com/epfl-lara/LeanFlow/tree/9a2b6b47ac0b54c2478088a4f6bfb44130f1d650) | 控制器 | 3/3 | 163.36 | 399,663 | — | — | — |
-| [Ensemble Mini](https://github.com/graviterra/ensemble-prover/tree/778106baee36a04d6fdc5b86fccf006a41687cbd) | 证明循环 | 3/3 | 65.18 | 27,582 | 4/6 | 393.36 | 159,523 |
-| [mini-Lean-agent](https://github.com/TomasOrtega/mini-lean-agent/tree/7911810e626cff81c0de4cbea697110623e6c010) | 证明循环 | 3/3 | 76.05 | 42,307 | 4/6 | 285.36 | — |
-| [NEAR AI](https://github.com/nearai/putnambench-deepseek/tree/bedec8e43507a398d873f42a2d33b1f543cee50a) | 证明循环 | 3/3 | 88.79 | 63,640 | 5/6 | 326.44 | — |
-| [Apple Hilbert](https://github.com/apple-aiml-research/ml-hilbert/tree/86360f90260613d21e08a001c83971a1998a5b5e) | 证明循环 | 2/3 | 299.14 | 108,060 | — | — | — |
-| [AxProverBase](https://github.com/Axiomatic-AI/ax-prover-base/tree/b32351bece93fef1068efa88dcee13c713689330) | 证明循环 | 3/3 | 64.99 | 35,895 | 6/6 | 457.94 | 168,536 |
-| [CMU Leanimum](https://github.com/cmu-l3/Leanimum-agent/tree/d12ddf31cfc9beb714fdf8e035aa051ea48a4617) | 证明循环 | 3/3 | 88.85 | 53,835 | 5/6 | 302.64 | — |
-| [COPRA](https://github.com/trishullab/copra/tree/a18abf07f8c47dbf8e8f94a8a08d4d65ba6e2efa) | 证明循环 | 3/3 | 84.94 | 67,410 | 4/6 | 880.80 | 770,260 |
-| [Discover and Prove](https://github.com/liuchengwucn/discover-and-prove/tree/6dd99de41d837426f67967cea5b667143414afc9) | 证明循环 | 3/3 | 71.12 | 16,209 | 1/6 | 309.14 | 40,102 |
-| [AutoLean](https://github.com/T3S1AMAX/autolean/tree/eef6242eb148dec20ffb9f592aaa76a967b01079) | 证明循环 | 3/3 | 34.05 | 20,950 | 6/6 | 310.04 | 95,426 |
-| [Goedel-Architect](https://github.com/goedelarchitect/goedel-architect/tree/300d69e97c91a2a498091c898e736af69f391960) | 证明循环 | 2/3 | 698.48 | 103,829 | — | — | — |
-| [OpenProver](https://github.com/Kripner/openprover/tree/e200251b34349ab6c34548d30319abde86cb6bc6) | 证明循环 | 3/3 | 807.18 | 418,879 | — | — | — |
-| [Humanfia Recursive](https://github.com/humanfia/recursive-lean-prover-flow/tree/0631b189ea4137f93b7e597f03d2bee36bb7f22a) | 单节点 | 3/3 | 218.72 | 111,180 | — | — | — |
-| [Meta AutoformBot](https://github.com/facebookresearch/autoform-bot/tree/380e8b76b8fe25d221ec5f99cba626705c1cc175) | 单节点 | 3/3 | 53.43 | 40,276 | 6/6 | 264.76 | 122,061 |
-| [Humanfia HOA](https://github.com/humanfia/hoa/tree/656bcc41242d2048f7427cefd064db1476a81485) | 单节点 | 3/3 | 57.50 | 30,456 | 6/6 | 301.04 | 113,476 |
-| [Nous Proof Finder](https://github.com/NousResearch/proof-finder/tree/05d96d33b045a668c5a8644f8f550a940fb91f57) | 单节点 | 3/3 | 42.38 | 17,742 | 6/6 | 314.17 | 74,025 |
-| [Lean Constellation](https://github.com/iiis-lean/lean-constellation/tree/470fceed0243a71b77ca8e5c857e735d175c8eef) | 单节点 | 3/3 | 66.02 | 33,578 | 6/6 | 496.31 | 187,739 |
-| [LEAN-formalization-loop](https://github.com/hregahego/LEAN-formalization-loop/tree/6a25b9c83446eb0ddc8f9a6d7357a2114b36eff7) | 单节点 | 3/3 | 114.62 | 62,433 | 6/6 | 408.69 | 155,165 |
-| [LEAP-CLI](https://github.com/billkunghappy/LEAP-CLI/tree/afc016d23579d8236050a157fe6cac8f17b13096) | 单节点 | 2/3 | 53.58 | 98,465 | — | — | — |
-| [Numina-Lean-Agent](https://github.com/project-numina/numina-lean-agent/tree/1c9af8a52e715f22fede766425ba3d3b95526132) | 单节点 | 2/3 | 24.34 | 14,914 | — | — | — |
-| [MerLean](https://github.com/MerLeanProver/MerLean/tree/4d9c24a72d988e57867d67cd825bd4b0299780c7) | 单节点 | 3/3 | 52.77 | 39,016 | 6/6 | 338.38 | 134,003 |
-| [Meta RepoProver](https://github.com/facebookresearch/repoprover/tree/386adba3df572cb71df534add2c764e071898a2e) | 单节点 | 3/3 | 81.79 | 76,637 | 6/6 | 386.34 | 263,670 |
-| [LeanMarathon](https://github.com/YuanheZ/LeanMarathon/tree/e2febe2ce717ef5d8410909683f6f5b301bda4c2) | 单节点 | 3/3 | 34.08 | 15,369 | 6/6 | 250.98 | 68,068 |
-| [unsorry](https://github.com/agenticsnz/unsorry/tree/46aef4b59ed68d83ee726218332666b70999f208) | 单节点 | 3/3 | 67.92 | 53,419 | 6/6 | 302.45 | 176,030 |
-| [Archon Horizon](https://github.com/frenzymath/Archon-Horizon/tree/50989563c6577356cd6fd5c916270d8a031fc2fb) | 单节点 | 3/3 | 40.78 | 15,815 | 6/6 | 307.82 | 72,793 |
-| [Archon](https://github.com/frenzymath/Archon/tree/3fe2618870808d8c20912ab8b5aff80af275a1de) | 单节点 | 3/3 | 71.63 | 121,009 | 5/6 | 452.14 | 344,843 |
-| [QuickMaths](https://github.com/genproof/QuickMaths/tree/c2dbb59e13b3cce451b86e600345361b34e8c5ba) | 组件诊断 | 3/3 | 39.18 | 27,566 | — | — | — |
-| [Eureka](https://github.com/by-eureka/eureka/tree/1f93c28b45e0f1d4c169b9847c28ef29ff790a82) | 组件诊断 | 3/3 | 27.10 | 15,567 | — | — | — |
-| [ProofMesh](https://github.com/ProofMesh-org/ProofMesh/tree/555b1d00f5d0c885f3b1423790936026bfc15de1) | 组件诊断 | 3/3 | 25.66 | 15,748 | — | — | — |
-| [OpenProof](https://github.com/mxthematic/openproof/tree/d49b7e3223962f806aeabf330f6717b3ecdc914b) | 组件诊断 | 2/3 | 50.74 | 28,939 | — | — | — |
-| [TheoremOS](https://github.com/HuggingMath/theorem-os-harness/tree/722038d044062bc514bfb99f3d803c75a2f23e23) | 组件诊断 | 3/3 | 32.20 | 18,332 | — | — | — |
-| [Choir](https://github.com/Weber-GeoML/Choir/tree/75bc39e40c55542d445653356778c21ada4a66ff) | 组件诊断 | 3/3 | 30.77 | 20,331 | — | — | — |
+| [Tenon](../../README.md) | Controller | 3/3 | 37.33 | 19,919 | 6/6 | 159.21 | 65,648 |
+| [EPFL LeanFlow](https://github.com/epfl-lara/LeanFlow/tree/9a2b6b47ac0b54c2478088a4f6bfb44130f1d650) | Controller | 3/3 | 163.36 | 399,663 | — | — | — |
+| [Ensemble Mini](https://github.com/graviterra/ensemble-prover/tree/778106baee36a04d6fdc5b86fccf006a41687cbd) | Proof loop | 3/3 | 65.18 | 27,582 | 4/6 | 393.36 | 159,523 |
+| [mini-Lean-agent](https://github.com/TomasOrtega/mini-lean-agent/tree/7911810e626cff81c0de4cbea697110623e6c010) | Proof loop | 3/3 | 76.05 | 42,307 | 4/6 | 285.36 | — |
+| [NEAR AI](https://github.com/nearai/putnambench-deepseek/tree/bedec8e43507a398d873f42a2d33b1f543cee50a) | Proof loop | 3/3 | 88.79 | 63,640 | 5/6 | 326.44 | — |
+| [Apple Hilbert](https://github.com/apple-aiml-research/ml-hilbert/tree/86360f90260613d21e08a001c83971a1998a5b5e) | Proof loop | 2/3 | 299.14 | 108,060 | — | — | — |
+| [AxProverBase](https://github.com/Axiomatic-AI/ax-prover-base/tree/b32351bece93fef1068efa88dcee13c713689330) | Proof loop | 3/3 | 64.99 | 35,895 | 6/6 | 457.94 | 168,536 |
+| [CMU Leanimum](https://github.com/cmu-l3/Leanimum-agent/tree/d12ddf31cfc9beb714fdf8e035aa051ea48a4617) | Proof loop | 3/3 | 88.85 | 53,835 | 5/6 | 302.64 | — |
+| [COPRA](https://github.com/trishullab/copra/tree/a18abf07f8c47dbf8e8f94a8a08d4d65ba6e2efa) | Proof loop | 3/3 | 84.94 | 67,410 | 4/6 | 880.80 | 770,260 |
+| [Discover and Prove](https://github.com/liuchengwucn/discover-and-prove/tree/6dd99de41d837426f67967cea5b667143414afc9) | Proof loop | 3/3 | 71.12 | 16,209 | 1/6 | 309.14 | 40,102 |
+| [AutoLean](https://github.com/T3S1AMAX/autolean/tree/eef6242eb148dec20ffb9f592aaa76a967b01079) | Proof loop | 3/3 | 34.05 | 20,950 | 6/6 | 310.04 | 95,426 |
+| [Goedel-Architect](https://github.com/goedelarchitect/goedel-architect/tree/300d69e97c91a2a498091c898e736af69f391960) | Proof loop | 2/3 | 698.48 | 103,829 | — | — | — |
+| [OpenProver](https://github.com/Kripner/openprover/tree/e200251b34349ab6c34548d30319abde86cb6bc6) | Proof loop | 3/3 | 807.18 | 418,879 | — | — | — |
+| [Humanfia Recursive](https://github.com/humanfia/recursive-lean-prover-flow/tree/0631b189ea4137f93b7e597f03d2bee36bb7f22a) | Single node | 3/3 | 218.72 | 111,180 | — | — | — |
+| [Meta AutoformBot](https://github.com/facebookresearch/autoform-bot/tree/380e8b76b8fe25d221ec5f99cba626705c1cc175) | Single node | 3/3 | 53.43 | 40,276 | 6/6 | 264.76 | 122,061 |
+| [Humanfia HOA](https://github.com/humanfia/hoa/tree/656bcc41242d2048f7427cefd064db1476a81485) | Single node | 3/3 | 57.50 | 30,456 | 6/6 | 301.04 | 113,476 |
+| [Nous Proof Finder](https://github.com/NousResearch/proof-finder/tree/05d96d33b045a668c5a8644f8f550a940fb91f57) | Single node | 3/3 | 42.38 | 17,742 | 6/6 | 314.17 | 74,025 |
+| [Lean Constellation](https://github.com/iiis-lean/lean-constellation/tree/470fceed0243a71b77ca8e5c857e735d175c8eef) | Single node | 3/3 | 66.02 | 33,578 | 6/6 | 496.31 | 187,739 |
+| [LEAN-formalization-loop](https://github.com/hregahego/LEAN-formalization-loop/tree/6a25b9c83446eb0ddc8f9a6d7357a2114b36eff7) | Single node | 3/3 | 114.62 | 62,433 | 6/6 | 408.69 | 155,165 |
+| [LEAP-CLI](https://github.com/billkunghappy/LEAP-CLI/tree/afc016d23579d8236050a157fe6cac8f17b13096) | Single node | 2/3 | 53.58 | 98,465 | — | — | — |
+| [Numina-Lean-Agent](https://github.com/project-numina/numina-lean-agent/tree/1c9af8a52e715f22fede766425ba3d3b95526132) | Single node | 2/3 | 24.34 | 14,914 | — | — | — |
+| [MerLean](https://github.com/MerLeanProver/MerLean/tree/4d9c24a72d988e57867d67cd825bd4b0299780c7) | Single node | 3/3 | 52.77 | 39,016 | 6/6 | 338.38 | 134,003 |
+| [Meta RepoProver](https://github.com/facebookresearch/repoprover/tree/386adba3df572cb71df534add2c764e071898a2e) | Single node | 3/3 | 81.79 | 76,637 | 6/6 | 386.34 | 263,670 |
+| [LeanMarathon](https://github.com/YuanheZ/LeanMarathon/tree/e2febe2ce717ef5d8410909683f6f5b301bda4c2) | Single node | 3/3 | 34.08 | 15,369 | 6/6 | 250.98 | 68,068 |
+| [unsorry](https://github.com/agenticsnz/unsorry/tree/46aef4b59ed68d83ee726218332666b70999f208) | Single node | 3/3 | 67.92 | 53,419 | 6/6 | 302.45 | 176,030 |
+| [Archon Horizon](https://github.com/frenzymath/Archon-Horizon/tree/50989563c6577356cd6fd5c916270d8a031fc2fb) | Single node | 3/3 | 40.78 | 15,815 | 6/6 | 307.82 | 72,793 |
+| [Archon](https://github.com/frenzymath/Archon/tree/3fe2618870808d8c20912ab8b5aff80af275a1de) | Single node | 3/3 | 71.63 | 121,009 | 5/6 | 452.14 | 344,843 |
+| [QuickMaths](https://github.com/genproof/QuickMaths/tree/c2dbb59e13b3cce451b86e600345361b34e8c5ba) | Component test | 3/3 | 39.18 | 27,566 | — | — | — |
+| [Eureka](https://github.com/by-eureka/eureka/tree/1f93c28b45e0f1d4c169b9847c28ef29ff790a82) | Component test | 3/3 | 27.10 | 15,567 | — | — | — |
+| [ProofMesh](https://github.com/ProofMesh-org/ProofMesh/tree/555b1d00f5d0c885f3b1423790936026bfc15de1) | Component test | 3/3 | 25.66 | 15,748 | — | — | — |
+| [OpenProof](https://github.com/mxthematic/openproof/tree/d49b7e3223962f806aeabf330f6717b3ecdc914b) | Component test | 2/3 | 50.74 | 28,939 | — | — | — |
+| [TheoremOS](https://github.com/HuggingMath/theorem-os-harness/tree/722038d044062bc514bfb99f3d803c75a2f23e23) | Component test | 3/3 | 32.20 | 18,332 | — | — | — |
+| [Choir](https://github.com/Weber-GeoML/Choir/tree/75bc39e40c55542d445653356778c21ada4a66ff) | Component test | 3/3 | 30.77 | 20,331 | — | — | — |
 
 </details>
 
-另外两组四框架试验各题仅跑一次，使用同一 Astra 模型。三题试跑和追加第四道题的复测分别记为 `pilot` 与 `extended`。后者只取扩展实验中四个框架都运行的 Astra 单定理主组。
+### Four-system trials
 
-| 入口 | 三题试跑 | 四题复测 | 实际流程 |
+In two earlier comparisons, each system ran once per theorem with Astra. The `pilot` suite used three tasks. The `extended` suite adds the fourth and includes only the Astra single-theorem runs shared by all four systems.
+
+| System | Three tasks | Four tasks | Workflow tested |
 | --- | ---: | ---: | --- |
-| Tenon | 3/3 | 4/4 | fast、auto、单证明者 |
-| Archon | 3/3 | 4/4 | 单轮规划、证明、复核 |
-| OpenProver | 2/3 | 2/4 | 规划、单执行者、工具调用、复核与总结 |
-| Goedel-Architect | 1/3 | 0/4 | 蓝图和组装，Lean 每次检查都冷启动 |
+| Tenon | 3/3 | 4/4 | `fast` mode, `auto` strategy, one prover |
+| Archon | 3/3 | 4/4 | One cycle of planning, proving and review |
+| OpenProver | 2/3 | 2/4 | Planning, one worker, tool calls, review and summary |
+| Goedel-Architect | 1/3 | 0/4 | Blueprint generation and assembly, starting Lean from scratch for each check |
 
-Goedel-Architect 的三题试跑中有两次超时，中题只记录到 420 秒的下界。OpenProver 在分区题中已证明部分引理，截止时未交付完整文件。赛后人工组合的证明不计分。
+Goedel-Architect timed out twice in the pilot. For the medium task we know only that it ran for at least 420 seconds. OpenProver proved some lemmas for the partition task but missed the deadline for the complete file. The scores exclude proofs assembled manually after the deadline.
 
-## 多文件并发
+## Multi-file projects
 
-**区间树与平方差两张图**每张各跑三轮，使用 Astra medium，4 个模型槽、2 个 Lean 槽。128 文件的两棵区间树共用一个前提。96 文件的平方差图有 32 条等式同时用于证明上下界。三种配置都交付了 6 个完整工程，每种累计验对 672 个目标、765 条直接引用。此处也计入首次独立复核。
+**Do larger batches help?** With Astra at medium effort, four model slots and two Lean slots, we ran two dependency graphs three times each. In the 128-file project, two interval trees share one premise. In the 96-file project, 32 identities for differences of squares each contribute to both an upper and a lower bound.
 
-| 配置 | 128 文件累计秒数 | 96 文件累计秒数 | 合计秒数 | 响应 | 含缓存 Token | 峰值 RSS，MiB |
+All three configurations finished all six runs. For each configuration, independent checks confirmed 672 goals and 765 direct references. Times include the first independent check. We added unrounded times before rounding the totals.
+
+| Configuration | 128 files (s) | 96 files (s) | Total (s) | Responses | Total tokens | Peak RSS (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| AutoLean 加外部分层调度 | 329.85 | 349.86 | 679.70 | 78 | 774,638 | 923.28 |
-| Archon 并行证明阶段 | 353.07 | 364.13 | 717.20 | 104 | 1,065,613 | 1,217.08 |
+| AutoLean with external scheduling by dependency level | 329.85 | 349.86 | 679.70 | 78 | 774,638 | 923.28 |
+| Archon parallel proving stage | 353.07 | 364.13 | 717.20 | 104 | 1,065,613 | 1,217.08 |
 | Tenon | 511.85 | 596.78 | 1,108.63 | 223 | 1,522,968 | 3,565.59 |
 
-Tenon 在这两张图上耗时最长。Tenon 每批上限 6 个目标，保留中间证明提前起草、持续发布、工程终验和下游调用。AutoLean 每批最多 13 个文件，跨文件调度由宿主完成。Archon 每组最多 8 个文件，由宿主按层组批，跳过自主规划和二次模型复核。合计使用舍入前的秒数。
+Tenon took the longest on both graphs. It grouped up to six goals, drafted intermediate proofs early, published results as they became available and checked the whole project and its downstream uses. The host scheduled AutoLean in batches of up to 13 files. It grouped Archon’s files by dependency level, up to eight at a time, skipping autonomous planning and a second model review.
 
-**扩大批次的追加试验**单列为 `batch13`。把 Tenon 的分组上限从 6 提高到 13 后，响应从 223 次降至 160 次。96 文件组累计降至 405.04 秒，128 文件组反而升至 635.62 秒。两张图均维持三轮全过。
+In the follow-up trials (`batch13`), raising Tenon’s limit from 6 to 13 cut the number of model responses from 223 to 160. Total time fell to 405.04 seconds on the 96-file graph and rose to 635.62 seconds on the 128-file graph. Both graphs passed all three repetitions.
 
-**与 LeanFlow 的另一组对照**使用 8、48、64 文件的区间树，每个配置各两轮。8 文件用 Astra，64 文件用 Astra 和 Sol，48 文件用全部三个模型。Tenon 交付 12/12，独立核验通过 560/560 个节点和 560/560 条边。LeanFlow 在同一预算内交付 0/12，独立核验通过 35 个节点和 0 条指定边。双方最多 4 名证明者。LeanFlow 使用 Research 模式，适配层补入题目指定的初始依赖，48 文件组采用已有依赖计划，省去首次设计。
+**How many projects finished within budget?** A separate comparison with LeanFlow used interval trees of 8, 48 and 64 files. We ran each configuration twice, using Astra on 8 files, Astra and Sol on 64 files, and all three models on 48 files.
 
-## 调度策略
+Tenon delivered 12 of 12 projects. Independent checks confirmed all 560 nodes and 560 required references. LeanFlow delivered 0 of 12 within budget, with 35 verified nodes and 0 required references confirmed. Each system could use up to four provers. LeanFlow ran in Research mode. The adapter supplied the initial dependencies, and the 48-file runs reused the given dependency plan to skip the first planning step.
 
-**根证明何时开始。** 两个模型 Astra 和 Sol 在 64、96 节点的四工作区图上各跑三轮。两个版本仅调整调度器。新版在 `auto` 或 `grouped` 策略下，对跨工作区依赖或范围内超过 16 个预设目标的工程，等直接前提发布后再派发预设根的合成任务。中间节点仍可提前试证。见[根目标派发逻辑](../../tenon_runtime/runtime.py)和[回归测试](../../tests/test_root_publication.py)。
+## Scheduling
 
-| 版本 | 整图通过 | 核验节点 | 核验依赖边 | 根提前派发的工程 | 请求 | 含缓存 Token |
+### When should the root proof start?
+
+**Waiting for the root’s direct dependencies raised the number of complete projects from 0/12 to 12/12.** We changed only the scheduler. Astra and Sol each ran three trials on graphs of 64 and 96 nodes spread across four workspaces.
+
+In `auto` and `grouped` mode, Tenon waits for the direct prerequisites of a predefined root to be published before assigning the root proof. This rule applies when those dependencies cross workspaces or the current scope contains more than 16 predefined goals. Provers can still draft intermediate results early. See the [scheduler](../../tenon_runtime/runtime.py) and [regression tests](../../tests/test_root_publication.py).
+
+| Scheduler | Complete graphs | Verified nodes | Verified edges | Graphs with an early root assignment | Requests | Total tokens |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 变更前 | 0/12 | 647/960 | 568/960 | 12/12 | 346 | 2,515,500 |
-| 变更后 | 12/12 | 960/960 | 960/960 | 0/12 | 311 | 2,133,551 |
+| Before | 0/12 | 647/960 | 568/960 | 12/12 | 346 | 2,515,500 |
+| After | 12/12 | 960/960 | 960/960 | 0/12 | 311 | 2,133,551 |
 
-早期版本有 5 次预检时依赖变化、5 次无可领取任务、2 次尝试次数耗尽。两版没有共同通过的整图，故只比较完成度和资源消耗。
+In the earlier version, dependencies changed during preflight in five runs, no task was available to claim in five, and two exhausted their attempts. With no complete graphs shared by both versions, we compare completion and resource use only.
 
-**共享引理如何分组。** 在 4 节点共享依赖图上，Astra medium 使用最多 4 个模型槽和 2 个 Lean 槽。五种策略各跑两轮，第二轮反序，10 次均通过。每轮最多 6 次请求、40,000 Token。耗时从命令启动到退出，含框架验收。
+### Should related goals share a model call?
 
-| 策略 | 每轮调用 | 平均秒数 | 平均 Token |
+On a four-node graph with a shared lemma, `grouped` used one call per run and averaged 13.10 seconds. Proving each goal separately with `direct` took four calls and 30.77 seconds on average.
+
+We ran the five strategies twice with Astra at medium effort, reversing the order in the second round. All ten runs passed. Each run allowed four model slots, two Lean slots, six requests and 40,000 tokens. Timing covered the full command, including Tenon’s final checks.
+
+| Strategy | Calls per run | Mean seconds | Mean tokens |
 | --- | ---: | ---: | ---: |
 | solo | 1 | 15.12 | 5,977.5 |
 | hierarchical | 4 | 13.49 | 27,058.5 |
@@ -123,22 +156,35 @@ Tenon 在这两张图上耗时最长。Tenon 每批上限 6 个目标，保留�
 | direct | 4 | 30.77 | 33,508.5 |
 | auto | 4 | 13.28 | 27,056.5 |
 
-**模型与 Lean 名额如何搭配。** 在 [8 次并发试验](slots.csv)中，每轮给 12 条独立自然数命题各分派一个证明任务，全部通过。6 个模型槽与 3 个 Lean 槽的组合在第 15.59 秒收到全部候选，第 69.30 秒完成验收。增加到 8 个模型槽和 4 个 Lean 槽后，用时为 82.26 秒。同一 4 / 2 配置两次用时分别为 109.34 和 91.11 秒。选并发时可同时观察候选到齐和核验结束的时间，判断瓶颈在生成还是核验。
+### How many slots should you use?
 
-## 复算与数据口径
+Compare when the last candidate arrives with when verification finishes. In [eight concurrency trials](slots.csv), each run assigned one task to each of 12 independent theorems about natural numbers. All passed. With six model slots and three Lean slots, all candidates arrived by 15.59 seconds and verification finished at 69.30 seconds. Increasing the limits to eight and four took 82.26 seconds. Two trials with four model slots and two Lean slots took 109.34 and 91.11 seconds.
 
-在仓库根目录使用 Python 3.9 或以上版本。脚本从 [473 条逐次结果](results.csv)重新计算分组指标，无需模型或 Lean。
+## Reproduce the results
+
+Run these commands from the repository root with Python 3.9 or later. Both scripts use only the standard library and work offline.
 
 ```sh
 python3 docs/benchmarks/summarize.py
 python3 docs/benchmarks/summarize.py --suite archon
 python3 docs/benchmarks/summarize.py --suite leanflow --model gpt-6.2-sol
 python3 docs/benchmarks/summarize.py --suite graph --task sq96
+python3 docs/benchmarks/figures.py
 ```
 
-- **环境**沿用 2026 年 12 月 19 日和 21 日各轮实验的代码快照。测试机为 10 核 Apple M5、24 GiB、macOS，Lean 4.35.0。使用自建合成题。多组测试同机交错，缓存、主机负载、服务响应和适配器都会影响时间。
-- **预算**按一次尝试计算。单定理为 420 秒、24 次模型调用和 20 万 Token。多文件组为 900 秒、80 次调用和 60 万 Token。响应完成时可能已经越过上限。
-- **核验**在独立 Lean 进程中检查原命题类型、下游实际调用与公理依赖，允许 `propext`、`Classical.choice` 和 `Quot.sound`。工程组另查指定依赖边。策略与并发试验采用 Tenon 自身的完整验收。
-- **通过**由 `status=pass` 表示。独立复核的分组还要求框架成功交付、计量完整且未超预算。`verified` 单列独立检查结果，空白表示原表未单列该字段。`metered=0` 表示用量记录不完整。四个大型单题场次在响应链路上出现异常，其中两份答卷通过了独立检查，均计入交付失败。
-- **时间**用秒表示。`wall_s` 为框架墙钟，`verify_s` 为独立复核。`archon` 与 `leanflow` 的资源对照只计共同通过的配对，降幅为 1 减去 Tenon 合计与对照合计之比。`medium`、`large`、`graph` 和 `batch13` 的累计耗时包含首次独立复核。
-- **资源**用 `tokens` 记录含缓存输入和输出的总量，`cached` 为从中可扣除的缓存读取。模型的分词、推理和计费方式不同，Token 降幅不等于费用降幅。`peak_mib` 为进程树采样的 RSS 峰值，共享页可能重复计入。
+[summarize.py](summarize.py) groups the 473 runs by suite. [figures.py](figures.py) rebuilds [paired.svg](paired.svg) and [large.svg](large.svg) and prints the resource table.
+
+### Calculate resource use for the four sizes
+
+1. In [results.csv](results.csv), select `entry=tenon`, `model=gpt-6.3-astra` and `suite` equal to `archon` or `leanflow`. Keep all 24 attempts, including runs where the other system missed the budget.
+2. Join [resources.csv](resources.csv) on `suite`, `task` and `round` for observed CPU seconds and output tokens. Group by `task`. Sum elapsed seconds, tokens, estimated credits and CPU seconds, then divide by six for each size or by 24 overall. Use the highest RSS sample for each group.
+3. To estimate [Tenon’s standard credits](../../tenon_runtime/report.py), calculate `fresh = tokens - cached - output`. Apply `(200 × fresh + 10 × cached + 1,000 × output) / 1,000,000`. The benchmark recorded token usage. Actual subscription deductions per run were unavailable.
+
+### How to read the numbers
+
+- **Environment.** The runs used code snapshots from December 19 and 21, 2026 on a 10-core Apple M5 with 24 GiB of memory, macOS and Lean 4.35.0. We wrote synthetic tasks for these tests. Runs overlapped on the same host. Cache hits, host load, service latency and adapters can affect timing.
+- **Budgets.** Single-theorem trials allowed 420 seconds, 24 model calls and 200,000 tokens per attempt. Multi-file projects allowed 900 seconds, 80 calls and 600,000 tokens. A response can push usage over the limit.
+- **Verification.** A separate Lean process checked the original theorem type, downstream use and axiom dependencies. Allowed axioms were `propext`, `Classical.choice` and `Quot.sound`. Project checks also verified the required dependency edges. Strategy and concurrency trials used Tenon’s own end-to-end checks.
+- **Scoring.** `status=pass` marks a successful run. For independently checked suites, a pass requires a verified proof, successful delivery, complete metering and compliance with the budget. `verified` records the independent result when available. `metered=0` means incomplete usage data. Two of the four large-suite runs with response errors passed independent verification. All four counted as delivery failures.
+- **Time.** `wall_s` measures elapsed framework time and `verify_s` measures independent checking time. The `archon` and `leanflow` resource comparisons use pairs that passed on both sides. The reduction is `1 − Tenon total / comparison total`. The `medium`, `large`, `graph` and `batch13` totals include the first independent check.
+- **Resources.** `tokens` counts input and output, including cache reads. Subtract `cached` to exclude those reads. Tokenization, reasoning and billing vary across models, so token savings and cost savings can differ. `peak_mib` is the highest sampled resident memory across the process tree. Shared pages can count more than once, and sampling can miss short-lived processes.

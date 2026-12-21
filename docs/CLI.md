@@ -120,7 +120,7 @@ tenon resume --run "$id" --json
 | `tenon stop --wait` | 结束本轮并保留记录。`stopped` 和 `completed` 都不能直接续跑 |
 | `tenon review --json` | 汇总策略、预算、交接、条件核验、工具耗时、问题与交付结果。并行计时之和可能大于实际经过时间 |
 
-项目启动以后，用户若希望看图，可在核心的同一 Python 环境中按需[安装面板](https://github.com/Shealizon/Tenon-Panel#手动安装)。`tenon monitor --run "$id" --detach --json` 返回 `url` 和 `pid`，默认只读。`--open` 打开浏览器，`--edit-budget` 允许调整预算，`--interactive` 开启项目管理与交互。已有项目无需重建。
+项目启动以后，用户若希望看图，可在核心的同一 Python 环境中按需[安装面板](https://github.com/Shealizon/Tenon-Panel/blob/main/README.zh-CN.md#手动安装)。`tenon monitor --run "$id" --detach --json` 返回 `url` 和 `pid`，默认只读。`--open` 打开浏览器，`--edit-budget` 允许调整预算，`--interactive` 开启项目管理与交互。已有项目无需重建。
 
 ## 日志和交付
 

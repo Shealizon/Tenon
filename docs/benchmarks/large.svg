@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="864" height="463" viewBox="0 0 864 463" role="img">
+<title>Large theorems, all six attempts passed, sorted by total time</title>
+<rect width="100%" height="100%" fill="#ffffff"/>
+<g font-family="Arial, Helvetica, sans-serif" font-size="16" style="font-variant-numeric:tabular-nums">
+<text x="20" y="29" fill="#415573" font-weight="600" text-anchor="start">All six attempts passed</text>
+<text x="243" y="29" fill="#415573" font-weight="600" text-anchor="start">Time incl. independent check (s)</text>
+<text x="552" y="29" fill="#415573" font-weight="600" text-anchor="start">Tokens incl. cached input</text>
+<path d="M18 44H846" stroke="#dde5f0"/>
+<text x="20" y="70" fill="#2456d6" font-weight="700" text-anchor="start">Tenon</text>
+<rect x="243" y="59" width="59.55" height="12" rx="2" fill="#2456d6"/>
+<text x="522" y="70" fill="#2456d6" font-weight="700" text-anchor="end">159.21</text>
+<rect x="552" y="59" width="49.11" height="12" rx="2" fill="#2456d6"/>
+<text x="846" y="70" fill="#2456d6" font-weight="700" text-anchor="end">65,648</text>
+<text x="20" y="101" fill="#142942" font-weight="400" text-anchor="start">LeanMarathon</text>
+<rect x="243" y="90" width="93.87" height="12" rx="2" fill="#889cb5"/>
+<text x="522" y="101" fill="#142942" font-weight="400" text-anchor="end">250.98</text>
+<rect x="552" y="90" width="50.92" height="12" rx="2" fill="#889cb5"/>
+<text x="846" y="101" fill="#142942" font-weight="400" text-anchor="end">68,068</text>
+<text x="20" y="132" fill="#142942" font-weight="400" text-anchor="start">Meta AutoformBot</text>
+<rect x="243" y="121" width="99.02" height="12" rx="2" fill="#889cb5"/>
+<text x="522" y="132" fill="#142942" font-weight="400" text-anchor="end">264.76</text>
+<rect x="552" y="121" width="91.32" height="12" rx="2" fill="#889cb5"/>
+<text x="846" y="132" fill="#142942" font-weight="400" text-anchor="end">122,061</text>
+<text x="20" y="163" fill="#142942" font-weight="400" text-anchor="start">Humanfia HOA</text>
+<rect x="243" y="152" width="112.59" height="12" rx="2" fill="#889cb5"/>
+<text x="522" y="163" fill="#142942" font-weight="400" text-anchor="end">301.04</text>
+<rect x="552" y="152" width="84.90" height="12" rx="2" fill="#889cb5"/>
+<text x="846" y="163" fill="#142942" font-weight="400" text-anchor="end">113,476</text>
+<text x="20" y="194" fill="#142942" font-weight="400" text-anchor="start">unsorry</text>
+<rect x="243" y="183" width="113.12" height="12" rx="2" fill="#889cb5"/>
+<text x="522" y="194" fill="#142942" font-weight="400" text-anchor="end">302.45</text>
+<rect x="552" y="183" width="131.70" height="12" rx="2" fill="#889cb5"/>
+<text x="846" y="194" fill="#142942" font-weight="400" text-anchor="end">176,030</text>
+<text x="20" y="225" fill="#142942" font-weight="400" text-anchor="start">Archon Horizon</text>
+<rect x="243" y="214" width="115.12" height="12" rx="2" fill="#889cb5"/>
+<text x="522" y="225" fill="#142942" font-weight="400" text-anchor="end">307.82</text>
+<rect x="552" y="214" width="54.46" height="12" rx="2" fill="#889cb5"/>
+<text x="846" y="225" fill="#142942" font-weight="400" text-anchor="end">72,793</text>
+<text x="20" y="256" fill="#142942" font-weight="400" text-anchor="start">AutoLean</text>
+<rect x="243" y="245" width="115.95" height="12" rx="2" fill="#889cb5"/>
+<text x="522" y="256" fill="#142942" font-weight="400" text-anchor="end">310.04</text>
+<rect x="552" y="245" width="71.39" height="12" rx="2" fill="#889cb5"/>
+<text x="846" y="256" fill="#142942" font-weight="400" text-anchor="end">95,426</text>
+<text x="20" y="287" fill="#142942" font-weight="400" text-anchor="start">Nous Proof Finder</text>
+<rect x="243" y="276" width="117.50" height="12" rx="2" fill="#889cb5"/>
+<text x="522" y="287" fill="#142942" font-weight="400" text-anchor="end">314.17</text>
+<rect x="552" y="276" width="55.38" height="12" rx="2" fill="#889cb5"/>
+<text x="846" y="287" fill="#142942" font-weight="400" text-anchor="end">74,025</text>
+<text x="20" y="318" fill="#142942" font-weight="400" text-anchor="start">MerLean</text>
+<rect x="243" y="307" width="126.55" height="12" rx="2" fill="#889cb5"/>
+<text x="522" y="318" fill="#142942" font-weight="400" text-anchor="end">338.38</text>
+<rect x="552" y="307" width="100.25" height="12" rx="2" fill="#889cb5"/>
+<text x="846" y="318" fill="#142942" font-weight="400" text-anchor="end">134,003</text>
+<text x="20" y="349" fill="#142942" font-weight="400" text-anchor="start">Meta RepoProver</text>
+<rect x="243" y="338" width="144.49" height="12" rx="2" fill="#889cb5"/>
+<text x="522" y="349" fill="#142942" font-weight="400" text-anchor="end">386.34</text>
+<rect x="552" y="338" width="197.26" height="12" rx="2" fill="#889cb5"/>
+<text x="846" y="349" fill="#142942" font-weight="400" text-anchor="end">263,670</text>
+<text x="20" y="380" fill="#142942" font-weight="400" text-anchor="start">LEAN-formalization-loop</text>
+<rect x="243" y="369" width="152.85" height="12" rx="2" fill="#889cb5"/>
+<text x="522" y="380" fill="#142942" font-weight="400" text-anchor="end">408.69</text>
+<rect x="552" y="369" width="116.09" height="12" rx="2" fill="#889cb5"/>
+<text x="846" y="380" fill="#142942" font-weight="400" text-anchor="end">155,165</text>
+<text x="20" y="411" fill="#142942" font-weight="400" text-anchor="start">AxProverBase</text>
+<rect x="243" y="400" width="171.27" height="12" rx="2" fill="#889cb5"/>
+<text x="522" y="411" fill="#142942" font-weight="400" text-anchor="end">457.94</text>
+<rect x="552" y="400" width="126.09" height="12" rx="2" fill="#889cb5"/>
+<text x="846" y="411" fill="#142942" font-weight="400" text-anchor="end">168,536</text>
+<text x="20" y="442" fill="#142942" font-weight="400" text-anchor="start">Lean Constellation</text>
+<rect x="243" y="431" width="185.62" height="12" rx="2" fill="#889cb5"/>
+<text x="522" y="442" fill="#142942" font-weight="400" text-anchor="end">496.31</text>
+<rect x="552" y="431" width="140.46" height="12" rx="2" fill="#889cb5"/>
+<text x="846" y="442" fill="#142942" font-weight="400" text-anchor="end">187,739</text>
+</g>
+</svg>
