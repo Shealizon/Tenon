@@ -119,6 +119,8 @@ def _ask(home, run, config, doc, payload):
                     _schema,
                     config.get("max_agents", 4),
                 )
+        except pilot.CredentialError as exc:
+            raise RunError(exc.message) from exc
         except pilot.CodexError as exc:
             raise RunError("Pilot 暂时不可用，原件与现有解析已保留") from exc
     return result

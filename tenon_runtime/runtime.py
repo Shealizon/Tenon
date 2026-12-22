@@ -28,7 +28,7 @@ from . import budget
 from .acquisition import Acquisitions
 from .conditional import PremiseTimeout
 from . import connections, flash, model_language, model_view, role_models
-from .codex import Codex, CodexCancelled, CodexError, CodexTimeout
+from .codex import Codex, CodexCancelled, CodexError, CodexTimeout, CredentialError
 from .declarations import (
     StaleCandidate,
     block_file,
@@ -239,6 +239,7 @@ class Agents:
         self.inbox_open = False
         self.started = 0
         self.outage = None
+        self.credential_issue = None
         self.incidents = {}
         self.format_guidance = {}
         self.pruned = frozenset()
@@ -247,6 +248,8 @@ class Agents:
         if self.control and not chat and (not waiting or self.control.poll() != "run"):
             self.control.checkpoint(boundary=True)
         if self.outage:
+            if self.credential_issue:
+                raise CredentialError(self.credential_issue)
             raise CodexError("模型服务异常，已停止新请求。恢复后可用 resume 续跑", self.outage)
 
     def _success(self):
@@ -268,6 +271,8 @@ class Agents:
             first, when = self.incidents.get(category, (key, now))
             shared = category in self.TRANSIENT and first != key and now - when <= 30
             if not self.outage and (category in self.GLOBAL or shared):
+                if isinstance(exc, CredentialError):
+                    self.credential_issue = exc.message
                 self.outage = category
                 self.db.event("model_service_paused", name, model=model, category=category, shared=shared)
                 self.condition.notify_all()
@@ -529,6 +534,9 @@ class Agents:
             except CodexCancelled:
                 self._check_admission(False)
                 raise
+            except CredentialError as exc:
+                self._failure(name, goal, exc, lease[2])
+                raise
             finally:
                 self.db.end_turn(name, round((time.monotonic() - start) * 1000), success)
 
@@ -609,7 +617,7 @@ class Agents:
                     except CodexError as exc:
                         # An explicit, unmetered read-only chat must not
                         # trigger background retries or reset a work thread.
-                        if chat or alternative:
+                        if chat or (alternative and not isinstance(exc, CredentialError)):
                             raise
                         self._check_admission(chat)
                         category = self._failure(name, key, exc, lease[2])
@@ -2934,6 +2942,8 @@ class Supervisor:
                 )
                 try:
                     decision, advice = self._doctor_advice(goal, evidence, signature, signature)
+                except CredentialError:
+                    raise
                 except CodexError:
                     # Doctor is advisory. Do not recursively retry a failing Doctor.
                     self.control.checkpoint(boundary=True)
@@ -5410,6 +5420,8 @@ class Supervisor:
             request = self.control.poll()
             if request in ("pause", "stop"):
                 state, detail = ("paused" if request == "pause" else "stopped"), "按请求中断"
+            elif isinstance(exc, CredentialError):
+                state, detail = "paused", exc.message
             elif isinstance(exc, CodexError) and exc.category == "usage_limit":
                 state, detail = "paused", "模型服务额度受限，请检查服务商余额或用量限制后继续。"
             else:

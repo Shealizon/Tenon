@@ -13,7 +13,7 @@ import uuid
 
 from . import budget, connections, model_language, role_models, pilot_drafts as drafts, pilot_images
 from .background import lease, preview, publish, spawn
-from .codex import Codex, CodexCancelled, CodexError, DEFAULT_MODEL
+from .codex import Codex, CodexCancelled, CodexError, CredentialError, DEFAULT_MODEL
 from .commission import validate_documents
 from .monitor_data import _local_owner, _read, _visible
 from .slots import SlotsChanged, model_slot
@@ -1545,6 +1545,8 @@ class _Request:
             reply, card, session = self._answer()
         except CodexCancelled:
             error = "回复已停止"
+        except CredentialError as exc:
+            error = exc.message
         except CodexError as exc:
             if connections.is_api(self.model):
                 error = {
@@ -1611,6 +1613,10 @@ class _Request:
                     request = db.execute(
                         "INSERT INTO usage(thread,started,model) VALUES(?,?,?)", (self.key, now(), model)
                     ).lastrowid
+            if request is not None and kind == "request_rejected" and budget.local_denial(data):
+                # A rotated key can revoke the local lease after turn_started, before sending.
+                with _store(self.home) as db:
+                    db.execute("DELETE FROM usage WHERE id=? AND session IS NULL", (request,))
             if kind == "token_usage":
                 session, total = data["thread_id"], data["total"]
                 with _store(self.home) as db:

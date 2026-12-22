@@ -245,13 +245,15 @@ def model_stats(conn, state, slots):
     setup = prepared = None
     busy_ms = accepted = slot_adjustment = 0
     models, threads, metered, totals = set(), set(), set(), {}
+    local_denials = set()
     counters = ("input_tokens", "cached_input_tokens", "output_tokens")
     incomplete = False
     current, finished, groups, misses = {}, {}, {}, []
     generation = 0
     for e in conn.execute("""SELECT id,time,kind,agent,data FROM events WHERE kind IN
             ('setup','prepared','start','model_request','chat_request','model_result','turn_interrupted','state',
-             'accepted','thread_resumed','turn_started','token_usage','context_compacted','concurrency_changed') ORDER BY id"""):
+             'accepted','thread_resumed','turn_started','token_usage','request_rejected',
+             'context_compacted','concurrency_changed') ORDER BY id"""):
         if e["kind"] in ("setup", "prepared"):
             if e["kind"] == "setup" and setup is None:
                 setup = datetime.fromisoformat(e["time"].replace("Z", "+00:00"))
@@ -309,6 +311,14 @@ def model_stats(conn, state, slots):
                                 entry[field] += usage[field] - (previous or {}).get(field, 0)
                         if "api_cents" in usage:
                             entry["api_cents"] += usage["api_cents"]
+        elif e["kind"] == "request_rejected":
+            call = current.get(e["agent"])
+            if call and budget.local_denial(json.loads(e["data"])):
+                # Count the failed attempt, but its zero usage is known. A lease
+                # revoked after turn_started must not reset an existing thread.
+                local_denials.add(call["event"])
+                if thread := call.pop("thread", None):
+                    totals.setdefault(thread, dict(total=0, **dict.fromkeys(counters, 0)))
         elif e["kind"] == "turn_interrupted":
             interrupted.add(e["agent"])
         elif e["kind"] == "model_result":
@@ -385,12 +395,15 @@ def model_stats(conn, state, slots):
             if "api_cents" in entry:
                 result["api_cents"] = entry["api_cents"]
             metrics["by_model"][model] = result
-    if totals and all(k in entry for entry in totals.values() for k in counters):
+    if (totals or local_denials) and all(k in entry for entry in totals.values() for k in counters):
         metrics["usage"] = token_metrics(
             *(sum(entry[k] for entry in totals.values()) for k in counters), models
         )
         metrics["usage"]["partial"] = (
-            incomplete or not clock.valid or len(metered) != requests or len(totals) != len(threads)
+            incomplete
+            or not clock.valid
+            or len(metered) + len(local_denials) != requests
+            or len(totals) != len(threads)
         )
     return dict(
         efforts=efforts,

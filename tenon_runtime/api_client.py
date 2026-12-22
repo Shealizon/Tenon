@@ -1,7 +1,7 @@
 """One Chat Completions request per Tenon turn. Only the host executes actions."""
 
 import hashlib
-from http.client import HTTPConnection, HTTPSConnection, HTTPException
+from http.client import HTTPConnection, HTTPSConnection, HTTPException, HTTPResponse
 import json
 import os
 from pathlib import Path
@@ -15,11 +15,12 @@ import time
 from urllib.parse import urlsplit
 import uuid
 
-from . import connections, flash
+from . import connections, credentials, flash
 from .codex import (
     CodexCancelled,
     CodexError,
     CodexTimeout,
+    CredentialError,
     _INSTRUCTIONS,
     _SEARCH_INSTRUCTIONS,
     _category,
@@ -60,6 +61,9 @@ def _exchange(config, key, path, payload, timeout, cancel=None):
     url = urlsplit(connections.validate_url(config["base_url"]))
     deadline = time.monotonic() + timeout
     _check(cancel, deadline)
+    handle = key if isinstance(key, credentials.Handle) else None
+    if handle:
+        key = ""
     if not path.startswith("/") or path.startswith("//") or "\r" in key or "\n" in key:
         raise CodexError("无效的 API 请求", "invalid_request")
     body = _encode(payload).encode() if payload is not None else None
@@ -86,12 +90,22 @@ def _exchange(config, key, path, payload, timeout, cancel=None):
 
     def receive():
         try:
-            conn.connect()
-            connected.append(conn.sock)
-            if closing.is_set() or time.monotonic() >= deadline:
-                return
-            conn.request("POST" if payload is not None else "GET", target, body=body, headers=headers)
-            with conn.getresponse() as response:
+            if handle:
+                channel = handle.connect(path, timeout, headers.get("x-opencode-session"))
+                connected.append(channel)
+                if body:
+                    channel.sendall(body)
+                channel.shutdown(socket.SHUT_WR)
+                response = HTTPResponse(channel)
+                response.begin()
+            else:
+                conn.connect()
+                connected.append(conn.sock)
+                if closing.is_set() or time.monotonic() >= deadline:
+                    return
+                conn.request("POST" if payload is not None else "GET", target, body=body, headers=headers)
+                response = conn.getresponse()
+            with response:
                 if not 200 <= response.status < 300:
                     status = response.status
                     category = {402: "usage_limit", 404: "model_unavailable", 408: "timeout"}.get(
@@ -128,11 +142,15 @@ def _exchange(config, key, path, payload, timeout, cancel=None):
                     return
                 send((data, False))
                 send(None)
+        except CredentialError as exc:
+            send(exc)
         except (TimeoutError, socket.timeout):
             send(CodexTimeout("API 请求超时"))
         except (OSError, HTTPException, ValueError, TypeError, UnicodeError):
             send(CodexError("无法连接 API", "api_connection"))
         finally:
+            if handle and connected:
+                connected[0].close()
             conn.close()
 
     # Poll on the caller's thread so cancellation also works before the first byte.
@@ -153,7 +171,7 @@ def _exchange(config, key, path, payload, timeout, cancel=None):
             raw, stream = item
             try:
                 packet = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
-                if len(key) >= 8 and key in _encode(packet):
+                if isinstance(key, str) and len(key) >= 8 and key in _encode(packet):
                     raise CodexError("API 响应包含凭据", "invalid_output")
             except (ValueError, RecursionError):
                 raise CodexError("API 响应格式错误", "invalid_output") from None
@@ -282,7 +300,7 @@ def _result(raw, schema, key=""):
         value = json.loads(raw, object_pairs_hook=_unique)
         encoded = _encode(value)
         encoded.encode()  # Reject non-finite numbers and broken surrogate pairs.
-        if len(key) >= 8 and key in encoded:
+        if isinstance(key, str) and len(key) >= 8 and key in encoded:
             raise CodexError("API 响应包含凭据", "invalid_output")
         issue = _mismatch(value, schema) if isinstance(value, dict) else ("type", "$", schema)
         if issue is None:
@@ -360,9 +378,9 @@ def _complete(config, key, body, schema, timeout, cancel=None, usage=None, previ
             raise _format_error("json/syntax", "$", schema) from None
         if size > _LIMIT:
             raise _format_error("json/truncated", "$", schema)
-        start = max(0, len(text) - len(key))
+        start = max(0, len(text) - len(key)) if isinstance(key, str) else 0
         text += delta
-        if len(key) >= 8 and key in text[start:]:
+        if isinstance(key, str) and len(key) >= 8 and key in text[start:]:
             raise CodexError("API 响应包含凭据", "invalid_output")
         finished = choice.get("finish_reason")
         if preview and len(text) <= 131072 and (finished or time.monotonic() >= next_preview):
@@ -601,8 +619,12 @@ class ApiClient:
             config = dict(config, _go_session=thread)
         try:
             key = connections.secret(self.home, config)
-        except RunError:
-            raise CodexError("无法读取 API 凭据", "authentication") from None
+        except RunError as exc:
+            if self.on_event:
+                self.on_event(
+                    "request_rejected", dict(thread_id=thread, category="authentication", local=True)
+                )
+            raise CredentialError(str(exc)) from None
 
         def persist():
             if not search:
@@ -701,7 +723,7 @@ class ApiClient:
                 dict(type="image_url", image_url={"url": url}) for url in images
             ]
         messages.append(dict(role="user", content=content))
-        if len(key) >= 8 and key in _encode(messages):
+        if isinstance(key, str) and len(key) >= 8 and key in _encode(messages):
             raise CodexError("请移除消息中的凭据", "invalid_request")
         if thread_id is None:
             persist()
@@ -741,7 +763,9 @@ class ApiClient:
             emit("turn_completed")
             return thread, value
         except CodexError as exc:
-            if getattr(exc, "rejected", False):
+            if isinstance(exc, CredentialError):
+                emit("request_rejected", category="authentication", local=True)
+            elif getattr(exc, "rejected", False):
                 emit("request_rejected")
             detail = {"diagnostic": exc.diagnostic} if hasattr(exc, "diagnostic") else {}
             if flash.enabled(config) and hasattr(exc, "syntax_reason"):

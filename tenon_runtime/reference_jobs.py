@@ -8,6 +8,7 @@ import sqlite3
 from uuid import uuid4
 
 from . import background, references as refs
+from .codex import CredentialError
 from .state import RunError, encode, now
 
 _ALLOWED = {"recognize", "import", "upload", "copy", "parse", "deep"}
@@ -203,6 +204,7 @@ def _start(db, home, run, job, language):
 def _work(payload):
     home, run, job = Path(payload["home"]), payload["run"], payload["job"]
     folder = _folder(home, run)
+    credential_issue = None
     while True:
         with refs._store(folder) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -233,11 +235,13 @@ def _work(payload):
             op = item["action"]
             if op not in _ALLOWED or op != row["op"]:
                 raise RunError("文献批次操作无效")
-            doc = refs.dispatch(home, dict(item, run=run), language=payload.get("language"))
             if op == "import" and item.get("analyze") is True:
-                doc = refs.dispatch(
-                    home, dict(action="deep", run=run, id=doc["id"]), language=payload.get("language")
-                )
+                doc = refs.dispatch(home, dict(item, run=run), language=payload.get("language"))
+                item = dict(action="deep", id=doc["id"])
+            # Continue local imports and parsing. Retry denied Pilot work only on batch_retry.
+            if item["action"] == "deep" and credential_issue:
+                raise RunError(credential_issue)
+            doc = refs.dispatch(home, dict(item, run=run), language=payload.get("language"))
             if op == "recognize":
                 if not doc["items"]:
                     raise RunError("未匹配到文献")
@@ -248,6 +252,8 @@ def _work(payload):
                     raise RunError("解析失败" if doc.get("parsed") else "未提取到正文")
         except _ERRORS as exc:
             error = str(exc) if isinstance(exc, RunError) else "文献处理失败，请重试"
+            if isinstance(exc.__cause__, CredentialError):
+                credential_issue = exc.__cause__.message
         with refs._store(folder) as db:
             db.execute(
                 """UPDATE batches SET state=?, result=?, error=?, pid=NULL,

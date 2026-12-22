@@ -1,19 +1,25 @@
 """Offline API calls. Exercise real slots, accounting, resume and the proof queue."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
+import time
 import unittest
 from unittest.mock import patch
 
 from tenon_runtime import api_client as api
-from tenon_runtime.codex import CodexError
+from tenon_runtime import budget, pilot, presets, reference_enrich
+from tenon_runtime.codex import CodexError, CredentialError
 from tenon_runtime.protocol import obj
+from tenon_runtime.recovery import inspect_run
 from tenon_runtime.runtime import OutputDeferred
-from tenon_runtime.state import BudgetExhausted, Halt, encode
+from tenon_runtime.state import BudgetExhausted, Halt, RunError, encode
 
 if __package__:
     from . import test_mode_policy as policy
+    from .local_workers import spawn
 else:
     import test_mode_policy as policy
+    from local_workers import spawn
 
 
 class OutputRecoveryTests(unittest.TestCase):
@@ -138,6 +144,89 @@ class OutputRecoveryTests(unittest.TestCase):
         self.assertEqual(self.events("model_service_paused")[0]["category"], "usage_limit")
         self.assertFalse(self.events("model_retry") or self.events("budget_exhausted"))
         self.assertFalse(self.events("accepted") or self.events("rejected"))
+
+    def test_local_denial_stops_waiters_releases_budget_and_preserves_checkpoint(self):
+        self.db.assign([dict(self.assignment, agent="prover:child", goal="child")])
+        self.answers = ['{"message":"before"}', '{"message":"after"}']
+        self.assertEqual(self.turn()["message"], "before")
+        before = self.db.pending()
+
+        def queued():
+            # One seat, four competing calls. Only the first may try to read the key.
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                calls = [pool.submit(self.turn) for _ in range(4)]
+                for call in calls[1:]:
+                    with self.assertRaises(CredentialError):
+                        call.result()
+                calls[0].result()
+
+        with (
+            patch.object(self.sup, "_cycle", side_effect=queued),
+            patch.object(api.connections, "secret", side_effect=RunError("PRIVATE")) as read,
+        ):
+            self.sup.run()
+        read.assert_called_once()
+        self.assertEqual(self.db.info()["state"], "paused")
+        self.assertEqual(self.db.info()["detail"], CredentialError.MESSAGES[0])
+        self.assertEqual(self.db.pending(), before)
+        self.assertEqual(len(self.events("model_service_paused")), 1)
+        self.assertFalse(self.events("model_retry") or self.events("doctor_requested"))
+        self.assertNotIn("PRIVATE", str(self.db.events()))
+        with self.db.connect() as db:
+            view = budget.snapshot(db)
+        self.assertEqual((view["turns"], view["in_flight"]), (1, 0))
+        self.assertTrue(view["token_complete"])
+        self.assertFalse(view["api_incomplete"])
+        health = inspect_run(self.db)
+        self.assertTrue(health["ok"], health["issues"])
+        self.assertEqual(health["requests"], 1)
+        self.sup = self.reopen()
+        self.addCleanup(self.sup.agents.close)
+        self.assertEqual(self.turn()["message"], "after")
+        self.assertEqual(len(self.events("thread_resumed")), 1)
+        self.assertEqual(len(self.sent), 2)
+
+    def test_pilot_denial_is_actionable_and_unbilled(self):
+        denied, missing = CredentialError.MESSAGES[:2]
+        for msg, refusal in (
+            (denied, patch.object(api.connections, "secret", side_effect=RunError(denied))),
+            (missing, patch.object(api, "_complete", side_effect=CredentialError(missing))),
+        ):
+            with (
+                self.subTest(message=msg),
+                patch.object(pilot, "spawn", spawn),
+                refusal as read,
+                patch.object(pilot.Codex, "turn", side_effect=AssertionError) as native,
+            ):
+                home = self.db.home
+                key = pilot.dispatch(home, dict(action="send", message="你好"))["thread"]["id"]
+                for _ in range(200):
+                    view = pilot.dispatch(home, dict(action="read", thread=key))
+                    if view["status"] in ("idle", "error"):
+                        break
+                    time.sleep(0.01)
+                self.assertEqual(view["status"], "error")
+                self.assertEqual(view["error"], msg)
+                self.assertEqual(view["settings"]["calls"], 0)
+                self.assertEqual(len(view["messages"]), 1)
+                self.assertFalse(self.sent)
+                read.assert_called_once()
+                native.assert_not_called()
+
+    def test_denial_reaches_doctor_curator_and_reference_parsing(self):
+        from types import SimpleNamespace
+
+        home, config = self.db.home, self.db.info()["config"]
+        src = SimpleNamespace(config=config, available={}, run=self.db.id)
+        message = CredentialError.MESSAGES[2]
+        with patch.object(api.connections, "secret", side_effect=RunError(message)):
+            with self.assertRaisesRegex(RunError, message):
+                presets._curate(home, src, [], "all", None, "", progress=lambda _: None, revision=None)
+            with self.assertRaisesRegex(RunError, message):
+                reference_enrich._ask(home, "", config, {"id": "doc"}, {})
+            with self.assertRaisesRegex(CredentialError, message):
+                self.sup.agents.diagnose("child", {})
+        self.assertFalse(self.sent or self.events("model_retry") or self.events("doctor_decision"))
 
     def test_scheduler_requeues_then_pauses_without_touching_the_lean_gate(self):
         # Keep the only active assignment pinned while the provider fails.

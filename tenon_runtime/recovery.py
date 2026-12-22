@@ -141,7 +141,7 @@ def _journal(db, report, issue, live):
         budget.check(config)
         counts, scope, assigned, edits = Counter(), None, set(), {}
         pending, high_water = set(), {}
-        responses = tokens = previous_calls = 0
+        responses = tokens = previous_calls = local_denials = 0
         api_cents, api_incomplete = 0, False
         for kind, agent, text in conn.execute("SELECT kind,agent,data FROM events ORDER BY id"):
             data = _object(text)
@@ -164,6 +164,10 @@ def _journal(db, report, issue, live):
                 previous_calls, responses, tokens = usage["requests"], usage["responses"], usage["tokens"]
             if kind == "model_request":
                 pending.add(agent)
+            elif kind == "request_rejected" and agent in pending and budget.local_denial(data):
+                # The agent acquired a turn, but no API request left this machine.
+                pending.remove(agent)
+                local_denials += 1
             elif kind in ("model_result", "chat_request"):
                 if kind == "model_result" and agent in pending and data.get("success") is True:
                     responses += 1
@@ -190,11 +194,14 @@ def _journal(db, report, issue, live):
                 and data.get("task")
             ):
                 edits[data["task"]] = data.get("revision")
-        calls = counts["model_request"]
+        calls = counts["model_request"] - local_denials
         report["charged_turns"] = config.get("charged_turns", calls)
         report["requests"] = calls + previous_calls
         total = conn.execute("SELECT coalesce(sum(turns),0) FROM agents").fetchone()[0]
-        if report["charged_turns"] != calls + previous_calls or total != calls + counts["chat_request"]:
+        if (
+            report["charged_turns"] != report["requests"]
+            or total != counts["model_request"] + counts["chat_request"]
+        ):
             issue("usage", "请求日志、会话计数或预算不一致，已暂停新增调用")
         meter = config.get("meter")
         if meter and (meter["responses"] != responses or meter["tokens"] != tokens):

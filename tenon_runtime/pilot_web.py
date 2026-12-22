@@ -7,7 +7,7 @@ import unicodedata
 from urllib.parse import unquote, urlsplit
 
 from . import connections
-from .codex import Codex, CodexError, CodexCancelled
+from .codex import Codex, CodexError, CodexCancelled, CredentialError
 from .monitor_data import _visible
 from .monitor_library import _visible as public_text
 from .protocol import array, obj
@@ -287,7 +287,7 @@ internal references or action recommendations. Leave sources empty if no reliabl
                 )
             with client as active:
                 _, response = turn(active, prompt, SCHEMA)
-    except CodexCancelled:
+    except (CodexCancelled, CredentialError):
         raise
     except CodexError as exc:
         if exc.category != "invalid_output" or not evidence.links:

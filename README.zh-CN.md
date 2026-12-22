@@ -194,6 +194,8 @@ python -m unittest discover -s tests
 
 [pyproject.toml](pyproject.toml) 定义命令行入口和随包分发的 Lean 文件。[MANIFEST.in](MANIFEST.in) 将示例、测试和实验数据加入源码包。核心运行时使用 Python 标准库。提取 PDF 文字时，macOS 使用 PDFKit，Linux 使用 `pdftotext`。
 
+macOS 上的 API 连接使用独立的钥匙串程序。桌面包已经内置，单独安装核心时首次使用会通过 Xcode 命令行工具编译。详见[钥匙串授权](docs/CLI.md#macos-钥匙串)。
+
 </details>
 
 [Apache License 2.0](LICENSE) · [Tenon 仓库合集](https://github.com/stars/Shealizon/lists/tenon)

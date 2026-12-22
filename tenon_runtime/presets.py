@@ -763,7 +763,7 @@ def _curate(home, src, keys, mode, previous, suggested, *, progress, revision):
     """One low priority turn over existing signatures. No editor or shell is delegated."""
     from . import connections
     from .startup import codex_path
-    from .codex import Codex, CodexError, DEFAULT_MODEL
+    from .codex import Codex, CodexError, CredentialError, DEFAULT_MODEL
     from .pilot import check_quota
     from .protocol import array, obj
     from .slots import model_slot
@@ -834,6 +834,8 @@ def _curate(home, src, keys, mode, previous, suggested, *, progress, revision):
                 )
                 with client as active:
                     _, result = active.turn(prompt, schema, effort=effort)
+            except CredentialError as exc:
+                raise RunError(exc.message) from exc
             except CodexError as exc:
                 raise RunError("Curator 暂时不可用，请重试或直接保存为新预设") from exc
     return result, usage

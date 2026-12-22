@@ -6,3 +6,4 @@ include scripts/*.py
 include tests/*.py
 include examples/*.sh
 recursive-include docs *.md *.csv *.py *.svg
+include tenon_runtime/credential_service.m tenon_runtime/credential_http.inc

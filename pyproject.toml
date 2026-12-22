@@ -29,6 +29,7 @@ version = {attr = "tenon_runtime.version.__version__"}
 
 [tool.setuptools.package-data]
 tenon = ["Probe.lean", "ProofUse.lean.inc"]
+tenon_runtime = ["credential_service.m", "credential_http.inc"]
 
 [tool.ruff]
 line-length = 110

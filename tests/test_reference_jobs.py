@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from tenon_runtime import background, reference_jobs, references
+from tenon_runtime.codex import CredentialError
 from tenon_runtime.state import RunError
 
 
@@ -119,6 +120,30 @@ class ReferenceJobs(unittest.TestCase):
             launch.assert_called_once()
             reference_jobs._work(launch.call_args.args[1])
             self.assertFalse(self.call("detail", id=key).get("parsing"))
+
+    def test_denial_suspends_deep_parsing_only_until_explicit_retry(self):
+        docs = [self.call("upload", file=dict(name="notes.md", content=f"Text {i}"))["id"] for i in range(2)]
+        items = [dict(action="deep", id=d) for d in docs]
+        items.insert(1, dict(action="upload", file=dict(name="other.md", content="Offline")))
+        with (
+            patch.object(background, "spawn", return_value=os.getpid()) as launch,
+            patch("tenon_runtime.pilot._client") as client,
+            patch("tenon_runtime.pilot._Request._turn", side_effect=CredentialError()) as turn,
+        ):
+            job = self.call("batch", items=items)["job"]
+            reference_jobs._work(launch.call_args.args[1])
+            first, local, last = self.wait(job)
+            self.assertEqual(first["error"], CredentialError.MESSAGES[0])
+            self.assertEqual(last["error"], first["error"])
+            self.assertEqual(local["state"], "done")
+            client.assert_called_once()
+            turn.assert_called_once()
+            turn.side_effect = None
+            turn.return_value = "session", {}
+            self.call("batch_retry", job=job)
+            reference_jobs._work(launch.call_args.args[1])
+            self.assertEqual([r["state"] for r in self.wait(job)], ["done"] * 3)
+            self.assertEqual(turn.call_count, 3)
 
     def test_pending_link_resolution_is_reclaimed_once_without_private_lookup(self):
         first, second = [

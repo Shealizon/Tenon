@@ -63,6 +63,22 @@ class CodexError(RuntimeError):
         super().__init__(message if category is None else f"{message} ({category})")
 
 
+class CredentialError(CodexError):
+    """Local API key access failed before the provider received the request."""
+
+    rejected = credential_error = True
+    MESSAGES = (
+        "钥匙串未授权，请在模型连接中重新授权",
+        "未找到 API 密钥，请重新保存",
+        "凭据服务不可用，请检查 Tenon 安装",
+        "授权已超时，请重试",
+    )
+
+    def __init__(self, message=None):
+        self.message = message if message in self.MESSAGES else self.MESSAGES[0]
+        super().__init__(self.message, "authentication")
+
+
 class CodexCancelled(CodexError):
     """The caller or the server interrupted the turn."""
 

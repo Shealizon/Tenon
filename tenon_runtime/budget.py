@@ -327,6 +327,11 @@ def settle(db, name, success):
     _save(db, config)
 
 
+def local_denial(data):
+    """Only a rejected local authorization can release the request debit."""
+    return data.get("local") is True and data.get("category") == "authentication"
+
+
 def observe(db, name, kind, data):
     config = _read(db)
     meter = _meter(db, config)
@@ -350,9 +355,13 @@ def observe(db, name, kind, data):
             revision=meter.get("revision", 0) + 1,
         )
     elif kind == "request_rejected" and name in meter.get("api_pending", {}):
-        # HTTP pre-generation rejection counts as an attempt, with no generated tokens.
+        # An HTTP rejection counts as an attempt. A local key denial never reached the provider.
         meter["api_pending"].pop(name)
-        active[name] = "rejected"
+        if local_denial(data):
+            active.pop(name)
+            config["charged_turns"] -= 1
+        else:
+            active[name] = "rejected"
     elif kind == "turn_started" and active.get(name) == "requested":
         active[name] = "started"
     elif kind == "token_usage":

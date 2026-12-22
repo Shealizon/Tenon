@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tenon_runtime import papers, pilot, pilot_web
-from tenon_runtime.codex import CodexCancelled, CodexError
+from tenon_runtime.codex import CodexCancelled, CodexError, CredentialError
 from tenon_runtime.pilot_tools import PilotTools
 from tenon_runtime.state import RunError
 
@@ -104,6 +104,9 @@ class PilotWebTests(unittest.TestCase):
         self.assertNotIn("PRIVATE_FAILURE", str(failed))
         turn.side_effect = CodexCancelled("stop")
         with self.assertRaises(CodexCancelled):
+            self.search(turn)
+        turn.side_effect = CredentialError()
+        with self.assertRaises(CredentialError):
             self.search(turn)
         evidence = pilot_web.Evidence()
         for url in [

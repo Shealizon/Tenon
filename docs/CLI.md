@@ -70,6 +70,20 @@ tenon pilot search '加零' --run "$id" --json
 
 `connection discover` 主动探测本机可用的模型。常规轮询只需 `connection list`。`project events --before N` 按事件编号向前翻页，`project activity` 查询 Owner 的活动，`project index` 读取命题索引，`project doctor` 检查项目。暂停时用 `project quota` 刷新订阅额度。以上项目操作均带 `--run "$id"`。读取已验收的 Lean 证明用 `library accepted --run "$id" --goal 目标ID`。
 
+### macOS 钥匙串
+
+桌面包内置 `Tenon Credentials`。单独安装核心时，首次使用已保存的 API 密钥会用 Xcode Command Line Tools 在本机编译并签名同一程序。Codex 登录和无密钥的本地连接不需要这个组件。
+
+旧版连接第一次使用时，先运行 `tenon connection list --json`，取目标连接的 `id` 和最外层的 `version`，再执行下列命令。面板内的等效操作是「设置 → 账号与模型 → 编辑连接 → 重新授权」。
+
+```sh
+tenon connection authorize --id "$connection_id" --version "$version" --json
+```
+
+核对旧连接的服务地址。若 macOS 请求授权，请核对程序 `Tenon Credentials` 与条目 `Tenon API`。仅在信任该程序并允许后台持续使用此条目时选择「始终允许」。命令会在新进程中静默复查权限，不会发起付费测试。程序签名变化或钥匙串重新上锁后可能需要重新授权。授权后可用 `tenon resume --run "$id"` 继续已暂停的证明。
+
+普通调用禁用钥匙串交互。每个核心进程对同一连接复用专用进程，空闲约 120 秒后回收，连续使用满 5 分钟后下次请求重新获取授权状态。在途请求可完成，换钥与删除后新请求必须重新取得有效引用。密钥留在系统钥匙串和专用进程内，连接列表仅返回 `has_key`。本地拒绝保留尝试记录，计零 Token，不扣请求预算。服务商返回的 HTTP 错误仍按实际请求记录。
+
 ### 资料批次
 
 `reference shelf` 查询全局资料库。`reference upload --file 论文.pdf`、`reference identify --input -`（传 `{"text":"…"}`）等工作区操作默认使用全局库，指定 `--run "$id"` 改为项目资料。`reference list --run "$id"`、`reference search` 等原有角色工具仍遵守运行授权。

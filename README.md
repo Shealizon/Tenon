@@ -194,6 +194,8 @@ python -m unittest discover -s tests
 
 [pyproject.toml](pyproject.toml) defines the commands and bundled Lean helpers. [MANIFEST.in](MANIFEST.in) includes the examples, test suite and benchmark data in the source distribution. The core uses the Python standard library. PDF extraction uses PDFKit on macOS and `pdftotext` on Linux.
 
+On macOS, saved API connections use a dedicated Keychain client. The desktop bundle includes it. The standalone core builds it on first use with Xcode Command Line Tools. See [Keychain authorization](docs/CLI.md#macos-钥匙串).
+
 </details>
 
 [Apache License 2.0](LICENSE) · [Tenon repositories](https://github.com/stars/Shealizon/lists/tenon)

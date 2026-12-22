@@ -124,6 +124,37 @@ class RunProfileTests(unittest.TestCase):
         self.assertTrue(model_stats(self.conn, "paused", 4)["performance"]["usage"]["partial"])
         self.assertIsNone(token_metrics(0, 0, 1, {"other"})["standard_credits"])
 
+    def test_only_explicit_local_denial_accounts_for_zero_tokens(self):
+        def attempt(local, thread=None):
+            self.emit("model_request", model="api:0123456789abcdef:demo")
+            if thread:
+                self.emit("turn_started", thread_id=thread, turn_id="deny")
+            self.emit("request_rejected", category="authentication", local=local)
+            self.emit("model_result", duration_ms=20, success=False)
+            return model_stats(self.conn, "paused", 4)
+
+        first = attempt(True)
+        self.assertEqual(first["performance"]["usage"]["tokens"], 0)
+        self.assertFalse(first["performance"]["usage"]["partial"])
+        self.assertFalse(attempt(True, "revoked")["performance"]["usage"]["partial"])
+        self.emit("model_request", model="api:0123456789abcdef:demo")
+        self.emit("turn_started", thread_id="ok", turn_id="valid")
+        self.emit(
+            "token_usage",
+            thread_id="ok",
+            turn_id="valid",
+            input_tokens=100,
+            cached_input_tokens=70,
+            output_tokens=10,
+            total=110,
+        )
+        self.emit("model_result", duration_ms=1, success=True)
+        after = attempt(True, "ok")
+        self.assertEqual((after["calls"], after["failed_calls"]), (4, 3))
+        self.assertEqual(after["performance"]["usage"]["tokens"], 110)
+        self.assertFalse(after["performance"]["usage"]["partial"])
+        self.assertTrue(attempt(False)["performance"]["usage"]["partial"])
+
     def test_reused_thread_with_historical_total_only_events(self):
         for idx in range(2):
             self.emit("model_request", model="gpt-6.3-astra")

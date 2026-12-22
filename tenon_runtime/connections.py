@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
-import ctypes as ct
+from copy import deepcopy
 import fcntl
 import ipaddress
 import json
@@ -15,7 +15,8 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from tenon.store import write
-from .codex import DEFAULT_MODEL as DEFAULT_MODEL, CodexError
+from . import credentials
+from .codex import DEFAULT_MODEL as DEFAULT_MODEL, CodexError, CredentialError
 from .slots import model_slot, validate_slots
 from .state import RunError, run_ids, run_path
 
@@ -116,53 +117,28 @@ def validate_url(url):
     return url.rstrip("/")
 
 
-def _vault(ref, op, key=None):
+def _vault(ref, op, key=None, *, config, home):
     """No secrets in argv, inherited environments, project files or events."""
     if not re.fullmatch("[0-9a-f]{32}", ref):
         raise RunError("凭据引用无效")
+    if sys.platform == "darwin":
+        return credentials.access(ref, op, key, config, home)
     try:
-        if sys.platform != "darwin":
-            cmd = ["secret-tool", {"set": "store", "get": "lookup", "delete": "clear"}[op]]
-            if op == "set":
-                cmd.append("--label=Tenon API")
-            p = subprocess.run(
-                cmd + ["application", "tenon", "connection", ref],
-                input=key,
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=True,
-            )
-            return p.stdout.strip()
-        # Pass byte buffers directly to Security.framework, including on rotation.
-        lib = ct.CDLL("/System/Library/Frameworks/Security.framework/Security")
-        service, account = b"Tenon API", ref.encode()
-        args = (None, len(service), service, len(account), account)
+        cmd = ["secret-tool", {"set": "store", "get": "lookup", "authorize": "lookup", "delete": "clear"}[op]]
         if op == "set":
-            data = key.encode()
-            if not lib.SecKeychainAddGenericPassword(*args, len(data), data, None):
-                return
-        else:
-            length, ptr, item = ct.c_uint32(), ct.c_void_p(), ct.c_void_p()
-            status = lib.SecKeychainFindGenericPassword(
-                *args, ct.byref(length), ct.byref(ptr), ct.byref(item)
-            )
-            if op == "delete" and status == -25300:
-                return  # Already removed.
-            if status == 0:
-                try:
-                    if op == "get":
-                        return ct.string_at(ptr, length.value).decode()
-                    if not lib.SecKeychainItemDelete(item):
-                        return
-                finally:
-                    lib.SecKeychainItemFreeContent(None, ptr)
-                    ct.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation").CFRelease(
-                        item
-                    )
-    except (OSError, AttributeError, ValueError, subprocess.SubprocessError):
-        pass
-    raise RunError("无法访问系统钥匙串，请解锁后重试")
+            cmd.append("--label=Tenon API")
+        result = subprocess.run(
+            cmd + ["application", "tenon", "connection", ref],
+            input=key,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+        if op == "get":
+            return result.stdout.strip()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise RunError("无法访问系统钥匙串，请解锁后重试") from None
 
 
 def _read(home):
@@ -247,7 +223,7 @@ def resolve(home, model):
 
 
 def secret(home, config):
-    return _vault(config["key_id"], "get") if config.get("key_id") else ""
+    return _vault(config["key_id"], "get", config=config, home=home) if config.get("key_id") else ""
 
 
 def client(cwd, *, home, model, **kwargs):
@@ -491,17 +467,41 @@ def dispatch(home, data, *, observed_codex=None):
         c, key = _connection(data.get("connection"), _read(home)["connections"])
         try:
             return _probe(home, c, key, action == "probe")
+        except CredentialError as exc:
+            raise RunError(exc.message) from None
         except (CodexError, ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
             if getattr(exc, "category", None) == "authentication":
                 raise RunError("鉴权失败，请检查 API Key") from None
             raise RunError("模型测试失败，请检查地址、密钥和模型设置") from None
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (home / ".connections.lock").open("ab") as fd:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if action == "authorize" else 0))
+        except BlockingIOError:
+            raise RunError("模型连接正在更新，请稍后重试") from None
         state = _read(home)
         if data.get("version") != state["version"] or type(data["version"]) is not int:
             raise RunError("模型连接已更新，请重新打开设置")
         rows = state["connections"]
+        if action == "authorize":
+            item = next((c for c in rows if c["id"] == data.get("id")), None)
+            if not item or not item.get("key_id"):
+                raise RunError("未找到 API 密钥，请重新保存")
+            ref = item["key_id"]
+            credentials.invalidate(ref)
+            _vault(ref, "authorize", config=item, home=home)
+            if sys.platform == "darwin":
+                # An Allow Once dialog can succeed even when a new supervisor
+                # would be denied. Do not report unattended access in that case.
+                credentials.invalidate(ref)
+                try:
+                    secret(home, item)
+                except RunError as exc:
+                    if str(exc) == CredentialError.MESSAGES[0]:
+                        raise RunError("单次授权已结束，后台任务仍无权访问钥匙串") from None
+                    raise
+            return public(home)
+        original = deepcopy(state)
         retire = added = None
         switching = False
         if action == "defaults":
@@ -574,7 +574,7 @@ def dispatch(home, data, *, observed_codex=None):
                 if key:
                     retire = c["key_id"]
                     added = c["key_id"] = uuid4().hex
-                    _vault(added, "set", key)
+                    _vault(added, "set", key, config=c, home=home)
                 if prior:
                     rows[rows.index(prior)] = c
                 else:
@@ -585,12 +585,19 @@ def dispatch(home, data, *, observed_codex=None):
         try:
             with route_guard(home, switching=True) if switching else nullcontext():
                 write(home / "connections.json", state)
+                if retire:
+                    try:
+                        _vault(retire, "delete", config=prior, home=home)
+                    except Exception:
+                        write(home / "connections.json", original)
+                        raise
+                    finally:
+                        credentials.invalidate(retire)
         except Exception:
             if added:
-                _vault(added, "delete")
+                _vault(added, "delete", config=c, home=home)
+                credentials.invalidate(added)
             raise
-        if retire:
-            _vault(retire, "delete")
     return public(home)
 
 

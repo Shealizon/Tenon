@@ -90,7 +90,7 @@ class ConnectionTests(unittest.TestCase):
     def test_private_metadata_and_rotation(self):
         store = {}
 
-        def keyring(ref, op, key=None):
+        def keyring(ref, op, key=None, **kwargs):
             if op == "set":
                 store[ref] = key
             elif op == "delete":
