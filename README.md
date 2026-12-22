@@ -1,6 +1,6 @@
 # Tenon
 
-[简体中文](README.zh-CN.md) · [Proof replay](https://shealizon.github.io/Tenon-Panel/examples/kakeya/?opening=home&play=1) · [Benchmarks](docs/benchmarks/) · [Quick setup](#quick-setup) · [CLI](docs/CLI.md) · [Agent API](docs/API.md)
+[简体中文](README.zh-CN.md) · [Proof replay](https://shealizon.github.io/Tenon-Panel/examples/kakeya/?opening=home&play=1&lang=en) · [Benchmarks](docs/benchmarks/) · [Quick setup](#quick-setup) · [CLI](docs/CLI.md) · [Agent API](docs/API.md)
 
 **Tenon is a multi-agent framework for proving mathematical results in Lean 4.** Give it a single problem or a paper. A language model extracts the mathematical claims, and Tenon organizes their proofs into a directed acyclic graph (DAG). Each node records a claim, the lemmas it needs and the Lean declaration that proves it.
 
@@ -49,7 +49,7 @@ Each theorem ran three times in each of two comparison studies. The budget per a
 
 </details>
 
-**A full proof.** In the [three-dimensional Kakeya project](https://shealizon.github.io/Tenon-Panel/examples/kakeya/?opening=home&play=1), Tenon verified four estimates for families of tubes and three dimension theorems in Lean. The project ran for 37 h 32 min, excluding pauses. You can [inspect a refuted lemma](https://github.com/Shealizon/Tenon-Panel/tree/main/examples/kakeya) or build the [standalone Lean project](https://github.com/Shealizon/Kakeya-Lean).
+**A full proof.** In the [three-dimensional Kakeya project](https://shealizon.github.io/Tenon-Panel/examples/kakeya/?opening=home&play=1&lang=en), Tenon verified four estimates for families of tubes and three dimension theorems in Lean. The project ran for 37 h 32 min, excluding pauses. You can [inspect a refuted lemma](https://github.com/Shealizon/Tenon-Panel/tree/main/examples/kakeya) or build the [standalone Lean project](https://github.com/Shealizon/Kakeya-Lean).
 
 ## Benchmark comparisons
 
@@ -106,7 +106,7 @@ theorem Demo.result (a b : Nat) : (a + b) + 1 = (b + a) + 1 :=
   congrArg Nat.succ (Demo.swap a b)
 ```
 
-Look for `完整核验通过 2/2 项` and `result · 完成` at the end of the output. Both declarations passed, and Tenon verified that `Demo.result` actually uses `Demo.swap`.
+The final summary should show `2/2`. Tenon checked both declarations and verified that `Demo.result` uses `Demo.swap`.
 
 ## Let the agents prove it
 
@@ -135,6 +135,8 @@ tenon delivery show --run "$id" --json
 ```
 
 **4. Read the result.** Look for `"accepted": true` in the delivery record. If the run paused, `tenon status --run "$id"` shows why. To find the ID again later, run `tenon list`.
+
+In [Tenon Panel 0.21.0](https://github.com/Shealizon/Tenon-Panel#check-the-results), open **Delivery → Axiom audit** to inspect the transitive axioms behind each result and export a JSON report. Lean verification is independent of the Owner’s delivery note.
 
 | Next step | Command |
 | --- | --- |

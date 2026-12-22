@@ -21,7 +21,7 @@ class DraftTests(unittest.TestCase):
         card = self.propose(files=[file])
         request = dict(action="confirm_draft", thread=self.thread, start=True, proposal=card["proposal"])
         work = []
-        result = pilot.dispatch(self.home, request, pending_intake=work)
+        result = pilot.dispatch(self.home, request, pending_intake=work, language="en")
         key = result["id"]
         self.assertTrue(result["preparing"])
         self.assertEqual(pilot.dispatch(self.home, request, pending_intake=work), dict(id=key, applied=True))
@@ -39,6 +39,7 @@ class DraftTests(unittest.TestCase):
         from tenon_runtime import budget, state
 
         stage = state.Journal.select(self.home, key)
+        self.assertEqual(stage.info()["config"]["language"], "en")
         with self.assertRaises(RunError):
             budget.update(stage, {"min_remaining_percent": 50})
         with stage.connect(write=True) as db, self.assertRaises(RunError):
@@ -57,6 +58,7 @@ class DraftTests(unittest.TestCase):
         with self.assertRaises(RunError):
             stage.control("stop", expected_state="preparing")
         self.assertEqual(stage.info()["state"], "paused")
+        self.assertEqual(stage.info()["config"]["language"], "en")
 
     def test_aborted_handoff_releases_lock_and_keeps_the_original(self):
         from tenon_runtime import monitor_data, commission

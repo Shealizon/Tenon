@@ -35,6 +35,7 @@ def _install(home, version, source=None, *, local=False, models=None):
         state = _check(home, version)
         prior = profile_path(home, state=state)
         state.pop("codex_models", None)
+        state.pop("codex_recommended", None)
         auth = None
         if local:
             state.pop("codex_profile", None)
@@ -52,6 +53,20 @@ def _install(home, version, source=None, *, local=False, models=None):
             state["codex_profile"] = key
             if models:
                 state["codex_models"] = models
+                state["codex_recommended"] = getattr(models, "recommended", None)
+                # A shared OAuth session must not inherit unavailable role overrides.
+                pinned = state["defaults"].get("model", "")
+                if pinned and not pinned.startswith("api:"):
+                    if pinned not in models:
+                        state["defaults"] = {}
+                    else:
+                        roles = state["defaults"].get("roles", {})
+                        state["defaults"]["roles"] = {k: v for k, v in roles.items() if v in models}
+                        state["defaults"]["efforts"] = {
+                            k: e
+                            for k, e in state["defaults"].get("efforts", {}).items()
+                            if e in models.get(roles.get(k, pinned), ())
+                        }
         state["version"] += 1
         try:
             if auth:
@@ -93,20 +108,33 @@ def _challenge(result, method):
     return result_view
 
 
+class ModelList(dict):
+    recommended = None
+
+
 def _models(client):
     """Get picker metadata once at login. An unavailable list cannot invalidate OAuth."""
     from .role_models import CODEX_EFFORTS, _name
 
     client._deadline = min(client._deadline, time.monotonic() + 4)
     try:
-        rows = client._rpc("model/list", dict(limit=100, includeHidden=False)).get("data")
+        rows = []
+        params = dict(limit=100, includeHidden=False)
+        for _ in range(8):
+            page = client._rpc("model/list", params)
+            rows.extend(page.get("data") or [])
+            if not page.get("nextCursor") or page["nextCursor"] == params.get("cursor"):
+                break
+            params["cursor"] = page["nextCursor"]
     except (CodexError, OSError, ValueError):
         return {}
-    models = {}
-    for row in rows[:100] if isinstance(rows, list) else ():
+    models = ModelList()
+    for row in rows[:800]:
         if not isinstance(row, dict) or row.get("hidden") or not _name(row.get("model")):
             continue
-        options = row.get("supportedReasoningEfforts")
+        if row.get("isDefault") is True:
+            models.recommended = row["model"]
+        options = row.get("supportedReasoningEfforts", [])
         if isinstance(options, list):
             models[row["model"]] = [
                 x["reasoningEffort"]

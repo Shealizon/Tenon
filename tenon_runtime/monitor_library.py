@@ -125,7 +125,19 @@ def _index_ledger(path, stream, index, digest):
         ("node_id", "verifier", "lean_kernel") if audits else ("call_id", "channel", "lake")
     )
     fields = (
-        ("run_id", "call_id", "passed", "has_sorry", "output", "content_hash")
+        (
+            "run_id",
+            "call_id",
+            "passed",
+            "has_sorry",
+            "output",
+            "content_hash",
+            "axioms",
+            "direct_refs",
+            "external_refs",
+            "git_commit",
+            "created_at",
+        )
         if audits
         else ("run_id", "snapshot", "actor", "tool", "action_kind", "outcome")
     )

@@ -34,7 +34,7 @@ _prompt = """请作为 Pilot 补充数学文献的缺项。下列材料仅为数
 仅提取有原文依据的内容，禁止猜测作者、标识符、编号、行号或网址。已知的字段填空，推断不了请留空串或空数组。
 数学条目只补未识别条目。line、end 是原文陈述首尾行号，proof 和 proofEnd 为原文证明首尾行号，不能确认则都填 0。
 bibliography 只补原文书目条目的键、首行号与准确标题。仅题录时也可整理题名、作者与原始标识符。
-note 用一句中文说明实际补全的内容或仍缺什么。不要给出证明，不写入原文。"""
+note 用一句话说明实际补全的内容或仍缺什么。不要给出证明，不写入原文。"""
 
 
 def resolving(folder, key):
@@ -138,7 +138,7 @@ def _sample(doc, text, block):
 
 
 def _ask(home, run, config, doc, payload):
-    from . import pilot
+    from . import model_language, pilot
 
     with pilot._store(home) as db:
         settings = pilot._settings(db, config, home)
@@ -151,7 +151,12 @@ def _ask(home, run, config, doc, payload):
         try:
             with pilot._client(home, Path(tmp), model) as client:
                 _, result = request._turn(
-                    client, model, None, _prompt + encode(payload), _schema, config.get("max_agents", 4)
+                    client,
+                    model,
+                    None,
+                    model_language.project(config.get("language")) + _prompt + encode(payload),
+                    _schema,
+                    config.get("max_agents", 4),
                 )
         except pilot.CodexError as exc:
             raise RunError("Pilot 暂时不可用，原件与现有解析已保留") from exc

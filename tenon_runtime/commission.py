@@ -522,7 +522,7 @@ def _reserve(args, data, title, intake, location, pending):
     return {"id": stage.id, "preparing": True}
 
 
-def create(home, data, *, pending=None, expected_domains=None):
+def create(home, data, *, pending=None, expected_domains=None, language=None):
     """Prepare one independent, paused run. The runtime never starts on upload."""
     fields = {
         "title",
@@ -537,6 +537,7 @@ def create(home, data, *, pending=None, expected_domains=None):
         "mode",
         "location",
         "request_id",
+        "collection",
         "edit",
         "reuse",
         "budget",
@@ -566,10 +567,15 @@ def create(home, data, *, pending=None, expected_domains=None):
     args.problem = _text(data.get("problem", "")).strip()
     if len(args.problem) > 50000:
         raise RunError("委托内容最多 50,000 字，长文请添加附件")
-    args.max_agents = validate_slots("max_agents", data.get("max_agents", 4))
-    args.lean_slots = validate_slots("lean_slots", data.get("lean_slots", 0))
+    from .preferences import load as run_preferences
+
+    prefs = run_preferences(home) if not data.get("edit") else {}
+    if prefs:
+        args.max_turns = prefs["max_turns"]
+    args.max_agents = validate_slots("max_agents", data.get("max_agents", prefs.get("max_agents", 4)))
+    args.lean_slots = validate_slots("lean_slots", data.get("lean_slots", prefs.get("lean_slots", 0)))
     args.strategy = data.get("strategy", "auto")
-    args.mode = data.get("mode", DEFAULT_MODE)
+    args.mode = data.get("mode", prefs.get("mode", DEFAULT_MODE))
     if args.strategy not in STRATEGIES:
         raise RunError("请选择有效的证明策略")
     if not isinstance(args.mode, str) or args.mode not in MODES:
@@ -591,6 +597,10 @@ def create(home, data, *, pending=None, expected_domains=None):
                     roles=saved.get("role_models", {}),
                     efforts=saved.get("role_efforts", {}),
                 )
+                # Replacing the prepared workspace must preserve the project's original language.
+                language = saved.get("language")
+            if language in ("en", "zh-CN"):
+                intake["language"] = language
             args.model = default["model"]
             roles = data.get("models", {})
             choices = role_models.snapshot(
@@ -643,9 +653,20 @@ def create(home, data, *, pending=None, expected_domains=None):
                 for file in data["files"]:
                     _origin(args.home, file.get("origin"), file["content"])
                 intake["origins"] = origins
+            destination = data.get("collection")
+            if destination:
+                from .collections import attach, group
+
+                if data.get("edit"):
+                    raise RunError("项目集设置无效")
+                group(args.home, destination)
             if pending is not None and not data.get("edit"):
-                return _reserve(args, data, title, intake, location, pending)
-            return _prepare(args, data, title, intake, location)
+                result = _reserve(args, data, title, intake, location, pending)
+            else:
+                result = _prepare(args, data, title, intake, location)
+            if destination:
+                attach(args.home, result["id"], destination)
+            return result
     except (ProofError, OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
         if data.get("environment") or data.get("reuse"):
             raise RunError("未能创建项目，请检查背景工程和本地依赖是否完整、可读") from None

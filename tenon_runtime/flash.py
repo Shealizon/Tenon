@@ -513,7 +513,7 @@ def instructions(schema):
         return None
     guide = (
         "\n只返回一个合法 JSON 对象。键名用双引号，每个键只写一次。"
-        "字符串内换行写成 \\n，反斜杠写成 \\\\。message 用简短中文，不抄代码。"
+        "字符串内换行写成 \\n，反斜杠写成 \\\\。message 要简短，不抄代码。"
         "\n下列为类型签名，| 表示任选一项，数组可为空，每个对象须按同一行给全字段。"
         "\n" + root.replace(field + ":null", field + ":T", 1) + "\nT 只选以下一行。\n" + lines
     )

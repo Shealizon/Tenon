@@ -61,13 +61,13 @@ def _choices(models):
     return tuple(m["slug"] for m in models)
 
 
-def codex_options(home=None, state=None):
+def detected_options(home=None, state=None):
     if home and state is None:
         state = connections._read(home)
-    models = _catalog(home, state)
-    # On a fresh login the app server can list models before its cache is written.
-    # Never import another account's list or modify the CLI's own cache.
-    fallback = (state or {}).get("codex_models") if not models else None
+    # A live, account-scoped list wins over stale CLI metadata. Never merge
+    # it with cached entries that could belong to a different subscription.
+    fallback = (state or {}).get("codex_models")
+    models = () if isinstance(fallback, dict) and fallback else _catalog(home, state)
     levels = {}
     if isinstance(fallback, dict):
         levels = {
@@ -75,14 +75,29 @@ def codex_options(home=None, state=None):
             for name, options in fallback.items()
             if _name(name) and isinstance(options, list)
         }
-    choices = list(dict.fromkeys([DEFAULT_MODEL, *_choices(models), *levels]))
+    choices = list(dict.fromkeys([*_choices(models), *levels]))
     for model in models:
         options = model.get("supported_reasoning_levels")
         if isinstance(options, list):
             levels[model["slug"]] = [
                 x["effort"] for x in options if isinstance(x, dict) and x.get("effort") in CODEX_EFFORTS
             ]
+    from .preferences import preferred_model
+
+    recommended = next((row["slug"] for row in models if row.get("is_default")), None)
+    # The login RPC is scoped to this account, never merge it with another profile.
+    recommended = recommended or (state or {}).get("codex_recommended")
+    best = preferred_model(choices, recommended)
+    if best:
+        choices.remove(best)
+        choices.insert(0, best)
     return choices, levels
+
+
+def codex_options(home=None, state=None):
+    choices, levels = detected_options(home, state)
+    # Offline journals and explicit CLI runs predate account discovery.
+    return choices or [DEFAULT_MODEL], levels
 
 
 def snapshot(config, *, editable, home=None):

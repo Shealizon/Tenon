@@ -936,6 +936,10 @@ class ProofProject:
                     command[0] = str(prefix / "lake")
                     env["PATH"] = str(prefix) + os.pathsep + env.get("PATH", "")
         else:
+            # The desktop interpreter omits the working directory from sys.path.
+            # Pass only this core, never a path supplied by the project.
+            if env.get("PYTHONSAFEPATH"):
+                env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
             command = [sys.executable, "-B", "-m", "tenon", args[0]]
             if args[0] != "plan":
                 call = self._call.get()

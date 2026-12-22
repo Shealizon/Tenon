@@ -1,6 +1,6 @@
 # Tenon Agent API
 
-程序可以通过 `tenon call` 或 `tenon_runtime.Session` 操作同一运行。两个入口共用[工具目录](../tenon_runtime/tools.py)、[授权规则](../tenon_runtime/roles.py)和[执行逻辑](../tenon_runtime/session.py)。本文示例适用于 `tenon-lean 0.18.0`，启动、预算、等待和恢复见 [CLI](CLI.md)。
+程序可以通过 `tenon call` 或 `tenon_runtime.Session` 操作同一运行。两个入口共用[工具目录](../tenon_runtime/tools.py)、[授权规则](../tenon_runtime/roles.py)和[执行逻辑](../tenon_runtime/session.py)。本文示例适用于 `tenon-lean 0.21.0`，启动、预算、等待和恢复见 [CLI](CLI.md)。
 
 - [用 Python 完成一次证明](#用-python-完成一次证明)
 - [发现工具和参数](#发现工具和参数)
@@ -66,7 +66,7 @@ PY
 
 ## 发现工具和参数
 
-在目标机器读取当前安装版本的目录，按角色和任务选择工具。`tenon tools --all --json` 可离线执行，0.18.0 含 53 项。工具可见性还受实际授权、任务状态和工作区影响。
+在目标机器读取当前安装版本的目录，按角色和任务选择工具。`tenon tools --all --json` 可离线列出当前版本的工具。工具可见性还受实际授权、任务状态和工作区影响。
 
 ```sh
 tenon tools --all --json
@@ -229,3 +229,5 @@ tenon delivery show --run "$id" --json
 `log.query` 只返回工具调用，可按 `task`、`workspace`、`by`、`as_role`、`tool`、`call_id`、`outcome` 筛选。`limit` 默认 100，允许 1–500。下一页的 `after` 使用最后一项的事件 `id`。`outcome` 为 `success`、`denied` 或 `failed`，一次试检可以调用成功但返回 `ok=false`。`duration_ms` 覆盖会话内部各段，`engine_ms` 属于执行耗时，统计时避免重复相加。
 
 要持续消费包含派工、核验、交接、反驳、改线与检查点的完整事件流，使用 [`tenon logs --follow --json`](CLI.md#日志和交付)。汇报交付时逐项引用 `items[].evidence`，保留 `refuted`、`blocked`、`pending` 的区别。只有 `accepted=true` 表示委托清单和根目标均通过且运行已完成。
+
+需要逐项检查传递公理依赖时，可用[面板 HTTP API](https://github.com/Shealizon/Tenon-Panel/blob/main/docs/API.md#公理审计与交付说明)的 `POST /api/projects/delivery`。传入 `{"id":"运行ID","action":"axioms"}`，先核对 `checked` 和 `total`，再检查各项的 `custom`、`sorry` 和 `paths`。

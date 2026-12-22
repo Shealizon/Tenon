@@ -14,6 +14,7 @@ from .state import RunError, encode, now, run_ids
 _ENV = ("environment", "system_env", "preset", "reuse")
 _FIELDS = {
     *_ENV,
+    "collection",
     "title",
     "problem",
     "files",
@@ -174,8 +175,21 @@ def propose(home, run, op, preferences, previous, files, local=""):
         mode=op["mode"],
         max_agents=op["max_agents"],
     )
+    if op.get("collection") is not None:
+        data["collection"] = op["collection"]
     if op.get("lean_slots") is not None:
         data["lean_slots"] = op["lean_slots"]
+    if not previous:
+        from .preferences import load as run_preferences
+
+        profile = run_preferences(home)
+        if profile:
+            if type(data["max_agents"]) is int:
+                data["max_agents"] = min(data["max_agents"], profile["max_agents"])
+            elif data["max_agents"] is None:
+                data["max_agents"] = profile["max_agents"]
+            data["lean_slots"] = profile["lean_slots"]
+            data["mode"] = profile["mode"]
     if preferences.get("mode_explicit") and not previous:
         data["mode"] = preferences.get("mode", "economy")
     system = op.get("environment", "keep")
@@ -282,7 +296,12 @@ def make(home, run, params, files, preferences, previous=None):
     if floor:
         limits["min_remaining_percent"] = max(floor, limits.get("min_remaining_percent") or 0)
     stats = estimate(home, data, files)
-    limits.setdefault("max_turns", 60)
+    from .preferences import load as run_preferences
+
+    configured = run_preferences(home).get("max_turns")
+    limits.setdefault("max_turns", configured or 60)
+    if configured and not previous and limits.get("max_turns"):
+        limits["max_turns"] = min(limits["max_turns"], configured)
     data["budget"] = budget.validate(limits)
     env = data.get("preset")
     name = ""
@@ -301,9 +320,15 @@ def make(home, run, params, files, preferences, previous=None):
                 raise RunError("外部源码预设仅支持隔离核验，请选择已整理的预设或内置环境")
             name = match["name"] + " · v" + str(env["version"])
             data["preset"] = dict(id=env["id"], version=env["version"])
+    label = ""
+    if data.get("collection"):
+        from .collections import group
+
+        label = group(home, data["collection"])["name"]
     return dict(
         type="action",
         action="create",
+        collection_name=label,
         proposal=uuid4().hex,
         run=run,
         params=data,
@@ -363,7 +388,7 @@ def receipt(db, thread, run, proposal):
             return dict(id=card["project"], applied=True)
 
 
-def dispatch(home, thread, run, command, data, config, *, pending_intake=None):
+def dispatch(home, thread, run, command, data, config, *, pending_intake=None, language=None):
     from .pilot import _settings, _store
 
     if not thread:
@@ -447,6 +472,7 @@ def dispatch(home, thread, run, command, data, config, *, pending_intake=None):
             home,
             dict(payload, request_id=token, connection_version=current.get("connection_version", 0)),
             pending=pending_intake,
+            language=language,
             expected_domains=current.get("domains", []),
         )
         with _store(home) as db:

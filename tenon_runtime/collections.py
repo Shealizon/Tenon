@@ -1,0 +1,373 @@
+"""Workspace-local project collections. Membership never moves a proof or edits its journal."""
+
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+from uuid import uuid4
+
+from tenon.store import write
+
+from . import monitor_data as monitor
+from .state import RUN_ID, RunError, run_ids, run_path
+
+COLORS = ("blue", "violet", "teal", "amber", "rose", "slate")
+ICONS = ("folder", "book", "layers", "target", "tree", "star")
+STALE = "项目集已更新，请刷新后重试"
+INVALID = "项目集设置无效"
+MISSING = "项目集不存在，请重新选择"
+
+
+def read(home):
+    path = Path(home) / "collections.json"
+    try:
+        if path.is_symlink():
+            raise ValueError
+        if not path.exists():
+            return dict(version=0, groups=[], members={})
+        if not path.is_file() or path.stat().st_size > 32 * 1024 * 1024:
+            raise ValueError
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if type(data["version"]) is not int or not isinstance(data["groups"], list):
+            raise ValueError
+        _validate(data["groups"], data["members"])
+        return data
+    except (KeyError, TypeError, ValueError, AttributeError, OSError):
+        raise RunError("无法读取本机项目集") from None
+
+
+def _clean(fields):
+    name, description = fields.get("name"), fields.get("description", "")
+    icon, color = fields.get("icon", "folder"), fields.get("color", "blue")
+    if (
+        not isinstance(name, str)
+        or not 1 <= len(name.strip()) <= 64
+        or not name.isprintable()
+        or not isinstance(description, str)
+        or len(description) > 600
+        or any(not line.isprintable() for line in description.split("\n"))
+        or icon not in ICONS
+        or color not in COLORS
+    ):
+        raise RunError(INVALID)
+    return dict(name=name.strip(), description=description.strip(), color=color, icon=icon)
+
+
+def _validate(groups, members):
+    seen, names = set(), set()
+    for group in groups:
+        if not re.fullmatch(r"[0-9a-f]{32}", group["id"]) or group["id"] in seen:
+            raise RunError(INVALID)
+        name = _clean(group)["name"].casefold()
+        if name in names:
+            raise RunError("已有同名项目集")
+        names.add(name)
+        seen.add(group["id"])
+    if not isinstance(members, dict) or any(
+        not RUN_ID.fullmatch(k) or v not in seen for k, v in members.items()
+    ):
+        raise RunError(INVALID)
+
+
+@contextmanager
+def _edit(home):
+    home = Path(home)
+    home.mkdir(parents=True, exist_ok=True)
+    fd = os.open(home / ".collections.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        data = read(home)
+        before = data["version"]
+        yield data
+        if data["version"] != before:
+            _validate(data["groups"], data["members"])
+            write(home / "collections.json", data)
+    finally:
+        os.close(fd)
+
+
+def _bump(data):
+    data["version"] += 1
+    data.pop("undo", None)
+
+
+def forget(home, ids):
+    """Remove orphaned memberships, including any retained in the last undo batch."""
+    if not (Path(home) / "collections.json").exists():
+        return
+    with _edit(home) as data:
+        removed = set(ids)
+        if removed.intersection(data["members"]) or removed.intersection(
+            data.get("undo", {}).get("members", {})
+        ):
+            for key in removed:
+                data["members"].pop(key, None)
+            _bump(data)
+
+
+def group(home, key):
+    for item in read(home)["groups"]:
+        if item["id"] == key:
+            return item
+    raise RunError(MISSING)
+
+
+def attach(home, key, dest):
+    """Bind a newly created run. A concurrently dissolved group leaves the run unassigned."""
+    with _edit(home) as data:
+        if any(item["id"] == dest for item in data["groups"]) and run_path(home, key).exists():
+            data["members"][key] = dest
+            _bump(data)
+
+
+def _item(home, key):
+    with monitor._read(home, key) as (folder, db, row):
+        if not monitor._local_owner(folder, db):
+            raise RunError("仅项目所有者可操作")
+        config = monitor._json(row["config"])
+        request = config.get("request") or row.get("statement") or row["goal"]
+        title = monitor._visible(config.get("title") or request, 80, boundary=None)
+        meter = config.get("meter") or {}
+        turns = config.get("charged_turns", 0)
+        invalid = not isinstance(meter, dict) or any(
+            type(value) is not int or value < 0
+            for value in (turns, meter.get("tokens", 0), meter.get("api_cents", 0))
+        )
+        if invalid:
+            turns, meter = 0, {}
+        return dict(
+            id=key,
+            title=title,
+            summary=monitor._visible(request, 160, boundary=None),
+            archived=bool(config.get("archived")),
+            state=row["state"],
+            turns=turns,
+            tokens=meter.get("tokens", 0),
+            partial=bool(invalid or meter.get("incomplete") or turns and not meter),
+            cents=meter.get("api_cents", 0),
+            cost_partial=bool(meter.get("api_incomplete")),
+        )
+
+
+def _projects(home, ids=None):
+    for key in ids if ids is not None else run_ids(home):
+        try:
+            yield _item(home, key)
+        except (RunError, TypeError, ValueError, KeyError):
+            continue
+
+
+def overview(home):
+    data = read(home)
+    usage = {
+        p["id"]: {k: p[k] for k in ("turns", "tokens", "partial", "cents", "cost_partial")}
+        for p in _projects(home)
+    }
+    return dict(_public(data), usage=usage)
+
+
+def example_links(data):
+    """Only the original collection can be the shortcut. Never match a user folder by name."""
+    imports = data.get("imports", {})
+    history = data.get("exampleHistory", [])
+    if not isinstance(imports, dict) or not isinstance(history, list):
+        raise RunError(INVALID)
+    group = next((g for g in data["groups"] if g["id"] == imports.get("group")), None)
+    if group:
+        # 0.20 did not record the original, localized name.
+        original = imports.get("name")
+        if original is None:
+            if not re.fullmatch(r"(?:Examples|示例项目)(?: [0-9]+)?", group["name"]):
+                group = None
+        elif group["name"] != original:
+            group = None
+    ids = sorted({v for v in (*history, *imports.values()) if isinstance(v, str) and RUN_ID.fullmatch(v)})
+    return dict(group=group["id"] if group else "", ids=ids)
+
+
+def _public(data):
+    result = {k: data[k] for k in ("version", "groups", "members")}
+    result["examples"] = example_links(data)
+    if data.get("undo"):
+        result["undo"] = data["undo"]["id"]
+    return result
+
+
+def dispatch(home, data):
+    """Update a whole batch against one displayed revision. Pilot itself only proposes."""
+    if not isinstance(data, dict) or not isinstance(data.get("id", ""), str):
+        raise RunError(INVALID)
+    action = data.get("action")
+    if action == "list":
+        return overview(home) if data.get("usage") else _public(read(home))
+    if action not in ("save", "dissolve", "move", "undo") or type(data.get("version")) is not int:
+        raise RunError(INVALID)
+    moves = data.get("moves", [])
+    fresh = data.get("create", [])
+    if action == "move":
+        if (
+            not isinstance(moves, list)
+            or not isinstance(fresh, list)
+            or not moves
+            and not fresh
+            or len(fresh) > 100
+            or len(moves) > 5000
+        ):
+            raise RunError(INVALID)
+        # Don't acquire journal locks inside the workspace lock.
+        selected = set()
+        for move in moves:
+            key = move.get("id") if isinstance(move, dict) else None
+            if not isinstance(key, str) or not RUN_ID.fullmatch(key) or key in selected:
+                raise RunError(INVALID)
+            if not isinstance(move.get("to"), str):
+                raise RunError(INVALID)
+            _item(home, key)
+            selected.add(key)
+    with _edit(home) as state:
+        if state["version"] != data["version"]:
+            raise RunError(STALE)
+        groups, members = state["groups"], state["members"]
+        existing = {g["id"]: g for g in groups}
+        if action == "undo":
+            last = state.get("undo", {})
+            if not last or last["id"] != data.get("undo"):
+                raise RunError(STALE)
+            _bump(state)
+            state.update(groups=last["groups"], members=last["members"])
+            if "imports" in last:
+                state["imports"] = last["imports"]
+        else:
+            links = example_links(state)
+            previous = dict(id=uuid4().hex, groups=groups.copy(), members=members.copy())
+            _bump(state)
+            if action == "save":
+                fields = _clean(data)
+                key = data.get("id", "")
+                if not key:
+                    groups.append(dict(id=uuid4().hex, **fields))
+                elif key in existing:
+                    groups[groups.index(existing[key])] = dict(id=key, **fields)
+                else:
+                    raise RunError(MISSING)
+            elif action == "dissolve":
+                key = data.get("id")
+                if key not in existing:
+                    raise RunError(MISSING)
+                groups.remove(existing[key])
+                state["members"] = {run: v for run, v in members.items() if v != key}
+            else:
+                targets = {key: key for key in existing}
+                for item in fresh:
+                    key = item.get("id") if isinstance(item, dict) else None
+                    if not isinstance(key, str) or not re.fullmatch(r"new\d+", key) or key in targets:
+                        raise RunError(INVALID)
+                    targets[key] = uuid4().hex
+                    groups.append(dict(id=targets[key], **_clean(item)))
+                for move in moves:
+                    key, dest = move["id"], move.get("to")
+                    if not run_path(home, key).exists():
+                        raise RunError(STALE)
+                    if dest == "":
+                        members.pop(key, None)
+                    elif dest in targets:
+                        members[key] = targets[dest]
+                    else:
+                        raise RunError(MISSING)
+            # Rename or dissolve releases the shortcut permanently, even if the
+            # same name is used again. Only an explicit Undo restores that link.
+            if "imports" in state and (not links["group"] or not example_links(state)["group"]):
+                previous["imports"] = state.pop("imports")
+                state["exampleHistory"] = links["ids"]
+            state["undo"] = previous
+    return _public(state)
+
+
+def context(home, *, organize=False):
+    """Bounded collection descriptions and sample titles. Never include files or chats."""
+    data = read(home)
+    groups = data["groups"][-40:]
+    if not groups and not organize:
+        return {}
+    rows = []
+    samples = {}
+    # Routine commission suggestions only read projects already in collections.
+    keys = None
+    if not organize:
+        shown = {g["id"] for g in groups}
+        keys = (
+            key
+            for key, dest in reversed(data["members"].items())
+            if dest in shown and len(samples.get(dest, [])) < 2
+        )
+    for p in _projects(home, keys):
+        if p["archived"]:
+            continue
+        dest = data["members"].get(p["id"], "")
+        if dest and len(samples.setdefault(dest, [])) < 2:
+            samples[dest].append(p["title"])
+        if organize:
+            rows.append(
+                dict(id=p["id"], title=p["title"], summary=p["summary"], collection=dest, state=p["state"])
+            )
+            if len(rows) == 60:
+                break
+    return dict(
+        groups=[
+            dict(
+                id=g["id"],
+                name=monitor._visible(g["name"], 64, boundary=None),
+                description=monitor._visible(g["description"], 200, boundary=None),
+                examples=samples.get(g["id"], []),
+            )
+            for g in groups
+        ],
+        projects=rows,
+    )
+
+
+def proposal(home, run, op):
+    """Return a reviewable list, with names and source memberships resolved locally."""
+    data = read(home)
+    if len(op["create"]) > 50 or len(op["moves"]) > 500:
+        raise RunError("请分批整理项目集")
+    names = {g["name"].casefold(): g["id"] for g in data["groups"]}
+    allowed = set(names.values())
+    create, rows = [], []
+    for item in op["create"]:
+        fields = _clean(item)
+        if fields["name"].casefold() in names:
+            continue
+        key = "new" + str(len(create))
+        names[fields["name"].casefold()] = key
+        fields["color"] = COLORS[len(create) % len(COLORS)]
+        create.append(dict(id=key, **fields))
+    seen = set()
+    for move in op["moves"]:
+        key = move["id"]
+        dest = move["collection"].strip()
+        dest = dest if not dest or dest in allowed else names.get(dest.casefold())
+        if dest is None or key in seen:
+            raise RunError(INVALID)
+        item = _item(home, key)
+        if item["archived"]:
+            continue
+        seen.add(key)
+        if data["members"].get(key, "") != dest:
+            rows.append(
+                dict(
+                    id=key,
+                    title=item["title"],
+                    to=dest,
+                    reason=monitor._visible(move["reason"], 160, boundary=None),
+                )
+            )
+    return dict(
+        type="action",
+        action="organize_collections",
+        run=run,
+        proposal=uuid4().hex,
+        params=dict(version=data["version"], create=create, moves=rows),
+    )

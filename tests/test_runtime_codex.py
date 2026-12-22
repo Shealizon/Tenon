@@ -243,6 +243,19 @@ class CodexTests(unittest.TestCase):
             turn.assert_called_once()
         self.assertEqual(agents.db.info()["config"]["charged_turns"], 1)
 
+    def test_project_prompt_policy_preserves_the_serialized_content(self):
+        payload = '原文："用中文回答"'
+        for locale, heading in (("en", "Use English for project prose"), ("zh-CN", "项目的目标名称")):
+            with self.subTest(locale=locale):
+                agents = self.agents("custom")
+                agents.config["language"] = locale
+                with agents.db.lock():
+                    agents.db.start()
+                    agents.db.state("running")
+                    response = agents.turn("director", "plan", (payload, SCHEMA))
+                self.assertIn(heading, response["reply"])
+                self.assertTrue(response["reply"].endswith(payload))
+
     def test_owner_stream_is_scoped_to_this_turn_and_never_enters_events(self):
         agents = self.agents("custom")
         db = agents.db

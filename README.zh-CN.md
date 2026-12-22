@@ -1,6 +1,6 @@
 # Tenon
 
-[English](README.md) · [在线回放](https://shealizon.github.io/Tenon-Panel/examples/kakeya/?opening=home&play=1) · [对比实验](docs/benchmarks/README.zh-CN.md) · [快速配置](#快速配置) · [CLI](docs/CLI.md) · [Agent API](docs/API.md)
+[English](README.md) · [在线回放](https://shealizon.github.io/Tenon-Panel/examples/kakeya/?opening=home&play=1&lang=zh-CN) · [对比实验](docs/benchmarks/README.zh-CN.md) · [快速配置](#快速配置) · [CLI](docs/CLI.md) · [Agent API](docs/API.md)
 
 **Tenon 是一个多 Agent 协作的 Lean 4 证明框架。** 你可以给它一道题，也可以直接给它一篇论文。Tenon 借助 LLM 提取数学目标，把证明组织成有向无环图（DAG）。每个节点记录要证明的命题、依赖的引理和对应的 Lean 声明。
 
@@ -49,7 +49,7 @@
 
 </details>
 
-**大型证明的实际运行。** [三维挂谷猜想](https://shealizon.github.io/Tenon-Panel/examples/kakeya/?opening=home&play=1)项目累计运行 37 小时 32 分钟，四项管族估计和三个维数结论全部通过 Lean 核验。你可以直接看[一条辅助命题被证伪后，Agent 如何调整路线](https://github.com/Shealizon/Tenon-Panel/blob/main/examples/kakeya/README.zh-CN.md)，或下载[独立 Lean 工程](https://github.com/Shealizon/Kakeya-Lean/blob/main/README.zh-CN.md)。
+**大型证明的实际运行。** [三维挂谷猜想](https://shealizon.github.io/Tenon-Panel/examples/kakeya/?opening=home&play=1&lang=zh-CN)项目累计运行 37 小时 32 分钟，四项管族估计和三个维数结论全部通过 Lean 核验。你可以直接看[一条辅助命题被证伪后，Agent 如何调整路线](https://github.com/Shealizon/Tenon-Panel/blob/main/examples/kakeya/README.zh-CN.md)，或下载[独立 Lean 工程](https://github.com/Shealizon/Kakeya-Lean/blob/main/README.zh-CN.md)。
 
 ## 对比实验
 
@@ -135,6 +135,8 @@ tenon delivery show --run "$id" --json
 ```
 
 **第四步，查看结果。** 交付记录中出现 `"accepted": true` 就表示整体验收通过。如果运行暂停，用 `tenon status --run "$id"` 查看原因。重新打开终端后，可以用 `tenon list` 找回运行 ID。
+
+在 [Tenon Panel 0.21.0](https://github.com/Shealizon/Tenon-Panel/blob/main/README.zh-CN.md#核对交付结果) 中打开「交付 → 公理审计」，可查看每项结果传递依赖的公理，导出 JSON 报告。Owner 是否生成交付说明不影响 Lean 核验结果。
 
 | 你想做的事 | 命令 |
 | --- | --- |

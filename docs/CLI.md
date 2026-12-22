@@ -1,6 +1,6 @@
 # Tenon 命令行
 
-适用于 `tenon-lean 0.18.0`。本文使用 macOS 或 Linux 终端。Python 客户端、工具参数和外部程序接手见 [Agent API](API.md)。
+适用于 `tenon-lean 0.21.0`。本文使用 macOS 或 Linux 终端。Python 客户端、工具参数和外部程序接手见 [Agent API](API.md)。
 
 | 目标 | 从这里开始 |
 | --- | --- |

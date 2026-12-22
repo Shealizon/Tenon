@@ -532,6 +532,8 @@ class ApiClient:
     executable = None
 
     def __init__(self, cwd, *, home, model, timeout=300, on_event=None, on_search=None, **kwargs):
+        if os.environ.get("TENON_PRACTICE") == "1":
+            raise CodexError("Model calls are disabled in practice mode", "client_unavailable")
         if Path(cwd).is_symlink():
             raise CodexError("API 会话目录不可用", "client_unavailable")
         self.cwd = Path(cwd).resolve(strict=True)
@@ -690,7 +692,7 @@ class ApiClient:
         # Delivery is a self-contained, read-only report with a different
         # schema from intake. Keep both in the ledger, isolate the wire prompt.
         if delivery and flash.enabled(config):
-            prompt = '交付只返回 {"message":"中文摘要"} 这一种 JSON 对象。\n' + prompt
+            prompt = '交付只返回 {"message":"…"} 这一种 JSON 对象。\n' + prompt
         for user, reply in () if delivery else history:
             messages.extend([dict(role="user", content=user), dict(role="assistant", content=reply)])
         content = prompt

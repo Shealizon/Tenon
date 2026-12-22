@@ -27,7 +27,7 @@ from tenon.plan import Plan
 from . import budget
 from .acquisition import Acquisitions
 from .conditional import PremiseTimeout
-from . import connections, flash, model_view, role_models
+from . import connections, flash, model_language, model_view, role_models
 from .codex import Codex, CodexCancelled, CodexError, CodexTimeout
 from .declarations import (
     StaleCandidate,
@@ -430,7 +430,7 @@ class Agents:
             if client:
                 client.close()
 
-    def _client(self, name, slot, proof, model):
+    def _client(self, name, slot, proof, model, *, isolated=False):
         # Codex checks the originating directory on resume. A proof task can
         # move to another worker without sharing that worker's other history.
         if name.startswith("doctor:"):
@@ -439,7 +439,7 @@ class Agents:
             scope = "plan-" + hashlib.sha256(name.encode()).hexdigest()
         else:
             scope = slot or proof_slot(proof)
-        directory = self.db.path / "sessions" / scope
+        directory = self.db.path / "sessions" / ("delivery-retry" if isolated else scope)
         # A changed role model reopens the same durable thread with the new
         # settings. Other roles and turns already in flight stay untouched.
         client = self.clients.get(name)
@@ -449,7 +449,7 @@ class Agents:
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
 
             def on_event(kind, data):
-                if kind in ("thread_started", "thread_resumed"):
+                if not isolated and kind in ("thread_started", "thread_resumed"):
                     self.db.thread(name, data["thread_id"], proof=proof)
                 if kind == "context_compacted" and not data.get("refreshed"):
                     self.compacted.add(name)
@@ -516,7 +516,14 @@ class Agents:
                 return client.turn(prompt, schema, cancel=self.control, effort=lease[3])
 
             try:
-                data = pilot_web.search(query, lease[2], self.config["codex"], search_turn, home=self.db.home)
+                data = pilot_web.search(
+                    query,
+                    lease[2],
+                    self.config["codex"],
+                    search_turn,
+                    home=self.db.home,
+                    language=self.config.get("language"),
+                )
                 success = not data.get("error") or bool(data["results"])
                 return [item["url"] for item in data["results"]]
             except CodexCancelled:
@@ -747,11 +754,19 @@ class Agents:
         seen = {m["id"] for m in messages or []}
         steering = []
         owner = name == "owner" and (chat or messages is not None)
+        language = self.config.get("language")
+        guidance = model_language.project(language)
+        if guidance and chat:
+            guidance = model_language.conversation(language)
+        elif guidance and messages:
+            guidance += model_language.conversation(language)
+        if guidance:
+            prompt = guidance + prompt
 
         def snapshot():
             self.manuscripts.pop(name, None)
             text, shape = refresh()
-            return (text + "\n" + correction if correction else text), shape
+            return guidance + (text + "\n" + correction if correction else text), shape
 
         def preview(text=""):
             if owner and (chat or messages):
@@ -768,7 +783,11 @@ class Agents:
                     additions = owner_messages(self.db.project, self.config, additions)
                 steering.extend(additions)
                 seen.update(m["id"] for m in additions)
-                return "新的用户消息，请在 message 内回应并调整当前工作。\n" + encode(additions)
+                return (
+                    model_language.conversation(language)
+                    + "新的用户消息，请在 message 内回应并调整当前工作。\n"
+                    + encode(additions)
+                )
             return None
 
         def acknowledge():
@@ -781,7 +800,13 @@ class Agents:
         if messages is not None:
             self.steering = acknowledge
         try:
-            client = self._client(name, slot, task if proving else None, model)
+            if task == "delivery" and name == "owner" and getattr(self, "retry_note", False):
+                # A rejected or oversized Owner thread must not poison the retry.
+                # Leave its durable session available for normal conversations.
+                thread = None
+                client = self._client(name, slot, None, model, isolated=True)
+            else:
+                client = self._client(name, slot, task if proving else None, model)
             options = {}
             if flash.selected(self.db.home, model):
                 if refresh and (proving or task == "plan"):
@@ -1276,9 +1301,16 @@ class Supervisor:
             self.control.checkpoint(boundary=True)
             with self._session("owner") as session:
                 result = session.call("delivery.show")
+        except (RunError, ProofError, CodexError, OSError, ValueError) as exc:
+            self.db.event("delivery_note_skipped", reason=str(exc))
+            return
+        self.write_delivery_note(result)
+
+    def write_delivery_note(self, result, *, retry=False):
+        """Optional prose alone. Never reopen a proof, submit a job or change its verdict."""
+        self.agents.retry_note = retry
+        try:
             with self._task("owner", "delivery", "owner:delivery"):
-                if flash.selected(self.db.home, role_models.selected(self.config, "owner")):
-                    result = flash.delivery_view(result)
                 answer = self.agents.turn("owner", "delivery", delivery_request(result))
                 self.db.event(
                     "delivery_note",
@@ -1287,8 +1319,12 @@ class Supervisor:
                     counts=result["counts"],
                     fingerprint=result["fingerprint"],
                 )
+                return True
         except (RunError, ProofError, CodexError, OSError, ValueError) as exc:
             self.db.event("delivery_note_skipped", reason=str(exc))
+            return False
+        finally:
+            self.agents.retry_note = False
 
     def _prepare_trial(self):
         """Use a single supplied Lean interface. Never infer a new goal or edit a live plan."""
@@ -5383,6 +5419,18 @@ class Supervisor:
             stopped.set()
             observer.join(timeout=1)
             self.agents.close()
+        if state == "completed":
+            # Publish the verified receipt before announcing completion. The full
+            # review is produced later, after checkpointing, which can take minutes.
+            from .proof import write
+
+            try:
+                receipt = delivery(self.db)
+                if receipt["all_proved"]:
+                    receipt.update(state=state, accepted=True)
+                    write(self.db.path / "delivery.json", json.dumps(receipt, ensure_ascii=False))
+            except (RunError, ProofError, OSError, ValueError, KeyError, TypeError) as exc:
+                self.db.event("delivery_export_deferred", reason=str(exc))
         self.db.state(state, detail)
 
     def chat(self, message, *, files=None):
@@ -5409,7 +5457,7 @@ class Supervisor:
             if files:
                 payload["files"] = files
         request = (
-            f"你是本轮 {name}。用中文简短回答，仅读以下本轮记录。本次对话只读，"
+            f"你是本轮 {name}。请简短回答，仅读以下本轮记录。本次对话只读，"
             "不能更改任务、发起操作或声称已执行用户要求。\n"
             + (OWNER_CHAT_GUIDE if self.delegated else "")
             + encode(payload),
@@ -5471,13 +5519,17 @@ def launch(db, extra_turns=0, *, fresh=False, fresh_task=None, plan_task=None, r
         db.start(
             extra_turns=extra_turns, fresh=fresh, fresh_task=fresh_task, plan_task=plan_task, recheck=recheck
         )
-        inherited = {"CODEX_HOME", "TENON_BACKGROUND_CACHE"}
+        inherited = {"CODEX_HOME", "TENON_BACKGROUND_CACHE", "TENON_PRACTICE"}
         env = {
             k: v
             for k, v in os.environ.items()
             if (not k.startswith(("CODEX_", "TENON_")) or k in inherited)
             and k not in ("LEAN_PATH", "LEAN_SRC_PATH", "PYTHONPATH")
         }
+        # The desktop interpreter omits the working directory from sys.path.
+        # Pass only this core, never a path supplied by the project.
+        if env.get("PYTHONSAFEPATH"):
+            env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
         command = [sys.executable, "-B", "-m", "tenon_runtime.runtime", str(db.path), str(fd)]
         if db.home != db.path.parent.parent:
             command.append(str(db.home))

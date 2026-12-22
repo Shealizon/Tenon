@@ -1011,7 +1011,7 @@ def lookup(journal, op, actor, *, task=None):
         return _lookup(db, op, actor, task=task)
 
 
-def dispatch(home, data, *, byte_range=None):
+def dispatch(home, data, *, byte_range=None, language=None):
     from .pilot import _project
     from .state import home_path
 
@@ -1020,7 +1020,7 @@ def dispatch(home, data, *, byte_range=None):
     if run == "@library":
         from .reference_library import dispatch as library
 
-        return library(home, data, byte_range=byte_range)
+        return library(home, data, byte_range=byte_range, language=language)
     if not run:
         raise RunError("请先选择项目")
     folder, row, config = _project(home, run)

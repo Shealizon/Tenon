@@ -191,7 +191,7 @@ def _detach(home, data, source, key, target):
         return {"id": saved["id"]}
 
 
-def dispatch(home, data, *, byte_range=None):
+def dispatch(home, data, *, byte_range=None, language=None):
     folder = _area(home)
     op = data["action"]
     if op in ("search", "list"):
@@ -239,4 +239,4 @@ def dispatch(home, data, *, byte_range=None):
         if op not in ("annotate", "parse", "deep", "upload"):
             raise RunError("无效的文献操作")
         data = dict(data, id=_snapshot(home, source, key, folder)["id"])
-    return refs._dispatch(home, data, folder, {}, {}, "", byte_range=byte_range)
+    return refs._dispatch(home, data, folder, {}, {"language": language}, "", byte_range=byte_range)

@@ -204,7 +204,7 @@ def parser():
     start.add_argument(
         "--model",
         default=DEFAULT_MODEL,
-        help=f"新运行默认使用 {DEFAULT_MODEL}，指定其他模型时使用其默认推理强度",
+        help="自动选择本机已配置的默认模型或当前账号可用模型",
     )
     start.add_argument("--paused", action="store_true", help="只准备独立工程，等待 resume")
     add("list", "列出独立运行")

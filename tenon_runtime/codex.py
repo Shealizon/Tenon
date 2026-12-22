@@ -596,6 +596,8 @@ class Codex:
         self._event("thread_started" if thread_id is None else "thread_resumed")
 
     def _run_turn(self, prompt, schema, steer, effort, on_message=None, images=()):
+        if os.environ.get("TENON_PRACTICE") == "1":
+            raise CodexError("Model calls are disabled in practice mode", "client_unavailable")
         early = []
         params = {
             "threadId": self._thread,

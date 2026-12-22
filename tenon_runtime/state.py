@@ -55,6 +55,8 @@ CREATE TABLE events (
     id INTEGER PRIMARY KEY, time TEXT NOT NULL, kind TEXT NOT NULL, agent TEXT,
     data TEXT NOT NULL
 );
+-- The delivery report looks up the latest turn of every participating agent.
+CREATE INDEX events_agent_turn ON events(agent,id DESC) WHERE kind IN ('model_request','chat_request');
 CREATE TABLE jobs (
     id INTEGER PRIMARY KEY, agent TEXT NOT NULL, goal TEXT NOT NULL, workspace TEXT NOT NULL,
     instruction TEXT NOT NULL, state TEXT NOT NULL, result TEXT, detail TEXT, updated TEXT NOT NULL,

@@ -199,7 +199,10 @@ class PlanningTests(unittest.TestCase):
         s = self.s
         url = "https://arxiv.org/abs/2201.12345"
 
-        def search(query, model, exe, turn, *, home):
+        s.agents.config["language"] = "en"
+
+        def search(query, model, exe, turn, *, home, language):
+            self.assertEqual(language, "en")
             client = SimpleNamespace(turn=Mock(return_value=("ephemeral", {})))
             turn(client, query, {})
             self.assertFalse(client.turn.call_args.kwargs.get("thread_id"))

@@ -208,12 +208,30 @@ def _summary(row):
     fields = _fields(row, ("id", "goal", "statement", "created", "updated", "state"))
     config = _json(row.get("config"))
     title = config.get("title")
+    if config.get("language") in ("en", "zh-CN"):
+        fields["language"] = config["language"]
     for key in ("favorite", "archived"):
         if config.get(key) is True:
             fields[key] = True
     if isinstance(title, str) and title.strip():
         fields["title"] = _visible(title, 80, boundary=None)
     return fields
+
+
+def _budget_near_limit(config):
+    """Read the counters already in the catalog row without scanning events."""
+    meter = config.get("meter")
+    meter = meter if isinstance(meter, dict) else {}
+    for key, used in (
+        ("max_turns", config.get("charged_turns")),
+        ("max_tokens", None if meter.get("incomplete") else meter.get("tokens")),
+        ("max_responses", meter.get("responses")),
+        ("max_api_cents", None if meter.get("api_incomplete") else meter.get("api_cents")),
+    ):
+        limit = config.get(key)
+        if type(limit) is int and limit > 0 and type(used) is int and used * 10 >= limit * 9:
+            return True
+    return False
 
 
 def list_runs(home: Path) -> list[dict]:
@@ -224,9 +242,15 @@ def list_runs(home: Path) -> list[dict]:
     runs = []
     for key in run_ids(home):
         try:
-            with _read(home, key) as (_, db, row):
+            with _read(home, key) as (folder, db, row):
                 item = _summary(row)
+                if row["state"] == "blocked":
+                    receipt = _delivery(folder, row)
+                    if receipt and receipt.get("all_answered") and receipt.get("counts", {}).get("refuted"):
+                        item["verdict"] = "refuted"
                 config = _json(row.get("config"))
+                if row["state"] in ("paused", "running") and _budget_near_limit(config):
+                    item["budget_near_limit"] = True
                 if row["state"] == "paused":
                     from .commission import editable
 
@@ -815,7 +839,7 @@ def _delivery(folder, row, commission=None):
         return None
     fields = ("goal", "statement", "status", "reason", "source", "plan_state")
     return dict(
-        _fields(data, ("accepted", "all_answered", "all_proved", "note")),
+        _fields(data, ("accepted", "all_answered", "all_proved", "note", "fingerprint")),
         counts=_fields(data["counts"], ("proved", "refuted", "blocked", "pending")),
         items=[_fields(item, fields) for item in data["items"] if isinstance(item, dict)],
     )

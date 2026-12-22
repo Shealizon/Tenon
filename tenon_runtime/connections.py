@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from tenon.store import write
-from .codex import DEFAULT_MODEL, CodexError
+from .codex import DEFAULT_MODEL as DEFAULT_MODEL, CodexError
 from .slots import model_slot, validate_slots
 from .state import RunError, run_ids, run_path
 
@@ -204,9 +204,11 @@ def defaults(home, *, version=None, state=None):
     if version is not None and (type(version) is not int or version != state["version"]):
         raise RunError("模型设置已更新，请重新确认委托")
     value = state["defaults"]
+    from .role_models import codex_options
+
     return dict(
         version=state["version"],
-        model=value.get("model") or DEFAULT_MODEL,
+        model=value.get("model") or codex_options(home, state)[0][0],
         roles=value.get("roles", {}),
         efforts=value.get("efforts", {}),
     )
@@ -253,7 +255,7 @@ def client(cwd, *, home, model, **kwargs):
     return ApiClient(cwd, home=home, model=model, **kwargs)
 
 
-def effort(home, model, value):
+def effort(home, model, value, *, state=None):
     if value in (None, "auto", ""):
         return None
     if is_api(model):
@@ -261,7 +263,7 @@ def effort(home, model, value):
     else:
         from .role_models import codex_options
 
-        supported = codex_options(home)[1].get(model, EFFORTS)
+        supported = codex_options(home, state)[1].get(model, EFFORTS)
     if value not in supported:
         raise RunError("模型不支持所选思考强度")
     return value
@@ -474,7 +476,7 @@ def _probe(home, c, key, paid):
     return dict(ok=True, models=models)
 
 
-def dispatch(home, data):
+def dispatch(home, data, *, observed_codex=None):
     """Only the local interactive monitor can write this file. Never echo a key."""
     home = Path(home)
     action = data.get("action")
@@ -508,14 +510,22 @@ def dispatch(home, data):
             roles, efforts = value.get("roles", {}), value.get("efforts", {})
             if any(not isinstance(x, dict) or x.keys() - ROLES for x in (roles, efforts)):
                 raise RunError("角色无效")
-            model = value.get("model") or DEFAULT_MODEL
             from .role_models import codex_options
+
+            model = value.get("model") or codex_options(home, state)[0][0]
 
             if not isinstance(model, str) or any(
                 v is not None and not isinstance(v, str) for v in roles.values()
             ):
                 raise RunError("请选择可用模型")
             target = connection_id(model)
+            # Only a server-side account check may supply a fresh catalog. Commit
+            # it in the same versioned write as the user's confirmed preferences.
+            if observed_codex is not None:
+                if target != "codex" or not observed_codex:
+                    raise RunError("请重新检测可用模型")
+                state["codex_models"] = dict(observed_codex)
+                state["codex_recommended"] = getattr(observed_codex, "recommended", None)
             allowed = (
                 codex_options(home, state)[0]
                 if target == "codex"
@@ -528,7 +538,9 @@ def dispatch(home, data):
                 model=model,
                 roles={k: v for k, v in roles.items() if v},
                 efforts={
-                    k: effort(home, roles.get(k) or model, v) for k, v in efforts.items() if v and v != "auto"
+                    k: effort(home, roles.get(k) or model, v, state=state)
+                    for k, v in efforts.items()
+                    if v and v != "auto"
                 },
             )
         elif action in ("save", "delete"):
