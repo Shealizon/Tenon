@@ -104,7 +104,7 @@ def _ask(home, run, config, doc, payload):
     with pilot._store(home) as db:
         settings = pilot._settings(db, config, home)
     if settings["access"] != "confirm":
-        raise RunError("Pilot 处于只读模式")
+        raise RunError("对话助手处于只读模式")
     model = settings["model"]
     request = pilot._Request(home, run, "references-" + doc["id"], {})
     request.effort = settings["effort"]
@@ -122,7 +122,7 @@ def _ask(home, run, config, doc, payload):
         except pilot.CredentialError as exc:
             raise RunError(exc.message) from exc
         except pilot.CodexError as exc:
-            raise RunError("Pilot 暂时不可用，原件与现有解析已保留") from exc
+            raise RunError("对话助手暂时不可用，原件与现有解析已保留") from exc
     return result
 
 
@@ -188,7 +188,7 @@ def enrich(home, folder, run, config, doc, *, deep):
         fields, extraction = _validate(result, payload, lines, block, digest)
         with pilot._store(home) as db:
             if pilot._settings(db, config, home)["access"] != "confirm":
-                raise RunError("Pilot 处于只读模式")
+                raise RunError("对话助手处于只读模式")
         with refs._store(folder) as db:
             db.execute("BEGIN IMMEDIATE")
             current = refs._detail(db, key)

@@ -198,6 +198,46 @@ class ConnectionTests(unittest.TestCase):
             with connections.connection_slot(self.home, self.route):
                 self.fail("incorrect destination admitted")
 
+    def test_project_default_effort_and_role_pins_stay_with_their_connection(self):
+        from tenon_runtime import pilot_drafts, workspace
+
+        self.save(dict(self.local, models=[self.term, dict(self.term, model="fast", efforts=["low"])]))
+        self.defaults()
+        fast = self.route.rsplit(":", 1)[0] + ":fast"
+        data = dict(
+            problem="simple",
+            mode="economy",
+            max_agents=2,
+            system_env="basic",
+            models=dict(default=fast, manager=self.route),
+            efforts=dict(default="low", manager="high"),
+        )
+        for bad in (None, dict(default="codex"), dict(default=[fast]), dict(pilot=fast)):
+            with self.assertRaises(RunError):
+                commission.create(self.home, dict(data, models=bad))
+        with self.assertRaises(RunError):
+            commission.create(self.home, dict(data, efforts=dict(default="high")))
+        preview = pilot_drafts.make(self.home, "", data, [], {})
+        item = commission.create(self.home, preview["params"])
+        db = Journal.select(self.home, item["id"])
+        cfg = db.info()["config"]
+        self.assertEqual((cfg["model"], cfg["role_models"]), (fast, {"manager": self.route}))
+        self.assertEqual(role_models.policy(None, cfg, "director", "plan", False), (self.route, "high"))
+        self.assertEqual(role_models.policy(None, cfg, "prover", "a", False), (fast, "low"))
+        settings = dict(version=0, changes=dict(default=self.route), efforts=dict(default="high"))
+        saved = workspace.save_settings(self.home, db.path, db.id, "models", settings)
+        self.assertEqual(saved["default"], self.route)
+        self.assertEqual(saved["efforts"], {"default": "high", "manager": "high"})
+        with self.assertRaises(role_models.ModelConflict):
+            workspace.save_settings(self.home, db.path, db.id, "models", settings)
+        # No implicit effort transfer when the project default changes.
+        settings = dict(version=1, changes=dict(default=fast, manager=None))
+        saved = workspace.save_settings(self.home, db.path, db.id, "models", settings)
+        self.assertEqual(saved["efforts"], {})
+        self.assertIsNone(saved["roles"]["manager"])
+        self.assertEqual(connections.defaults(self.home)["model"], self.route)
+        self.assertEqual(saved["system"]["model"], self.route)
+
     def test_subscription_model_discovery_keeps_official_destination(self):
         c = dict(self.local, name="OpenCode Go", provider="opencode-go", key="test-secret-key", models=[])
         with self.assertRaises(RunError):

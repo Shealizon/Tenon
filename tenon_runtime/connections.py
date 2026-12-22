@@ -607,23 +607,42 @@ def domains(home, model, roles):
     return sorted({urlsplit(resolve(home, route)["base_url"]).netloc for route in routes if is_api(route)})
 
 
-def for_project(default, changes=None, *, home=None, efforts=None):
-    roles = {**default["roles"], **(changes or {})}
+def for_project(default, changes=None, *, home=None, efforts=None, available=None):
+    """Resolve one pinned project snapshot for commissioning, preview and live edits."""
+    changes = {} if changes is None and not available else changes
+    efforts = {} if efforts is None else efforts
+    allowed = (available["roles"].keys() if available else ROLES - {"pilot"}) | {"default"}
+    if (
+        not isinstance(changes, dict)
+        or not isinstance(efforts, dict)
+        or (changes.keys() | efforts.keys()) - allowed
+        or (available and any(m is not None and m not in available["choices"] for m in changes.values()))
+    ):
+        raise RunError("请选择列表中的角色与模型")
+    updates = dict(changes)
+    model = updates.pop("default", default["model"])
+    if model is None and "default" in changes:
+        model = defaults(home)["model"] if home else default["model"]
+    roles = {**default["roles"], **updates}
+    # Do not transfer a reasoning level when the route it belongs to has changed.
     levels = {
         k: v
         for k, v in default["efforts"].items()
-        if k != "pilot" and roles.get(k) == default["roles"].get(k)
+        if k != "pilot"
+        and roles.get(k) == default["roles"].get(k)
+        and (roles.get(k) or model == default["model"])
     }
-    if efforts is not None:
-        if not isinstance(efforts, dict) or efforts.keys() - (ROLES - {"pilot"}):
-            raise RunError("请选择有效的角色和思考强度")
-        for role, requested in efforts.items():
-            level = effort(home, roles.get(role) or default["model"], requested)
-            if level:
-                levels[role] = level
-            else:
-                levels.pop(role, None)
-    return dict(role_models={k: m for k, m in roles.items() if m and k != "pilot"}, role_efforts=levels)
+    for role, requested in efforts.items():
+        level = effort(home, roles.get(role) or model, requested)
+        if level:
+            levels[role] = level
+        else:
+            levels.pop(role, None)
+    return dict(
+        model=model,
+        role_models={k: m for k, m in roles.items() if m and k != "pilot"},
+        role_efforts=levels,
+    )
 
 
 def api_only(model, roles):

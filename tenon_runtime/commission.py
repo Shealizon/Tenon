@@ -664,20 +664,15 @@ def create(home, data, *, start=False, thread=None, expected_domains=None, langu
                 language = saved.get("language")
             if language in ("en", "zh-CN"):
                 intake["language"] = language
-            args.model = default["model"]
             roles = data.get("models", {})
             choices = role_models.snapshot(
                 {"owner": "llm", "role_models": default["roles"]}, home=args.home, editable=True
             )
-            if (
-                not isinstance(roles, dict)
-                or roles.keys() - choices["roles"].keys()
-                or any(m is not None and m not in choices["choices"] for m in roles.values())
-            ):
-                raise RunError("请选择本机可用的角色模型")
-            intake.update(
-                connections.for_project(default, roles, home=args.home, efforts=data.get("efforts"))
+            routes = connections.for_project(
+                default, roles, home=args.home, efforts=data.get("efforts"), available=choices
             )
+            args.model = routes.pop("model")
+            intake.update(routes)
             domains = connections.domains(args.home, args.model, intake["role_models"])
             if expected_domains is not None and expected_domains != domains:
                 raise RunError("模型服务地址已变化，请重新确认委托")

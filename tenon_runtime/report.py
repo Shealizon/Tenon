@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 import json
 import shlex
 
-from . import budget
+from . import budget, connections
 from .proof import META, write
 from .scheduling import effective_mode
 from .scope import delivery, management_log
@@ -118,6 +118,11 @@ def _usage(db):
     return list(totals.values()), requested
 
 
+_ASTRA = "gpt-6.3-astra"
+_COUNTERS = ("input_tokens", "cached_input_tokens", "output_tokens")
+_ROLES = connections.ROLES | {"director"}
+
+
 def token_metrics(inputs, cached, outputs, models):
     """Compare against the same standard rate regardless of subscription.
 
@@ -125,7 +130,7 @@ def token_metrics(inputs, cached, outputs, models):
     """
     fresh = inputs - cached
     credits = None
-    if set(models) == {"gpt-6.3-astra"}:
+    if set(models) == {_ASTRA}:
         credits = (fresh * 200 + cached * 10 + outputs * 1000) / 1_000_000
     return dict(
         tokens=inputs + outputs,
@@ -233,12 +238,31 @@ class RunClock:
         )
 
 
+def _role_stats(entry):
+    """Only publish totals when the relevant receipts are complete, including known zeroes."""
+    requests = entry["requests"]
+    timed = entry["timed"] == requests
+    counted = entry["metered"] == requests and not entry["compacted"]
+    credits = None
+    if counted and entry["astra"] and not entry["partial"]:
+        credits = token_metrics(*(entry[k] for k in _COUNTERS), [_ASTRA])["standard_credits"]
+    priced = counted and entry["api"] and not entry["unpriced"]
+    return dict(
+        requests=requests,
+        model_ms=entry["model_ms"] if timed else None,
+        tokens=entry["tokens"] if counted else None,
+        standard_credits=credits,
+        api_cents=entry["api_cents"] if priced else None,
+        partial=not timed or not counted or bool(entry["unpriced"] or entry["partial"]),
+    )
+
+
 def model_stats(conn, state, slots):
     """Reconstruct both elapsed time and cumulative slot time in a single pass."""
     efforts, modes = Counter(), Counter()
     alternatives = 0
     model_cost = Counter()
-    routes = {}
+    routes, roles = {}, {}
     peak, active, times, interrupted = 0, set(), [], set()
     requests = unknown = 0
     clock = RunClock()
@@ -246,7 +270,6 @@ def model_stats(conn, state, slots):
     busy_ms = accepted = slot_adjustment = 0
     models, threads, metered, totals = set(), set(), set(), {}
     local_denials = set()
-    counters = ("input_tokens", "cached_input_tokens", "output_tokens")
     incomplete = False
     current, finished, groups, misses = {}, {}, {}, []
     generation = 0
@@ -278,7 +301,10 @@ def model_stats(conn, state, slots):
         elif e["kind"] == "accepted":
             accepted += 1
         elif e["kind"] == "context_compacted":
-            incomplete |= not json.loads(e["data"]).get("local", False)
+            if not json.loads(e["data"]).get("local", False):
+                incomplete = True
+                if call := current.get(e["agent"]):
+                    call["stats"]["compacted"] = True
         elif e["kind"] == "thread_resumed":
             if e["agent"] in current:
                 current[e["agent"]]["resumed"] = True
@@ -301,30 +327,51 @@ def model_stats(conn, state, slots):
                 if usage["total"] > totals.get(thread, {}).get("total", -1):
                     previous = totals.get(thread)
                     totals[thread] = usage
-                    model = current.get(e["agent"], {}).get("model")
-                    if model and model in routes:
-                        entry = routes[model]
-                        for field in counters:
+                    call = current.get(e["agent"])
+                    if not call:
+                        continue
+                    model, stats = call["model"], call["stats"]
+                    # The thread is cumulative, but the API charge belongs to this increment only.
+                    stats["tokens"] += usage["total"] - (previous or {}).get("total", 0)
+                    call["metered"] = True
+                    entry = routes.get(model)
+                    if connections.is_api(model):
+                        if usage.get("api_cents") is None:
+                            stats["unpriced"] = True
+                        else:
+                            stats["api_cents"] += usage["api_cents"]
+                            if entry:
+                                entry["api_cents"] += usage["api_cents"]
+                    for bucket in (entry, stats if model == _ASTRA else None):
+                        if bucket is None:
+                            continue
+                        for field in _COUNTERS:
                             if field not in usage or previous and field not in previous:
-                                entry["partial"] = True
+                                bucket["partial"] = True
                             else:
-                                entry[field] += usage[field] - (previous or {}).get(field, 0)
-                        if "api_cents" in usage:
-                            entry["api_cents"] += usage["api_cents"]
+                                bucket[field] += usage[field] - (previous or {}).get(field, 0)
         elif e["kind"] == "request_rejected":
             call = current.get(e["agent"])
             if call and budget.local_denial(json.loads(e["data"])):
                 # Count the failed attempt, but its zero usage is known. A lease
                 # revoked after turn_started must not reset an existing thread.
                 local_denials.add(call["event"])
+                call["metered"] = True
                 if thread := call.pop("thread", None):
-                    totals.setdefault(thread, dict(total=0, **dict.fromkeys(counters, 0)))
+                    totals.setdefault(thread, dict(total=0, **dict.fromkeys(_COUNTERS, 0)))
         elif e["kind"] == "turn_interrupted":
             interrupted.add(e["agent"])
         elif e["kind"] == "model_result":
             active.discard(e["agent"])
             times.append(dict(json.loads(e["data"]), interrupted=e["agent"] in interrupted))
             call = current.pop(e["agent"], None)
+            duration = times[-1].get("duration_ms")
+            if call:
+                stats = call["stats"]
+                stats["metered"] += int(call.get("metered", False))
+                if duration is not None:
+                    stats["model_ms"] += duration
+                    stats["timed"] += 1
             if call and call.get("thread"):
                 thread = call["thread"]
                 previous = finished.pop(thread, None)
@@ -333,7 +380,7 @@ def model_stats(conn, state, slots):
                     _record_continuation(call, previous, totals.get(thread), groups, misses)
                     finished[thread] = call
             if clock.since is not None:
-                busy_ms += times[-1]["duration_ms"]
+                busy_ms += duration or 0
             interrupted.discard(e["agent"])
         else:
             requests += 1
@@ -343,14 +390,25 @@ def model_stats(conn, state, slots):
             request = json.loads(e["data"])
             modes[request.get("mode", "legacy")] += 1
             alternatives += int(bool(request.get("alternative_job")))
+            name = e["agent"] or ""
+            role = request.get("role")
+            if role not in _ROLES:
+                role = "prover" if name.startswith("worker-") else name.partition(":")[0]
+                if role not in _ROLES:
+                    role = "unknown"
+            model = request.get("model")
+            stats = roles.setdefault(role, Counter())
+            stats["requests"] += 1
+            stats["api"] += int(connections.is_api(model))
+            stats["astra"] += int(model == _ASTRA)
             current[e["agent"]] = dict(
+                stats=stats,
                 event=e["id"],
-                model=request.get("model"),
+                model=model,
                 effort=request.get("effort"),
                 generation=generation,
                 start=datetime.fromisoformat(e["time"].replace("Z", "+00:00")),
             )
-            model = request.get("model")
             models.add(model)
             if model and e["kind"] == "model_request":
                 routes.setdefault(model, Counter())["requests"] += 1
@@ -386,18 +444,20 @@ def model_stats(conn, state, slots):
             occupancy_pct=round(busy_ms / (10 * slot_seconds), 2) if slot_seconds > 0 else None,
             accepted_per_hour=round(accepted * 3600 / running_s, 2) if running_s else 0,
         )
+    if roles:
+        metrics["by_role"] = {role: _role_stats(entry) for role, entry in roles.items()}
     if any(model.startswith("api:") for model in routes):
         metrics["by_model"] = {}
         for model, entry in routes.items():
             result = dict(requests=entry["requests"])
             if not entry["partial"] and entry["input_tokens"] > 0:
-                result.update(token_metrics(*(entry[k] for k in counters), [model]))
+                result.update(token_metrics(*(entry[k] for k in _COUNTERS), [model]))
             if "api_cents" in entry:
                 result["api_cents"] = entry["api_cents"]
             metrics["by_model"][model] = result
-    if (totals or local_denials) and all(k in entry for entry in totals.values() for k in counters):
+    if (totals or local_denials) and all(k in entry for entry in totals.values() for k in _COUNTERS):
         metrics["usage"] = token_metrics(
-            *(sum(entry[k] for entry in totals.values()) for k in counters), models
+            *(sum(entry[k] for entry in totals.values()) for k in _COUNTERS), models
         )
         metrics["usage"]["partial"] = (
             incomplete
@@ -415,7 +475,7 @@ def model_stats(conn, state, slots):
         failed_calls=sum(not c["success"] and not c["interrupted"] for c in times),
         interrupted_calls=sum(c["interrupted"] for c in times),
         peak_agents=peak,
-        model_ms=sum(c["duration_ms"] for c in times),
+        model_ms=sum(c.get("duration_ms") or 0 for c in times),
         max_agents=slots,
     )
 
@@ -675,6 +735,19 @@ def markdown(result):
             suffix += f"，API 预估 ¥{entry['api_cents'] / 100:.5f}"
         label = model.split(":", 2)[-1] if model.startswith("api:") else model
         lines.append(f"- {label} · {entry['requests']} 次自动请求{suffix}")
+    for role, entry in metrics.get("by_role", {}).items():
+        duration, tokens = entry["model_ms"], entry["tokens"]
+        parts = [
+            role.title() if role != "unknown" else "角色未记录",
+            f"{entry['requests']} 次请求",
+            f"模型累计 {duration / 1000:.2f} 秒" if duration is not None else "耗时未记全",
+            f"{tokens:,} Token" if tokens is not None else "Token 未记全",
+        ]
+        if entry["standard_credits"] is not None:
+            parts.append(f"{entry['standard_credits']:.3f} 标准积分")
+        if entry["api_cents"] is not None:
+            parts.append(f"API 预估 ¥{entry['api_cents'] / 100:.5f}")
+        lines.append("- " + " · ".join(parts))
     cost = result.get("model_cost", {})
     if cost:
         lines.extend(

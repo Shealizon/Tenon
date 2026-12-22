@@ -13,11 +13,11 @@ import uuid
 
 from . import budget, connections, model_language, role_models, pilot_drafts as drafts, pilot_images
 from .background import lease, preview, publish, spawn
-from .codex import Codex, CodexCancelled, CodexError, CredentialError, DEFAULT_MODEL
+from .codex import Codex, CodexCancelled, CodexError, CodexTimeout, CredentialError, DEFAULT_MODEL
 from .commission import validate_documents
 from .monitor_data import _local_owner, _read, _visible
 from .slots import SlotsChanged, model_slot
-from .state import LIVE, RunError, encode, now, record
+from .state import FINISHED, LIVE, RunError, encode, now, record
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS threads (
@@ -208,14 +208,24 @@ def _store(home):
                     (DEFAULT_MODEL,),
                 )
                 db.execute("PRAGMA user_version=6")
-            if version < 7:
-                db.execute("PRAGMA user_version=7")
+            if version < 9:
+                for table, column, kind in (
+                    ("usage", "diagnostic", "TEXT"),
+                    ("usage", "effort", "TEXT"),
+                    ("threads", "session_effort", "TEXT"),
+                    ("threads", "review_version", "INTEGER"),
+                ):
+                    columns = {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}
+                    if columns and column not in columns:
+                        db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+                db.execute("PRAGMA user_version=9")
             yield db
 
 
 def _model_settings(db, config, home):
     selected, effort = db.execute("SELECT model,effort FROM preferences WHERE id=1").fetchone()
     defaults = connections.defaults(home)
+    # Older commissions could pin a dedicated assistant. Never inherit a proof role.
     pinned = config.get("role_models", {}).get("pilot")
     inherited = pinned or defaults["roles"].get("pilot") or defaults["model"]
     auto = config.get("role_efforts", {}).get("pilot") if pinned else defaults["efforts"].get("pilot")
@@ -260,11 +270,21 @@ def _client(home, cwd, model):
     return Codex(cwd, executable=codex_path(None), home=home, model=model)
 
 
-def check_quota(home, run, *, executable="codex", slot_index=None, model=None):
+def _review(home, project, config, version):
+    """A completed proof stays immutable. Consent is scoped to this chat and destination revision."""
+    if connections.compatible(connections.active_id(home), config.get("model"), config.get("role_models")):
+        return None
+    if project and project["state"] in FINISHED and type(version) is int:
+        connections.defaults(home, version=version)
+        return version
+    connections.require_active(home, config.get("model"), config.get("role_models"))
+
+
+def check_quota(home, run, *, executable="codex", slot_index=None, model=None, review=None):
     """Fresh check before an interactive model turn. Do not debit a proof."""
     _, row, config = _project(home, run)
     if run:
-        connections.require_active(home, config.get("model"), config.get("role_models"))
+        _review(home, row, config, review)
     if slot_index is not None and row:
         limit = config.get("max_agents", 4)
         active = config.get("meter", {}).get("active", {}) if row["state"] in LIVE else {}
@@ -331,6 +351,8 @@ def _thread(db, run, key, *, create=False, blank=False, title="新对话"):
             pending=None,
             error="",
             session_model=None,
+            session_effort=None,
+            review_version=None,
         )
     if not row:
         key = uuid.uuid4().hex
@@ -352,14 +374,18 @@ def _thread(db, run, key, *, create=False, blank=False, title="新对话"):
 def _branch(db, row, before, title, quotes=()):
     """Copy finished history, never a pending authorization or a model session."""
     new = _thread(db, row["run"], "", create=True, title=row["title"][:74] + " · " + title)
-    db.execute("UPDATE threads SET session_model=? WHERE id=?", (row["session_model"], new["id"]))
+    db.execute(
+        "UPDATE threads SET session_model=?,session_effort=? WHERE id=?",
+        (row["session_model"], row["session_effort"], new["id"]),
+    )
     db.execute(
         """INSERT INTO messages(thread,time,role,text,names,files,activity,card)
         SELECT ?,time,role,text,names,files,activity,
         CASE WHEN json_extract(card,'$.type') IN ('web','web_query','research','reply') THEN card
              WHEN json_extract(card,'$.papers') IS NOT NULL THEN
              json_object('type','research','papers',json_extract(card,'$.papers'),'sources',json_extract(card,'$.sources'),
-                         'project_sources',json_extract(card,'$.project_sources')) END
+                         'project_sources',json_extract(card,'$.project_sources'),
+                         'claim_runs',json_extract(card,'$.claim_runs')) END
         FROM messages WHERE thread=? AND id<? ORDER BY id""",
         (new["id"], row["id"], before),
     )
@@ -542,6 +568,10 @@ def _files(db, thread, *, limit=8):
 
 def _view(db, row, config, before=None, *, home):
     messages, more = _messages(db, row["id"], before)
+    if not row["run"]:
+        from .pilot_projects import link_claims
+
+        link_claims(home, messages)
     progress = _progress(home, row) if before is None else {}
     status = progress.pop("status", None) or (
         "queued" if row["pending"] else "error" if row["error"] else "idle"
@@ -557,7 +587,12 @@ def _view(db, row, config, before=None, *, home):
         preset=_task(row, home),
         error=row["error"],
         preview=preview,
-        settings=dict(_settings(db, config, home), session_model=row["session_model"]),
+        settings=dict(
+            _settings(db, config, home),
+            session_model=row["session_model"],
+            session_effort=row["session_effort"],
+            review_version=row["review_version"],
+        ),
         **progress,
     )
 
@@ -1083,7 +1118,7 @@ def _feedback(home, db, row, data):
     from .feedback import submit
 
     if db.execute("SELECT access FROM preferences WHERE id=1").fetchone()[0] != "confirm":
-        raise RunError("Pilot 当前为只读")
+        raise RunError("对话助手当前为只读")
     answer = _at(db, row, data.get("at"), ("pilot",))
     card = _message_card(db, row["id"], answer)
     if (
@@ -1148,8 +1183,8 @@ def dispatch(home, data, *, language=None):
     key = data.get("thread") or ""
     if not isinstance(run, str) or not isinstance(key, str):
         raise RunError("无效的对话位置")
-    _, _, config = _project(home, run)
-    if run and command == "send":
+    _, project, config = _project(home, run)
+    if run and command == "send" and (not project or project["state"] not in FINISHED):
         connections.require_active(home, config.get("model"), config.get("role_models"))
     if command in (
         "confirm_draft",
@@ -1176,6 +1211,24 @@ def dispatch(home, data, *, language=None):
                     raise RunError("请选择有效的助手权限")
                 db.execute("UPDATE preferences SET access=?", (data["access"],))
             choices = role_models.snapshot({}, editable=True, home=home)["choices"]
+            if "session_model" in data:
+                row = _thread(db, run, key) if key else None
+                if not row or row["pending"] or row["preset"]:
+                    raise RunError("请选择空闲的普通对话")
+                current = _model_settings(db, config, home)
+                model = data["session_model"] or current["model"]
+                if model not in choices or not connections.compatible(
+                    connections.active_id(home), row["session_model"]
+                ):
+                    raise RunError("请选择当前连接下的模型。跨连接请新建对话。")
+                level = connections.effort(home, model, data.get("session_effort"))
+                if not data["session_model"] and "session_effort" not in data:
+                    level = current["effort"]
+                db.execute(
+                    """UPDATE threads SET session_model=?,session_effort=?,
+                              model_thread=CASE WHEN session_model=? THEN model_thread END WHERE id=?""",
+                    (model, level, model, key),
+                )
             if "model" in data:
                 model = data["model"]
                 if model not in (None, "") and model not in choices:
@@ -1196,7 +1249,17 @@ def dispatch(home, data, *, language=None):
                 floor = data["min_remaining_percent"]
                 budget.validate({"min_remaining_percent": floor})
                 db.execute("UPDATE preferences SET floor=?", (floor,))
-            return dict(settings=dict(_settings(db, config, home), choices=choices))
+            settings = dict(_settings(db, config, home), choices=choices)
+            if key:
+                row = _thread(db, run, key)
+                settings.update(
+                    session_model=row["session_model"],
+                    session_effort=row["session_effort"],
+                    session_editable=not row["pending"]
+                    and not row["preset"]
+                    and connections.compatible(connections.active_id(home), row["session_model"]),
+                )
+            return dict(settings=settings)
         if not key and command in ("list", "read", "send", "new"):
             _legacy(home, db, run)
         if command == "list":
@@ -1460,7 +1523,14 @@ def dispatch(home, data, *, language=None):
                 )
             # Pin before the worker starts. A concurrent settings edit only
             # affects new conversations, including when this send is queued.
-            model = row["session_model"] or _model_settings(db, config, home)["model"]
+            review = (
+                _review(home, project, config, data.get("confirm_connection", row["review_version"]))
+                if run
+                else None
+            )
+            defaults = _model_settings(db, config, home)
+            model = row["session_model"] or defaults["model"]
+            effort = row["session_effort"] if row["session_model"] else defaults["effort"]
             if connections.connection_id(model) != connections.active_id(home):
                 raise RunError("此对话绑定其他模型连接。请新建对话，或切回原连接后继续。")
             token = "turn_" + uuid.uuid4().hex
@@ -1473,12 +1543,24 @@ def dispatch(home, data, *, language=None):
                 options={k: data[k] for k in fields if k in data},
             )
             db.execute(
-                "UPDATE threads SET title=?,updated=?,pending=?,pid=?,session_model=?,error='' WHERE id=?",
-                (title, now(), token, pid, model, key),
+                """UPDATE threads SET title=?,updated=?,pending=?,pid=?,session_model=?,session_effort=?,
+                   review_version=?,error='' WHERE id=?""",
+                (title, now(), token, pid, model, effort, review, key),
             )
         return _view(
             db, _thread(db, run, key), config, data.get("before") if command == "read" else None, home=home
         )
+
+
+def _output_problem(exc):
+    code = getattr(exc, "diagnostic", "").partition(" ")[0]
+    if code.startswith("schema/"):
+        return "回复字段不符合要求，请重试"
+    return {
+        "json/truncated": "回复过长，已被截断，请缩小问题范围",
+        "json/syntax": "回复格式错误，无法解析，请重试",
+        "json/empty": "模型返回空内容，请重试",
+    }.get(code, "模型回复不完整或包含未授权操作，已停止处理")
 
 
 class _Request:
@@ -1488,7 +1570,7 @@ class _Request:
         self.language = language
         self.home, self.run, self.key = home, run, key
         self.images = ()
-        self.model = self.effort = None
+        self.model = self.effort = self.review = None
         self.downloads, self.papers, self.sources, self.project_sources = [], [], [], []
         self.searches = 0
         self.previous = None
@@ -1554,9 +1636,14 @@ class _Request:
                     "usage_limit": "API 用量受限，请检查余额或稍后重试",
                     "model_unavailable": "所选 API 模型不可用，请检查连接",
                     "images_unavailable": "此模型不支持图片，请移除图片或切换至支持图片的模型并新建对话",
-                    "invalid_output": "模型未返回有效回复，请重试",
+                    "invalid_output": _output_problem(exc),
+                    "transport": "模型输出中断，请重试",
+                    "timeout": "模型响应超时，请重试",
+                    "api_connection": "无法连接模型服务，请检查网络",
+                    "server_busy": "模型服务繁忙，请稍后重试",
+                    "context_limit": "对话过长，请新建对话",
                     "invalid_request": "API 拒绝请求，请检查模型与连接设置",
-                }.get(exc.category, "API 暂时不可用，请重试")
+                }.get("timeout" if isinstance(exc, CodexTimeout) else exc.category, "API 暂时不可用，请重试")
             else:
                 error = budget._QUOTA_PERMANENT.get(exc.category, "助手暂时不可用，请重试")
         except RunError as exc:
@@ -1571,7 +1658,10 @@ class _Request:
                 card
                 and card["type"] == "action"
                 and card["action"] not in READ_ONLY
-                and db.execute("SELECT access FROM preferences WHERE id=1").fetchone()[0] != "confirm"
+                and (
+                    self.review is not None
+                    or db.execute("SELECT access FROM preferences WHERE id=1").fetchone()[0] != "confirm"
+                )
             ):
                 reply, card = "助手处于只读模式，未执行操作。", None
             row = db.execute(
@@ -1611,7 +1701,8 @@ class _Request:
             if request is None and kind in ("turn_started", "token_usage"):
                 with _store(self.home) as db:
                     request = db.execute(
-                        "INSERT INTO usage(thread,started,model) VALUES(?,?,?)", (self.key, now(), model)
+                        "INSERT INTO usage(thread,started,model,effort) VALUES(?,?,?,?)",
+                        (self.key, now(), model, effort),
                     ).lastrowid
             if request is not None and kind == "request_rejected" and budget.local_denial(data):
                 # A rotated key can revoke the local lease after turn_started, before sending.
@@ -1644,7 +1735,12 @@ class _Request:
                         model_slot(self.home, role, limit=limit, cancelled=self.cancel.is_set)
                     )
                     check_quota(
-                        self.home, self.run, executable=client.executable, slot_index=index, model=model
+                        self.home,
+                        self.run,
+                        executable=client.executable,
+                        slot_index=index,
+                        model=model,
+                        review=self.review,
                     )
                     break
                 except SlotsChanged as changed:
@@ -1663,19 +1759,42 @@ class _Request:
                 event("turn_started", {})
             client.on_event = event
             # Keep external content invisible until citations match the search events.
-            return client.turn(
-                prompt,
-                schema,
-                thread_id=thread,
-                cancel=self.cancel,
-                on_message=None if client.on_search else delta,
-                **({"images": self.images} if self.images and not client.on_search else {}),
-                effort=effort,
-            )
+            try:
+                return client.turn(
+                    prompt,
+                    schema,
+                    thread_id=thread,
+                    cancel=self.cancel,
+                    on_message=None if client.on_search else delta,
+                    **({"images": self.images} if self.images and not client.on_search else {}),
+                    effort=effort,
+                )
+            except CodexError as exc:
+                if api and request is not None:
+                    # Only schema-owned paths and fixed categories. Never log payloads or errors.
+                    diagnostic = (
+                        getattr(exc, "diagnostic", "")
+                        or exc.category
+                        or ("timeout" if isinstance(exc, CodexTimeout) else "api_error")
+                    )
+                    if not re.fullmatch(r"[A-Za-z0-9_/$ .\[\]-]{1,200}", diagnostic):
+                        diagnostic = "invalid_output"
+                    reason = getattr(exc, "finish_reason", None)
+                    if reason in (
+                        "stop",
+                        "length",
+                        "content_filter",
+                        "tool_calls",
+                        "insufficient_system_resource",
+                    ):
+                        diagnostic += " finish=" + reason
+                    with _store(self.home) as db:
+                        db.execute("UPDATE usage SET diagnostic=? WHERE id=?", (diagnostic, request))
+                raise
 
     def _answer(self):
         from .pilot_tools import PilotTools, SCHEMA, GUIDE, GUIDE_EN, HOME_GUIDE, HOME_GUIDE_EN
-        from .pilot_projects import TOOLS
+        from .pilot_projects import TOOLS, claim_scope
 
         _, _, config = _project(self.home, self.run)
         with _store(self.home) as db:
@@ -1685,7 +1804,10 @@ class _Request:
             session = row["model_thread"]
             settings = _settings(db, config, self.home)
             self.model = model = row["session_model"] or settings["model"]
-            self.effort = settings["effort"] if settings["model"] == model else None
+            self.effort = row["session_effort"]
+            self.review = row["review_version"]
+            if self.review is not None:
+                settings["access"] = "read"
             history, _ = _messages(db, self.key)
             files = _files(db, self.key)
             task = _task(row)
@@ -1762,15 +1884,31 @@ class _Request:
                 guide += HOME_GUIDE_EN if english else HOME_GUIDE
             guide += conversation
             prompt = guide + encode(tools.context(history, fresh=not session))
+            repaired = False
             for step in range(8):
-                try:
-                    session, response = self._turn(client, model, session, prompt, SCHEMA, limit)
-                except CodexError as exc:
-                    if not session or step or exc.category not in ("thread_missing", "context_limit"):
-                        raise
-                    # Restore bounded transcript only. Never replay proposals.
-                    prompt = guide + encode(tools.context(history, fresh=True))
-                    session, response = self._turn(client, model, None, prompt, SCHEMA, limit)
+                while True:
+                    try:
+                        session, response = self._turn(client, model, session, prompt, SCHEMA, limit)
+                        break
+                    except CodexError as exc:
+                        if session and not step and exc.category in ("thread_missing", "context_limit"):
+                            session = None
+                            prompt = guide + encode(tools.context(history, fresh=True))
+                            continue
+                        # Retry just this inference once. ApiClient commits only validated
+                        # pairs, so the original read result is still the pending input.
+                        correction = getattr(exc, "correction", None)
+                        if not (
+                            connections.is_api(model)
+                            and exc.category == "invalid_output"
+                            and correction
+                            and not repaired
+                            and not self.cancel.is_set()
+                        ):
+                            raise
+                        repaired = True
+                        self.stream = uuid.uuid4().hex
+                        prompt += "\n" + correction
                 self.images = ()
                 if self.cancel.is_set():
                     raise CodexCancelled("已取消")
@@ -1785,6 +1923,7 @@ class _Request:
                     "history",
                     "activity",
                     "axioms",
+                    "axiom_path",
                     "references",
                     "reference_index",
                     "reference_read",
@@ -1884,6 +2023,8 @@ class _Request:
                 if kind == "reply" and not reply:
                     card = None
                 card = self._resources(card)
+                if not self.run:
+                    card = claim_scope(card, reply, tools.project_runs, history)
                 if not reply and not card:
                     raise RunError("未收到有效回复，请重试")
                 return reply or "请选择", card, session

@@ -194,7 +194,16 @@ def _cached_bodies(path, modules, keys):
         return {}
 
 
-def inspect(root, targets, phases=None, external=(), after_build=None, *, incremental=False):
+def probe_source():
+    return (
+        "open Lean\nprivate def TenonProbe.liveProof : Expr → CoreM Expr :=\n"
+        + proof_use_term()
+        + "\n"
+        + PROBE.read_text()
+    )
+
+
+def inspect(root, targets, phases=None, external=(), after_build=None, *, incremental=False, export=False):
     """A build callback may return a final check to run before accepting audit rows."""
 
     def timed(label, *args, **kwargs):
@@ -216,14 +225,14 @@ def inspect(root, targets, phases=None, external=(), after_build=None, *, increm
         modules[node.lean_decl_name] = module
 
     imports = sorted(set(modules.values()))
-    timed("build", "build", *("+" + mod for mod in imports))
+    # In a clean export, users will run the project's default build. Missing
+    # public modules then fail the actual downstream import below.
+    if export:
+        timed("build", "build")
+    else:
+        timed("build", "build", *("+" + mod for mod in imports))
     finish_checks = after_build() if after_build is not None else None
-    probe = (
-        "open Lean\nprivate def TenonProbe.liveProof : Expr → CoreM Expr :=\n"
-        + proof_use_term()
-        + "\n"
-        + PROBE.read_text()
-    )
+    probe = probe_source()
     cache = root / ".tenon/audit-cache.json"
     keys = _body_keys(root, imports, probe) if incremental else {}
     bodies = _cached_bodies(cache, modules, keys) if keys else {}
@@ -235,6 +244,8 @@ def inspect(root, targets, phases=None, external=(), after_build=None, *, increm
     for name, mod in modules.items():
         hint = ' "' + bodies.get(name, "") + '"' if mod in keys else ""
         source += ["#print axioms " + name, "#tenon " + name + hint]
+        if export:
+            source.append("noncomputable example := @_root_." + name)
     output = timed("audit", "env", "lean", "--stdin", source="\n".join(source) + "\n")
     if callable(finish_checks):
         finish_checks()

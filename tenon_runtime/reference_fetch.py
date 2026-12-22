@@ -9,7 +9,7 @@ from .reference_index import normalize_title
 from .state import BudgetExhausted, RunError
 
 
-_NO_PUBLIC = "缺少可核对的公开题录，请提供 arXiv 编号、DOI 或通过 Pilot 确认"
+_NO_PUBLIC = "缺少可核对的公开题录，请提供 arXiv 编号、DOI 或通过对话助手确认"
 
 
 def _fail(key, reason, status="unavailable", *, bibliographic=False):
@@ -171,7 +171,7 @@ def _locate(item, search):
     elif not item.get("public"):
         number, fmt, digest = item["origin"]
         if _public_digest(number, fmt) != digest:
-            raise RunError("本地稿与 arXiv 版本不一致，请提供所引论文的公开编号或通过 Pilot 确认")
+            raise RunError("本地稿与 arXiv 版本不一致，请提供所引论文的公开编号或通过对话助手确认")
 
     # Remove a terminal math fragment only for retrieval. Verify the complete
     # title, including formula tokens, and authors on each returned record.

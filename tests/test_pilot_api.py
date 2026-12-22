@@ -124,6 +124,35 @@ class GatewayTests(unittest.TestCase):
         self.assertIsNone(follow["model_override"])
         self.assertEqual(follow["effort"], "high")
 
+    def test_chat_model_is_local_and_invalidates_the_backend_session(self):
+        self.connection["models"].append(dict(model="fixture", efforts=["high"]))
+        self.configure()
+        key = self.send()["thread"]["id"]
+        self.ask("settings", thread=key, session_model=ROUTE, session_effort="high")
+        self.send(key)
+        self.assertEqual(self.calls[-1][1]["effort"], "high")
+        self.assertIsNone(self.ask("settings")["settings"]["effort"])
+        other = ROUTE.rsplit(":", 1)[0] + ":fixture"
+        self.ask("settings", thread=key, session_model=other)
+        self.assertEqual(self.ask("read", thread=key)["settings"]["session_model"], other)
+        self.assertEqual(self.ask("new")["settings"]["model"], ROUTE)
+        with pilot._store(self.home) as db:
+            self.assertIsNone(db.execute("SELECT model_thread FROM threads WHERE id=?", (key,)).fetchone()[0])
+        self.configure(model=DEFAULT_MODEL)
+        with self.assertRaises(RunError):
+            self.ask("settings", thread=key, session_model=DEFAULT_MODEL)
+
+    def test_read_only_review_consent_is_scoped_to_completed_run_and_revision(self):
+        row = dict(state="completed")
+        with patch.object(pilot, "_project", return_value=(None, row, dict(model=DEFAULT_MODEL))):
+            pilot.check_quota(self.home, "old", model=ROUTE, review=1)
+            for version in (None, True, 2):
+                with self.assertRaises(RunError):
+                    pilot.check_quota(self.home, "old", model=ROUTE, review=version)
+            row["state"] = "running"
+            with self.assertRaises(RunError):
+                pilot.check_quota(self.home, "old", model=ROUTE, review=1)
+
     def test_pilot_pins_route_across_switches_forks_and_recovery(self):
         settings = self.ask("settings", model=ROUTE, effort="high", min_remaining_percent=75)["settings"]
         self.assertIn(ROUTE, settings["choices"])

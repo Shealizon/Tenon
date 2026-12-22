@@ -10,7 +10,7 @@ from unittest import TestCase
 from unittest.mock import patch
 from uuid import uuid4
 
-from tenon_runtime import monitor_data, pilot, pilot_web, references
+from tenon_runtime import monitor_data, pilot, pilot_projects, pilot_web, references
 from tenon_runtime.pilot_tools import PilotTools
 from tenon_runtime.state import Journal, RunError, encode, now
 
@@ -83,6 +83,47 @@ class HomeProjectTests(TestCase):
         with self.assertRaises(RunError):
             PilotTools(self.home, self.run, [], "Show all").lookup(self.op("overview"))
         self.assertFalse(self.tools.project_sources)
+
+    def test_home_links_are_scoped_to_actual_accessible_reply_sources(self):
+        other = Journal.new(self.home)
+        other.init(SimpleNamespace(goal="a"), "", {"plan": "plan.json"})
+        other.project.mkdir()
+        (other.project / "plan.json").write_text(encode(dict(goals={"a": self.goals["a"]})))
+        ids = (self.run, other.id)
+
+        def links(text):
+            sources = [dict(kind="delivery", run=run) for run in ids]
+            m = dict(role="pilot", text=text, card=dict(project_sources=sources))
+            pilot_projects.link_claims(self.home, [m])
+            return [(r["run"], r["key"]) for r in m.get("claim_refs", [])]
+
+        self.assertEqual(links("[[claim:a]] [[claim:b]] [[claim:hidden]]"), [(self.run, "b")])
+        self.assertEqual(links(f"[[project:{other.id}:claim:a]]"), [(other.id, "a")])
+        self.assertFalse(links(f"[[project:{other.id}:claim:b]]"))
+        self.assertFalse(links("[[project:19990101-000000-0123456789:claim:a]]"))
+        with patch.object(monitor_data, "_local_owner", return_value=False):
+            self.assertFalse(links(f"[[project:{other.id}:claim:a]] [[claim:b]]"))
+        # A deleted source must not silently redirect an ambiguous old link.
+        (other.project / "plan.json").unlink()
+        self.assertFalse(links("[[claim:a]]"))
+        self.assertEqual(links(f"[[project:{self.run}:claim:a]]"), [(self.run, "a")])
+
+    def test_inline_targets_survive_source_limit_and_follow_up_without_tool_replay(self):
+        self.inspect("claims", "a")
+        self.tools._cite(
+            {}, [dict(kind="claim", run=f"20000101-000000-{i:010x}", key="a") for i in range(12)]
+        )
+        self.assertEqual(len(self.tools.project_sources), 10)
+        text = f"[[project:{self.run}:claim:a]]"
+        card = pilot_projects.claim_scope(
+            dict(project_sources=self.tools.project_sources), text, self.tools.project_runs, []
+        )
+        self.assertEqual(card["claim_runs"], [self.run])
+        new = pilot_projects.claim_scope(None, text, set(), [dict(card=card), dict(role="user")])
+        m = dict(role="pilot", text=text, card=new)
+        pilot_projects.link_claims(self.home, [m])
+        self.assertEqual(m["claim_refs"][0]["run"], self.run)
+        self.assertIsNone(pilot_projects.claim_scope(None, text, set(), []))
 
     def test_references_have_real_lines_without_indexing(self):
         self.assertEqual(self.inspect("papers")["items"], [])

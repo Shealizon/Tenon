@@ -221,7 +221,7 @@ def confirm(home, db, row, data):
     from .pilot import _at
 
     if db.execute("SELECT access FROM preferences WHERE id=1").fetchone()[0] != "confirm":
-        raise RunError("Pilot 当前为只读")
+        raise RunError("对话助手当前为只读")
     message = _at(db, row, data.get("at"), ("pilot",))
     card = json.loads(message["card"] or "{}")
     if (

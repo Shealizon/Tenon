@@ -68,7 +68,7 @@ with (home / name).open("xb") as out:
     out.write(content)
 ```
 
-`Workspace.open()` 省略 `home` 时使用默认数据目录。`call("域.操作", **参数)` 将关键字参数传给对应的本地操作，`action` 保留给内部路由。一般返回字典或列表。`project.export` 返回文件名和字节串。`attachment(path)` 将 UTF-8 文本或 PDF 转为附件对象，大小上限分别为 10 MiB 和 32 MiB。`partial=True` 可用于资料入库时保留未完全提取的 PDF。
+`Workspace.open()` 省略 `home` 时使用默认数据目录。`call("域.操作", **参数)` 将关键字参数传给对应的本地操作，`action` 保留给内部路由。一般返回字典或列表。`project.export` 和 `preset.export` 返回文件名和字节串。`attachment(path)` 将 UTF-8 文本或 PDF 转为附件对象，大小上限分别为 10 MiB 和 32 MiB。`partial=True` 可用于资料入库时保留未完全提取的 PDF。
 
 ### 管理接口速查
 
@@ -85,8 +85,13 @@ with (home / name).open("xb") as out:
 | `pilot.send`、`pilot.read` | `message` 为问题。续聊传 `thread`，提供稳定的 `request_id` 支持重试。主页省略 `run`，项目对话每次传原 `run`。`pilot.search` 用 `query` 搜索命题。确认委托用 `pilot.confirm_draft` 加 `thread` 与最新卡片的 `proposal`，默认暂停 |
 | `reference.list`、`reference.batch` | 省略 `run` 使用全局库。项目批次需显式指定运行。`reference.identify` 用 `text` 拆分题录。`reference.copy` 用 `id` 和 `**{"from": "@library"}` 复制到项目。见 [批次动作和重试](CLI.md#资料批次) |
 | `library.list`、`library.read` | `blocks[].id` 指向项目的声明块。`library.source`、`library.definitions` 按 `goal` 取源码或定义。`preset.list` 列出共享预设，传 `run` 可查看项目使用的版本 |
+| `project.export`、`preset.export` | `run=run, kind="readable"` 导出已验收的单工作区工程。使用 `preset.export` 时传已发布的 Tenon 预设的 `id` 和整数 `version`。两者都在临时目录改写模块名和导入，重新构建后比对签名、公理与实际引用，仅在成功时返回 ZIP |
 | `preset.import`、`preset.audit` | `source="directory", path=str(root)` 导入源码快照。用 `id`、`version` 与 `mode="full"` 独立核验。交付后整理使用 `preset.prepare`，核对差异后 `preset.publish`。恢复历史 `preset.restore` 同时传目标 `version` 和当前 `base` |
 | `delivery.axioms`、`delivery.note` | 前者读取交付证据和公理路径。后者要传匹配的 `fingerprint`，会调用 Owner 补写缺失的说明。整轮验收用 `Session.call("delivery.show")` 的 `accepted` 判断 |
+
+**项目模型。** 新建时可用 `models.default` 和 `efforts.default` 设置项目默认值，用同名角色键单独指定模型和强度。未修改的系统角色配置会随项目保存。已创建的项目用 `project.models` 提交 `changes` 和 `efforts`，其中角色模型设为 `null` 表示跟随项目，`changes.default=null` 重新载入当前系统模型。所有角色受同一连接约束。已结束项目仅展示最后保存的配置，历史请求以日志为准。
+
+**主页命题链接。** Pilot 用 `[[project:RUN_ID:claim:KEY]]` 引用项目命题。客户端按每条消息的 `claim_refs` 生成跳转。项目内仍用 `[[claim:KEY]]`。主页旧消息仅在其来源项目均可查阅且命题唯一时提供链接。
 
 ### 异步任务与恢复
 
@@ -342,4 +347,6 @@ tenon delivery show --run "$id" --json
 
 要持续消费包含派工、核验、交接、反驳、改线与检查点的完整事件流，使用 [`tenon logs --follow --json`](CLI.md#日志和交付)。汇报交付时逐项引用 `items[].evidence`，保留 `refuted`、`blocked`、`pending` 的区别。只有 `accepted=true` 表示委托清单和根目标均通过且运行已完成。
 
-需要逐项检查传递公理依赖时，可用[面板 HTTP API](https://github.com/Shealizon/Tenon-Panel/blob/main/docs/API.md#公理审计与交付说明)的 `POST /api/projects/delivery`。传入 `{"id":"运行ID","action":"axioms"}`，先核对 `checked` 和 `total`，再检查各项的 `custom`、`sorry` 和 `paths`。
+在本地使用 `ws.call("delivery.axioms", run=run)` 读取传递公理审计。核对 `checked` 和 `total`，再检查各项的 `custom`、`sorry` 和 `paths`。摘要路径的末步可能包含间接引用。
+
+按需调用 `ws.call("delivery.axioms", run=run, goal=goal, axiom="Classical.choice", fingerprint=report["fingerprint"])`，获得一条从交付声明到指定公理的最短引用路径。路径与 `revision` 和 `fingerprint` 对应。每一步的 `source` 标明所属工程或依赖，`via` 表示上一项在类型、证明、定义体或构造子中引用了当前项。路径描述具体实现中的引用，无法据此断言该公理在数学上必需。若本机不支持隔离检查或缺少匹配版本的编译产物，仍可读取审计摘要。

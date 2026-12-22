@@ -1,6 +1,7 @@
 """End-to-end Lean checks on temporary projects. No model connection."""
 
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -85,6 +86,8 @@ class DeliveryToolsTests(unittest.TestCase):
 
     def test_owner_failure_has_no_missing_receipt_window(self):
         db = self.completed()
+        proofs = {key: g["proof_status"] for key, g in snapshot(self.home, db.id)["goals"].items()}
+        self.assertTrue(proofs)
         (db.path / "delivery.json").unlink()
         supervisor = Supervisor(db)
         supervisor._open()
@@ -100,6 +103,7 @@ class DeliveryToolsTests(unittest.TestCase):
         self.assertIsNone(data["integrity"])
         self.assertTrue(data["delivery"]["accepted"])
         self.assertFalse(data["delivery"].get("note"))
+        self.assertEqual({key: g["proof_status"] for key, g in data["goals"].items()}, proofs)
         self.assertEqual(len(db.rows("SELECT 1 FROM events WHERE kind='delivery_note_skipped'")), 1)
 
     def test_retry_never_resumes_or_reverifies(self):
@@ -156,6 +160,68 @@ class DeliveryToolsTests(unittest.TestCase):
             self.assertEqual(audit["flagged"], 1)
             self.assertEqual(audit["items"][0]["paths"], [["Demo.addZero", expected]])
             self.assertFalse(audit["items"][0]["verified"])
+            if sys.platform == "darwin":
+                trace = axiom_audit(self.home, db.id, goal="nat", axiom=expected)
+                self.assertEqual([r["decl"] for r in trace["path"]], ["Demo.addZero", expected])
+                self.assertEqual(trace["path"][-1]["via"], "proof")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS read-only Lean probe")
+    def test_kernel_paths_cached_by_checked_revision(self):
+        db = self.completed()
+        root = db.project / "main"
+        source = root / "Demo/Main.lean"
+        source.write_text(
+            "import Init\n"
+            "theorem Demo.helper (n : Nat) : n + 0 = n := Classical.choice ⟨rfl⟩\n"
+            "theorem Demo.addZero (n : Nat) : n + 0 = n := Demo.helper n\n"
+        )
+        verify(Store(root), incremental=True)
+        db.state("blocked")
+        save_review(db)
+        report = axiom_audit(self.home, db.id)
+        self.assertEqual(report["flagged"], 0)
+        self.assertEqual(report["items"][0]["standard"], ["Classical.choice"])
+        args = dict(id=db.id, action="axioms", goal="nat", axiom="Classical.choice")
+        with self.assertRaises(RunError):
+            dispatch(self.home, dict(args, fingerprint="old"))
+        with self.assertRaises(RunError):
+            dispatch(self.home, dict(args, axiom="forged"))
+        tracked = [
+            root / ".tenon/verifications.jsonl",
+            root / ".tenon/nodes.json",
+            root / ".tenon/operations.jsonl",
+            db.path / "delivery.json",
+        ]
+        before = [file.read_bytes() for file in tracked]
+        result = dispatch(self.home, dict(args, fingerprint=report["fingerprint"]))
+        self.assertEqual([file.read_bytes() for file in tracked], before)
+        self.assertEqual(
+            [(step["decl"], step["via"], step["source"]) for step in result["path"]],
+            [
+                ("Demo.addZero", "root", "project"),
+                ("Demo.helper", "proof", "project"),
+                ("Classical.choice", "proof", "lean"),
+            ],
+        )
+        tool = PilotTools(self.home, db.id, [], "Inspect these axioms")
+        home = PilotTools(self.home, "", [], "Read the project delivery")
+        with patch("tenon_runtime.preset_audit._isolated", side_effect=AssertionError):
+            direct = tool.lookup(dict(kind="axiom_path", goal="nat", axiom="Classical.choice"))
+            self.assertEqual(direct, result)
+            via_home = home.lookup(
+                dict(
+                    kind="inspect_project",
+                    section="axiom_path",
+                    run=db.id,
+                    key="nat",
+                    query="Classical.choice",
+                    start=0,
+                )
+            )
+            self.assertEqual(via_home["result"]["path"], result["path"])
+            source.write_text("-- changed after trace")
+            with self.assertRaises(RunError):
+                dispatch(self.home, args)
 
     def test_bounded_prompt_and_paths(self):
         prompt, _ = delivery_request(

@@ -355,10 +355,24 @@ def _masked(source):
     return "".join(result)
 
 
+_IMPORT = re.compile(r"(?m)^[ \t]*(?:(?:public|meta)\s+)*import\s+(?:all\s+)?([\w.'«»]+)")
+
+
 def module_imports(source):
     """Extract module identifiers, skipping nested comments, strings and trailing notes."""
-    names = re.findall(r"(?m)^[ \t]*(?:(?:public|meta)\s+)*import\s+(?:all\s+)?([\w.'«»]+)", _masked(source))
+    names = _IMPORT.findall(_masked(source))
     return {n for token in names if MODULE.fullmatch(n := token.replace("«", "").replace("»", ""))}
+
+
+def rename_imports(source, modules):
+    """Change only module identifiers, preserving strings, comments and declaration names."""
+    parts, pos = [], 0
+    for match in _IMPORT.finditer(_masked(source)):
+        name = match[1].replace("«", "").replace("»", "")
+        if name in modules:
+            parts.extend((source[pos : match.start(1)], modules[name]))
+            pos = match.end(1)
+    return "".join(parts) + source[pos:]
 
 
 def signature_refs(header):

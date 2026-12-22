@@ -89,7 +89,7 @@ def _records(root, run):
             or entry.get("has_sorry") is not ("sorryAx" in axs)
         ):
             continue
-        records[key] = dict(entry, decl=decl)
+        records[key] = dict(entry, node=key, decl=decl, file=n["lean_file"])
     return records
 
 
@@ -109,9 +109,11 @@ def _path(records, ref, axiom):
     return path + [axiom]
 
 
-def axiom_audit(home, run):
-    """No Lean/Lake execution. Use #print axioms and collectAxioms from the last kernel check."""
+def axiom_audit(home, run, *, goal=None, axiom=None, fingerprint=None):
+    """Only explicit path requests need Lean. Summary uses the existing kernel evidence."""
     folder, _, data, goals, roots = _project(home, run)
+    if fingerprint is not None and fingerprint != data.get("fingerprint"):
+        raise RunError(STALE)
     records, by_name = {}, defaultdict(list)
     for workspace, root in roots.items():
         if not (root / ".tenon/verifications.jsonl").exists():
@@ -127,7 +129,7 @@ def axiom_audit(home, run):
             if len(by_name[name]) == 1:
                 calls.extend(by_name[name])
         item["calls"] = sorted(c for c in calls if c in records)
-    rows, seen = [], set()
+    rows, seen, targets = [], set(), {}
     for entry in data["items"]:
         key = entry["goal"]
         status = entry["status"]
@@ -149,6 +151,8 @@ def axiom_audit(home, run):
             raise RunError(STALE)
         if not item:
             continue
+        if item["axioms"]:
+            targets[key] = (ref.partition("#")[0], item)
         axioms = set(item["axioms"])
         extra = sorted(axioms - kernel_gate.STANDARD)
         result.update(
@@ -164,6 +168,29 @@ def axiom_audit(home, run):
         )
     if _file(folder, "delivery.json").get("fingerprint") != data.get("fingerprint"):
         raise RunError(STALE)
+    if goal is not None or axiom is not None:
+        from .axiom_paths import shortest
+
+        if not isinstance(goal, str) or goal not in targets or axiom not in targets[goal][1]["axioms"]:
+            raise RunError("请选择核验记录中的目标和公理")
+        space, item = targets[goal]
+        root = roots[space]
+        revision = item["git_commit"]
+        peers = [entry for ws, entry in targets.values() if ws == space]
+        path = shortest(root, revision, peers, item["decl"], axiom)
+        if _project(home, run)[2].get("fingerprint") != data.get("fingerprint") or _records(root, run).get(
+            item["node"]
+        ) != {k: v for k, v in item.items() if k != "calls"}:
+            raise RunError(STALE)
+        return dict(
+            project=run,
+            goal=goal,
+            axiom=axiom,
+            fingerprint=data.get("fingerprint"),
+            revision=revision,
+            method="Lean.Kernel.BFS",
+            path=path,
+        )
     return dict(
         project=run,
         fingerprint=data.get("fingerprint"),
@@ -223,6 +250,15 @@ def dispatch(home, data):
         raise RunError("无效的运行 ID")
     if data.keys() == {"id", "action"} and data["action"] == "axioms":
         return axiom_audit(home, run)
+    if (
+        data.keys() - {"fingerprint"} == {"id", "action", "goal", "axiom"}
+        and data["action"] == "axioms"
+        and isinstance(data["goal"], str)
+        and isinstance(data["axiom"], str)
+    ):
+        return axiom_audit(
+            home, run, goal=data["goal"], axiom=data["axiom"], fingerprint=data.get("fingerprint")
+        )
     if data.keys() != {"id", "action", "fingerprint"} or data["action"] != "note":
         raise RunError("无效的交付请求")
     lock = _action_locks[run]

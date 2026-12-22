@@ -115,7 +115,17 @@ tenon export --run "$id" --format report --output "$TENON_HOME/activity.zip" --j
 
 已交付工程可先用 `tenon preset preview --run "$id"` 预览依赖闭包。`tenon preset prepare --run "$id" --scope direct --name 名称` 直接准备新预设，`foundational`、`all`、合并已有预设或自动命名会调用整理智能体。检查 `diff`，用 `preset contents --token "$token"` 查看文件列表，确认后用 `preset publish --token "$token"` 发布。`preset restore` 以历史 `version` 和当前 `base` 创建一个新版本。
 
-`delivery axioms --run "$id"` 读取交付核验记录，核对 `checked`、`flagged` 和每个目标的公理路径。仅当 LLM Owner 的已完成或受阻交付缺少说明时，可用 `delivery note --run "$id" --fingerprint "$fingerprint"` 请求补写，会消耗模型预算。指纹取本次交付的 `fingerprint`。`export` 支持工程 `project`、报告 `report`、两者 `bundle`，以及 `tex`、`pdf`、`full` 和带 `-stats` 的变体。`--output` 不覆盖已有文件。报告可在暂停时导出，工程导出需检查 `project summary` 的 `can_export`。
+用 `tenon delivery axioms --run "$id" --json` 读取已有 Lean 核验记录，核对 `checked`、`flagged` 和各目标的公理依赖。指定报告中的 `goal` 和公理可按需追踪内核最短引用路径。
+
+```sh
+tenon delivery axioms --run "$id" --goal "$goal" --axiom Classical.choice --json
+```
+
+路径查询使用本机已安装的对应版本 Lean 和 macOS 隔离环境。首次加载大型 Mathlib 工程可能需要数十秒。同进程内会复用同版结果，无需重新终验。
+
+仅当 LLM Owner 的已完成或受阻交付缺少说明时，可用 `delivery note --run "$id" --fingerprint "$fingerprint"` 请求补写，会消耗模型预算。指纹取本次交付的 `fingerprint`。`export` 支持工程 `project`、报告 `report`、两者 `bundle`，以及 `tex`、`pdf`、`full` 和带 `-stats` 的变体。`--output` 不覆盖已有文件。报告可在暂停时导出，工程导出需检查 `project summary` 的 `can_export`。
+
+已验收的单工作区工程可用 `tenon export --run "$id" --format readable --output project.zip`。已发布的 Tenon 预设可用 `tenon preset export --id "$preset" --version "$version" --output preset.zip`。两者均按声明名整理自动生成的模块，在独立目录重新执行默认 Lake 构建，检查下游调用并比对声明、公理和直接引用。大型 Mathlib 工程可能耗时较长。核验失败时不写出 ZIP，可用 `--format project` 取得保留原模块名的项目副本。外部导入的预设仍仅支持隔离核验。
 
 ## 可选桌面面板
 

@@ -32,7 +32,18 @@ def add_commands(add, tools, base):
         "--format",
         dest="kind",
         default=None,
-        choices=("project", "bundle", "report", "tex", "tex-stats", "pdf", "pdf-stats", "full", "full-stats"),
+        choices=(
+            "project",
+            "readable",
+            "bundle",
+            "report",
+            "tex",
+            "tex-stats",
+            "pdf",
+            "pdf-stats",
+            "full",
+            "full-stats",
+        ),
     )
 
     for group, description, actions in (
@@ -47,7 +58,7 @@ def add_commands(add, tools, base):
         (
             "preset",
             "Lean 预设",
-            "systems install list detail contents file preview prepare publish restore import audit audit_status",
+            "systems install list detail contents file export preview prepare publish restore import audit audit_status",
         ),
         ("settings", "新建项目默认设置", "show save"),
         (
@@ -94,6 +105,8 @@ def add_commands(add, tools, base):
         cmd.set_defaults(operation=verb)
         if verb == "note":
             field(cmd, "fingerprint")
+        else:
+            field(cmd, "goal", "axiom")
     # Keep all role-scoped reference.* tools, including reference list and search.
     for verb in (
         "shelf",
@@ -143,7 +156,7 @@ def _login(ws, data):
 
 def _reply(view):
     if view["status"] == "error":
-        raise RunError(view["error"] or "Pilot 请求中断")
+        raise RunError(view["error"] or "对话助手请求中断")
     return "\n".join(
         m.get("text", "") + ("\n" + encode(m["card"]) if m.get("card") else "")
         for m in view["messages"][-1:]
@@ -198,6 +211,7 @@ def command(home, args, output):
         "job",
         "query",
         "goal",
+        "axiom",
         "node",
         "depth",
         "before",

@@ -55,6 +55,7 @@ _FIELDS = {
     "install_mathlib": set(),
     "list": {"run", "query"},
     "detail": {"id", "version"},
+    "export": {"id", "version"},
     "contents": {"token", "id", "version"},
     "file": {"token", "id", "version", "path"},
     "preview": {"run", "goals"},
@@ -697,7 +698,7 @@ def environment(home, stage, selected):
     return entry, {k: record[k] for k in ("id", "name", "version")}
 
 
-def _verify(home, src, record, *, progress):
+def _verify(home, src, record, *, progress, export=None):
     """Build a clean Lake tree, then import every public module into one fresh Lean audit."""
     with tempfile.TemporaryDirectory(prefix="tenon-preset-") as tmp:
         stage = Path(tmp).resolve()
@@ -709,7 +710,7 @@ def _verify(home, src, record, *, progress):
                     text = _bytes(workspace / config)
                     if text and re.search(rb"(?m)^\s*(?:\[\[\s*require\b|require\s)", text):
                         raise RunError("请先锁定 Lake 工程依赖")
-        cache = _pins(home, root, src.roots[src.entry])
+        cache = _pins(home, root, src.roots[src.entry] if src else None)
         attach_packages(root, cache, roots)
         list(_package_inputs(root, {}))
         nodes = []
@@ -729,7 +730,14 @@ def _verify(home, src, record, *, progress):
             )
         try:
             progress("build", modules=len({n.lean_file for n in nodes}))
-            rows = kernel_gate.inspect(root, nodes, after_build=lambda: progress("audit"))
+            rows = kernel_gate.inspect(
+                root, nodes, after_build=lambda: progress("audit"), export=export is not None
+            )
+            if export:
+                from .readable_export import _binder_origin
+
+                for row in rows.values():
+                    _binder_origin(row, export)
         except ValueError as exc:
             msg = str(exc)
             errors = [s for s in msg.splitlines() if "error:" in s and _visible(s)]
@@ -757,6 +765,10 @@ def _verify(home, src, record, *, progress):
         for b in record["blocks"]:
             if b["public"]:
                 b["refs"] = sorted(set(rows[b["name"]]["refs"]) & names)
+        return {
+            name: (sorted(row["axioms"]), sorted(set(row["refs"]) & rows.keys()))
+            for name, row in rows.items()
+        }
 
 
 def _curate(home, src, keys, mode, previous, suggested, *, progress, revision):
@@ -1125,6 +1137,12 @@ def dispatch(home, data):
             return dict(systems=_systems(home))
         if action == "list":
             return _list(home, data)
+        if action == "export":
+            from .readable_export import preset
+
+            with _db(home) as db:
+                item = _load(db, data["id"], _version(data["version"]))
+            return preset(home, item)
         if action == "detail":
             return _detail(home, data)
         if action in ("contents", "file"):

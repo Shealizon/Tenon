@@ -75,6 +75,7 @@ def _metrics(db, state, slots):
                 timings[key] += ms
     return dict(
         calls=stats["calls"],
+        by_role=perf.get("by_role", {}),
         peak_agents=stats["peak_agents"],
         issues=changes["issue_opened"],
         resolved=changes["issue_resolved"],
@@ -562,11 +563,18 @@ def _reports(result, items, *, document=False):
 def export(home, run_id, kind):
     output = kind.removesuffix("-stats")
     document = output in ("pdf", "tex", "full")
-    if not document and kind not in ("project", "report", "bundle"):
+    if not document and kind not in ("project", "readable", "report", "bundle"):
         raise RunError("请选择导出内容")
     result, items, files = _inspect(home, run_id, document=document)
-    if output in ("project", "bundle", "full") and not result["can_export"]:
+    if output in ("project", "readable", "bundle", "full") and not result["can_export"]:
         raise RunError(result["export_error"])
+    if kind == "readable":
+        from .readable_export import project
+
+        try:
+            return project(home_path(home), run_id, result["entry"], files)
+        except (ValueError, KeyError, OSError, TypeError, ProofError) as exc:
+            raise RunError("工程整理核验失败，请检查依赖或导出原始工程") from exc
     reports = {}
     if kind != "project":
         branches = result.pop("branches", {})

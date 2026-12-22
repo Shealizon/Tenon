@@ -106,6 +106,7 @@ def estimate(home, data, files):
                 if (
                     data.get("system_env") != cfg.get("system_env")
                     or any((data.get("preset") or {}).get(k) != preset.get(k) for k in ("id", "version"))
+                    or (data.get("model") and data["model"] != cfg.get("model"))
                     or (data.get("models") or {}) != (cfg.get("role_models") or {})
                 ):
                     continue
@@ -278,16 +279,16 @@ def make(home, run, params, files, preferences, previous=None):
     commission.validate_documents(files)
     data["files"] = [reference(f) for f in files]
     roles = data.get("models", {})
-    if not isinstance(roles, dict):
-        raise RunError("请使用可用角色和模型")
-    if roles:
-        available = role_models.snapshot({"owner": "llm"}, editable=True, home=home)
-        if any(r not in available["roles"] or m and m not in available["choices"] for r, m in roles.items()):
-            raise RunError("请使用可用角色和模型")
-    data["models"] = {r: m or None for r, m in roles.items()}
     defaults = connections.defaults(home)
-    routes = connections.for_project(defaults, data["models"], home=home, efforts=data.get("efforts"))
-    domains = connections.domains(home, defaults["model"], routes["role_models"])
+    routes = connections.for_project(
+        defaults,
+        roles,
+        home=home,
+        efforts=data.get("efforts"),
+        available=role_models.snapshot({"owner": "llm"}, editable=True, home=home),
+    )
+    data["models"] = roles
+    domains = connections.domains(home, routes["model"], routes["role_models"])
     limits = data.get("budget", {})
     if not isinstance(limits, dict):
         raise RunError("预算设置无效")
@@ -295,7 +296,7 @@ def make(home, run, params, files, preferences, previous=None):
     floor = max(preferences.get("min_remaining_percent") or 0, preferences.get("project_floor") or 0)
     if floor:
         limits["min_remaining_percent"] = max(floor, limits.get("min_remaining_percent") or 0)
-    stats = estimate(home, data, files)
+    stats = estimate(home, dict(data, models=routes["role_models"], model=routes["model"]), files)
     from .preferences import load as run_preferences
 
     configured = run_preferences(home).get("max_turns")

@@ -43,10 +43,10 @@ class RunProfileTests(unittest.TestCase):
             INSERT INTO run VALUES ('sample', 'completed', '{"max_agents":4}');
         """)
 
-    def emit(self, kind, time=0, **data):
+    def emit(self, kind, time=0, agent="worker", **data):
         self.conn.execute(
             "INSERT INTO events(time,agent,kind,data) VALUES(?,?,?,?)",
-            (f"2026-12-16T01:00:{time:02d}+00:00", "worker", kind, json.dumps(data)),
+            (f"2026-12-16T01:00:{time:02d}+00:00", agent, kind, json.dumps(data)),
         )
 
     def test_occupancy_weights_each_limit_and_excludes_pauses(self):
@@ -123,6 +123,72 @@ class RunProfileTests(unittest.TestCase):
         self.emit("context_compacted")
         self.assertTrue(model_stats(self.conn, "paused", 4)["performance"]["usage"]["partial"])
         self.assertIsNone(token_metrics(0, 0, 1, {"other"})["standard_credits"])
+
+    def test_by_role_credits_only_thread_deltas_and_each_api_charge_once(self):
+        api = "api:0123456789abcdef:demo"
+        for i, name in enumerate(("manager:g", "worker-1", "prover:g")):
+            self.emit("model_request", agent=name, model=api)
+            turn = dict(thread_id="shared", turn_id=str(i), agent=name)
+            self.emit("turn_started", **turn)
+            for _ in range(2):
+                self.emit(
+                    "token_usage",
+                    **turn,
+                    input_tokens=10 * (i + 1),
+                    cached_input_tokens=2 * (i + 1),
+                    output_tokens=i + 1,
+                    total=11 * (i + 1),
+                    api_cents=i,
+                )
+            self.emit("model_result", agent=name, duration_ms=i, success=True)
+        self.emit("chat_request", role="owner", model="gpt-6.3-astra")
+        self.emit("turn_started", thread_id="astra", turn_id="first")
+        self.emit(
+            "token_usage",
+            thread_id="astra",
+            turn_id="first",
+            total=120,
+            input_tokens=100,
+            cached_input_tokens=80,
+            output_tokens=20,
+        )
+        self.emit("model_result", duration_ms=15, success=True)
+        report = model_stats(self.conn, "paused", 4)
+        roles = report["performance"]["by_role"]
+        self.assertEqual(sum(r["requests"] for r in roles.values()), report["calls"])
+        self.assertEqual(sum(r["model_ms"] for r in roles.values()), report["model_ms"])
+        self.assertEqual(sum(r["tokens"] for r in roles.values()), 153)
+        self.assertEqual(
+            roles["prover"],
+            dict(requests=2, model_ms=3, tokens=22, api_cents=3, standard_credits=None, partial=False),
+        )
+        self.assertEqual((roles["manager"]["api_cents"], roles["manager"]["model_ms"]), (0, 0))
+        self.assertEqual(roles["owner"]["standard_credits"], 0.0248)
+        self.assertIsNone(roles["owner"]["api_cents"])
+        self.assertEqual(report["performance"]["by_model"][api]["api_cents"], 3)
+
+    def test_by_role_missing_receipts_are_not_free_calls(self):
+        api = "api:0123456789abcdef:demo"
+        self.emit("model_request", agent="doctor", model=api)
+        self.emit("request_rejected", agent="doctor", category="authentication", local=True)
+        self.emit("model_result", agent="doctor", duration_ms=20, success=False)
+        self.emit("model_request", agent="owner", model=api)
+        self.emit("token_usage", agent="owner", thread_id="a", turn_id="b", total=9)
+        self.emit("model_result", agent="owner", duration_ms=100, success=True)
+        self.emit("model_request", agent="prover:x", model=api)
+        self.emit("model_result", agent="prover:x", duration_ms=100, success=False)
+        self.emit("model_request", agent="manager:y", model=api)
+        roles = model_stats(self.conn, "running", 4)["performance"]["by_role"]
+        self.assertEqual((roles["doctor"]["tokens"], roles["doctor"]["api_cents"]), (0, 0))
+        self.assertFalse(roles["doctor"]["partial"])
+        self.assertEqual(roles["owner"]["tokens"], 9)
+        self.assertIsNone(roles["owner"]["api_cents"])
+        self.assertIsNone(roles["manager"]["model_ms"])
+        self.assertEqual(roles["prover"]["model_ms"], 100)
+        for k in ("manager", "prover"):
+            self.assertIsNone(roles[k]["tokens"])
+            self.assertIsNone(roles[k]["api_cents"])
+            self.assertTrue(roles[k]["partial"])
 
     def test_only_explicit_local_denial_accounts_for_zero_tokens(self):
         def attempt(local, thread=None):

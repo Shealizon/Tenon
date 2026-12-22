@@ -3,6 +3,7 @@
 from collections import Counter
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 import os
 import re
@@ -20,7 +21,18 @@ from . import (
 from .state import RUN_ID, RunError, encode, run_ids
 
 
-SECTIONS = ("overview", "blocked", "delivery", "axioms", "claims", "lean", "activity", "papers", "chat")
+SECTIONS = (
+    "overview",
+    "blocked",
+    "delivery",
+    "axioms",
+    "axiom_path",
+    "claims",
+    "lean",
+    "activity",
+    "papers",
+    "chat",
+)
 TOOLS = ("inspect_project", "find_verified", "project_trends")
 _UNAVAILABLE = "该项目不可查阅或已变更。"
 _PRIVATE = re.compile(r"(?i)https?://\S+|[\w.+-]+@[\w.-]+\.\w+|[\x00-\x08\x0b-\x1f\x7f]")
@@ -379,6 +391,9 @@ def _inspect(home, op, message):
         part = _excerpt(block["code"], start, terms)
         result = dict(decl=block["name"], file=block["file"], line_unit="declaration", **part)
         src = [_source(row, "lean", key, block["name"], line=part["line"])]
+    elif section == "axiom_path":
+        result = delivery_tools.axiom_audit(home, run, goal=key, axiom=query)
+        src = [_source(row, "delivery")]
     elif section == "axioms":
         audit = delivery_tools.axiom_audit(home, run)
         items = audit.pop("items")
@@ -433,6 +448,91 @@ def _active_goals(goals, root):
         node = goals[key]
         todo.extend(reversed(node.get("children") or []))
         yield key, node
+
+
+_CLAIM = re.compile(r"\[\[(?:project:(" + RUN_ID.pattern + r"):)?claim:(" + _KEY.pattern + r")\]\]")
+
+
+def _source_runs(card):
+    return {
+        item["run"]
+        for item in card.get("project_sources") or ()
+        if item.get("kind") != "project" and isinstance(item.get("run"), str)
+    }
+
+
+def claim_scope(card, text, runs, history):
+    """Persist only server-observed project IDs, independent of the ten visible chips."""
+    matches = _CLAIM.findall(text)
+    if not matches:
+        return card
+    prior = set()
+    for message in history[-13:-1]:
+        previous = message.get("card") or {}
+        prior.update(previous.get("claim_runs") or _source_runs(previous))
+    scope = {run for run, _ in matches if run in runs or run in prior}
+    if any(not run for run, _ in matches):
+        scope.update(runs)
+    if scope and scope != _source_runs(card or {}):
+        return dict(card or {"type": "research"}, claim_runs=sorted(scope))
+    return card
+
+
+@lru_cache(maxsize=16)
+def _claim_keys(project, plan, root, revision):
+    # Keep only keys across progress polls, never statements or proof bodies.
+    nodes = monitor._file(project, plan).get("goals", {})
+    return frozenset(key for key, _ in _active_goals(nodes, root))
+
+
+def _project_keys(home, run):
+    # A past citation is not an access grant. Recheck ownership before cache hits.
+    with _owner(home, run) as (folder, _, row, config):
+        project = folder / "project"
+        plan = config["plan"]
+        path = project / plan
+        if (
+            not plan.endswith(".json")
+            or Path(plan).is_absolute()
+            or ".." in Path(plan).parts
+            or path.resolve() != path
+        ):
+            raise RunError(_UNAVAILABLE)
+        info = path.stat()
+        keys = _claim_keys(project, plan, row["goal"], (info.st_ino, info.st_ctime_ns, info.st_size))
+        if row["goal"] not in keys:
+            raise RunError(_UNAVAILABLE)
+        return keys
+
+
+def link_claims(home, messages):
+    """Resolve Home references from this reply's trusted sources, including pre-prefix history."""
+    projects = {}
+    for m in reversed(messages):
+        card = m.get("card")
+        if m["role"] != "pilot" or not card or "claim:" not in m["text"]:
+            continue
+        runs = set(card.pop("claim_runs", None) or _source_runs(card))
+        links = []
+        for prefix, key in dict.fromkeys(_CLAIM.findall(m["text"])):
+            if prefix and prefix not in runs:
+                continue
+            scope = {prefix} if prefix else runs
+            if len(scope | projects.keys()) > 48:
+                continue
+            for run in scope - projects.keys():
+                try:
+                    projects[run] = _project_keys(home, run)
+                except (*_INVALID, RuntimeError):
+                    projects[run] = None
+            # A deleted or unreadable project could contain the same legacy key.
+            if any(projects[run] is None for run in scope):
+                continue
+            hits = [run for run in scope if key in projects[run]]
+            if len(hits) == 1:
+                links.append(dict(run=hits[0], key=key, kind="claim", legacy=not prefix))
+        if links:
+            m["claim_refs"] = links
 
 
 def _verified(home, run, query, message):

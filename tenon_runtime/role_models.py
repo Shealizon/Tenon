@@ -126,7 +126,7 @@ def snapshot(config, *, editable, home=None):
         editable=editable,
         default=default if valid(default) else None,
         roles=roles,
-        efforts={k: v for k, v in config.get("role_efforts", {}).items() if k in roles},
+        efforts={k: v for k, v in config.get("role_efforts", {}).items() if k in roles or k == "default"},
         labels={k: v["name"] + " · " + v["model"] for k, v in caps.items()},
         capabilities=caps,
         choices=list(dict.fromkeys([m for m in choices if _name(m)] + list(caps))),
@@ -145,6 +145,13 @@ def snapshot(config, *, editable, home=None):
             active_model=current["model"],
             active_host=caps.get(current["model"], {}).get("base_url") or "Codex",
         )
+    elif home and editable:
+        system = connections.defaults(home, state=state)
+        template = {
+            field: {k: v for k, v in system[field].items() if k in roles} for field in ("roles", "efforts")
+        }
+        if system["model"] != default or any(template.values()):
+            result["system"] = dict(model=system["model"], **template)
     if not caps and not result["efforts"]:
         for key in ("efforts", "labels", "capabilities"):
             result.pop(key)
@@ -164,7 +171,7 @@ def save(db, config, current, changes, *, home=None, efforts=None, adopt=None):
         updated = connections.for_project(defaults)
         connections.require_active(home, defaults["model"], updated["role_models"])
         previous = config.get("model")
-        config.update(model=defaults["model"], **updated, models_version=current["version"] + 1)
+        config.update(**updated, models_version=current["version"] + 1)
         if not connections.is_api(defaults["model"]):
             from .startup import codex_path
 
@@ -186,34 +193,28 @@ def save(db, config, current, changes, *, home=None, efforts=None, adopt=None):
         return snapshot(config, editable=True, home=home)
     if current.get("mismatch"):
         raise RunError("请先确认项目使用的模型连接")
-    if efforts is None:
-        efforts = {}
-    if (
-        not isinstance(changes, dict)
-        or not isinstance(efforts, dict)
-        or not (changes or efforts)
-        or (changes.keys() | efforts.keys()) - current["roles"].keys()
-        or any(m is not None and m not in current["choices"] for m in changes.values())
-    ):
+    if not (changes or efforts):
         raise RunError("请选择列表中的角色与模型")
-    previous = {k: current["roles"][k] for k in changes}
-    updated = {**config.get("role_models", {}), **changes}
+    updated = connections.for_project(
+        dict(
+            model=config.get("model"),
+            roles=config.get("role_models", {}),
+            efforts=config.get("role_efforts", {}),
+        ),
+        changes,
+        home=home,
+        efforts=efforts,
+        available=current,
+    )
     if home:
-        connections.require_active(home, config.get("model"), updated)
-    levels = dict(config.get("role_efforts", {}))
-    for k in changes.keys() | efforts.keys():
-        if k in efforts or previous.get(k) != changes.get(k):
-            value = connections.effort(home, updated.get(k) or config.get("model"), efforts.get(k))
-            if value:
-                levels[k] = value
-            else:
-                levels.pop(k, None)
+        connections.require_active(home, updated["model"], updated["role_models"])
+    if "default" in changes:
+        changes = dict(changes, default=updated["model"])
+    prior = dict(default=current["default"], **current["roles"])
+    previous = {k: prior[k] for k in changes}
+    levels = updated["role_efforts"]
     if previous != changes or levels != config.get("role_efforts", {}):
-        config.update(
-            role_models={k: m for k, m in updated.items() if m},
-            role_efforts=levels,
-            models_version=current["version"] + 1,
-        )
+        config.update(**updated, models_version=current["version"] + 1)
         db.execute("UPDATE run SET config=?,updated=?", (encode(config), now()))
         record(
             db,
@@ -245,7 +246,11 @@ def selected(config, role):
 def policy(db, config, role, task, complex_plan, *, connection=None):
     """Resolve once on admission, including retries and tasks which waited in a queue."""
     model = selected(config, role)
-    level = config.get("role_efforts", {}).get("manager" if role == "director" else role)
+    key = "manager" if role == "director" else role
+    efforts = config.get("role_efforts", {})
+    level = efforts.get(key)
+    if not level and not config.get("role_models", {}).get(key):
+        level = efforts.get("default")
     if not level and connection and flash.enabled(connection):
         proposed = flash.effort(db, config, role, task, complex_plan)
         if proposed in connection.get("efforts", ()):

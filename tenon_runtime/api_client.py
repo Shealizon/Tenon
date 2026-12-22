@@ -257,6 +257,7 @@ def _format_error(code, path, shape, required=()):
     problem = CodexError("模型未返回符合要求的 JSON", "invalid_output")
     problem.diagnostic = f"{code} {path}"[:160]
     remedy = {
+        "json/empty": "回复不能为空，按要求输出完整结果。",
         "json/syntax": "使用双引号，正确转义换行、引号和反斜线，键名不得重复。",
         "json/truncated": "输出被截断。缩短回复，仅完成一个最小步骤。",
         "schema/missing": "补齐该字段和其他所有必填字段。",
@@ -391,11 +392,21 @@ def _complete(config, key, body, schema, timeout, cancel=None, usage=None, previ
     if finished is None:
         raise CodexError("模型输出中断", "transport")
     if finished == "length":
-        raise _format_error("json/truncated", "$", schema)
+        error = _format_error("json/truncated", "$", schema)
+        error.finish_reason = "length"
+        raise error
     if finished != "stop":
         kind = "server_busy" if finished == "insufficient_system_resource" else "invalid_output"
-        raise CodexError("模型输出截断或未完成", kind)
-    return _result(text, schema, key)
+        error = CodexError("模型输出截断或未完成", kind)
+        error.finish_reason = finished
+        raise error
+    try:
+        if not text.strip():
+            raise _format_error("json/empty", "$", schema)
+        return _result(text, schema, key)
+    except CodexError as exc:
+        exc.finish_reason = "stop"
+        raise
 
 
 def probe(home, config, key):
