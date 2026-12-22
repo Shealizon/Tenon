@@ -204,7 +204,7 @@ def account(home, data):
             active["cancel"].set()
             _pending.pop(home)
         if action == "codex_login":
-            from .cli import codex_path
+            from .startup import codex_path
 
             executable = codex_path(None)
             method = "chatgptDeviceCode" if data.get("device") is True else "chatgpt"

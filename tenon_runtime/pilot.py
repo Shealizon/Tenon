@@ -12,6 +12,7 @@ import time
 import uuid
 
 from . import budget, connections, model_language, role_models, pilot_drafts as drafts, pilot_images
+from .background import lease, preview, publish, spawn
 from .codex import Codex, CodexCancelled, CodexError, DEFAULT_MODEL
 from .commission import validate_documents
 from .monitor_data import _local_owner, _read, _visible
@@ -39,10 +40,100 @@ CREATE TABLE IF NOT EXISTS usage (
 );
 """
 _PAGE = 50
-# No partial output in history. A request id protects a later reply from a
-# cancelled worker, including during a server restart or an immediate retry.
-_active = {}
-_guard = threading.Lock()
+# Each detached turn holds its own lease. Only the current, sanitized preview
+# uses this ephemeral file. No partial replies are committed to history.
+_TURN = re.compile(r"turn_[a-f0-9]{32}")
+
+
+def _start(home, key, token, **options):
+    path = _area(home) / token
+    with lease(path) as fd:
+        if fd is None:
+            raise RunError("对话已有任务")
+        try:
+            return spawn(
+                _worker, dict(home=str(home), key=key, token=token, fd=fd, **options), pass_fds=(fd,)
+            )
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+
+
+class _Cancelled(threading.Event):
+    # Unlinking the current lease cancels both a queued and an in-flight model request.
+    # Never signal a PID, which may by now belong to an unrelated process.
+    def __init__(self, fd):
+        super().__init__()
+        self.fd = fd
+
+    def is_set(self):
+        return super().is_set() or not os.fstat(self.fd).st_nlink
+
+    def wait(self, timeout=None):
+        end = time.monotonic() + timeout if timeout is not None else None
+        while not self.is_set():
+            delay = 0.08 if end is None else min(0.08, end - time.monotonic())
+            if delay <= 0:
+                return False
+            super().wait(delay)
+        return True
+
+
+def _worker(params):
+    home, key, token, fd = Path(params["home"]), params["key"], params["token"], params["fd"]
+    path = _area(home) / token
+    try:
+        os.set_inheritable(fd, False)
+        # The parent holds the write transaction through handoff. A rollback or
+        # cancellation before commit must not issue a model request.
+        with _store(home) as db:
+            row = db.execute(
+                "SELECT run,preset FROM threads WHERE id=? AND pending=?", (key, token)
+            ).fetchone()
+            if not row:
+                return
+            task = _task(row)
+        if task and task["key"] == token:
+            job = _Preparation(home, key, task, params["revision"])
+        else:
+            job = _Request(home, row["run"], key, params["options"], language=params["language"])
+            job.token = token
+            job.cancel = _Cancelled(fd)
+            job.output = fd
+        job.execute()
+    finally:
+        os.close(fd)
+        path.unlink(missing_ok=True)
+
+
+def _live(db, row):
+    token = row["pending"]
+    if _TURN.fullmatch(token):
+        path = Path(db.execute("PRAGMA database_list").fetchone()[2]).parent / token
+        with lease(path) as fd:
+            if fd is None:
+                return True
+            path.unlink(missing_ok=True)
+            return False
+    # Compatibility with an older daemon turn or synchronous draft creation.
+    pid = row["pid"]
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, OverflowError):
+        return False
+
+
+def _progress(home, row):
+    token = row["pending"]
+    if not token or not _TURN.fullmatch(token):
+        return {}
+    current = preview(_area(home) / token)
+    if current:
+        current["activity"][-1]["ms"] += int(max(0, time.monotonic() - current.pop("tick")) * 1000)
+    return current
 
 
 def _project(home, run):
@@ -164,7 +255,7 @@ def _settings(db, config, home):
 def _client(home, cwd, model):
     if connections.is_api(model):
         return connections.client(cwd, home=home, model=model)
-    from .cli import codex_path
+    from .startup import codex_path
 
     return Codex(cwd, executable=codex_path(None), home=home, model=model)
 
@@ -245,25 +336,16 @@ def _thread(db, run, key, *, create=False, blank=False, title="新对话"):
         key = uuid.uuid4().hex
         db.execute("INSERT INTO threads(id,run,title,updated) VALUES(?,?,?,?)", (key, run, title, now()))
         return _thread(db, run, key)
-    if row["pending"]:
-        with _guard:
-            local = row["pending"] in _active
-        if not local:
-            try:
-                os.kill(row["pid"], 0)
-                if row["pid"] != os.getpid() or row["pending"].startswith("draft_"):
-                    return row
-            except ProcessLookupError:
-                pass
-            task = json.loads(row["preset"] or "null")
-            if task and task["key"] == row["pending"]:
-                _complete(db, row["id"], task, error="整理进程已中断，请重新整理")
-                return _thread(db, run, row["id"])
+    if row["pending"] and not _live(db, row):
+        task = _task(row)
+        if task and task["key"] == row["pending"]:
+            _complete(db, row["id"], task, error="整理进程已中断，请重新整理")
+        else:
             db.execute(
-                "UPDATE threads SET pending=NULL,model_thread=NULL,error=? WHERE id=?",
-                ("助手连接中断，请重新发送", row["id"]),
+                "UPDATE threads SET pending=NULL,pid=NULL,model_thread=NULL,error=? WHERE id=? AND pending=?",
+                ("助手连接中断，请重新发送", row["id"], row["pending"]),
             )
-            return _thread(db, run, row["id"])
+        return _thread(db, run, row["id"])
     return row
 
 
@@ -460,11 +542,11 @@ def _files(db, thread, *, limit=8):
 
 def _view(db, row, config, before=None, *, home):
     messages, more = _messages(db, row["id"], before)
-    with _guard:
-        job = _active.get(row["pending"])
-        status = job.status if job else "queued" if row["pending"] else "error" if row["error"] else "idle"
-        preview = job.preview if job else ""
-        progress = job.progress() if isinstance(job, _Request) and before is None else {}
+    progress = _progress(home, row) if before is None else {}
+    status = progress.pop("status", None) or (
+        "queued" if row["pending"] else "error" if row["error"] else "idle"
+    )
+    preview = progress.pop("preview", "")
     if (row["pending"] or "").startswith("draft_"):
         status = "preparing"
     return dict(
@@ -549,7 +631,7 @@ def request_replan(journal, expected, request):
 
 def _confirm_action(home, db, row, data):
     """Review a saved proposal. The client can choose a card, never its parameters."""
-    from .project_actions import _PanelJournal, _action_locks, _execute_action, _update_project
+    from .project_actions import ProjectJournal, _action_locks, _execute_action, _update_project
     from .monitor_data import _actions, _can_edit_settings, _summary
     from .scheduling import effective_mode
     from .pilot_tools import change_preview, CONTROLS, PROJECT_FIELDS
@@ -621,7 +703,7 @@ def _confirm_action(home, db, row, data):
             challenge = card.get("_challenge") or {}
             if token != challenge.get("token") or time.time() >= challenge.get("expires", 0):
                 raise RunError("确认已过期，请重新查看变更")
-        journal = _PanelJournal(folder, home=home)
+        journal = ProjectJournal(folder, home=home)
         value = params.get("value")
         if kind in CONTROLS:
             _execute_action(journal, card["state"], {"action": kind})
@@ -711,8 +793,6 @@ def _complete(db, thread, task, *, result=None, error=""):
 class _Preparation:
     """A user-requested preset is a Pilot turn, even for a model-free direct save."""
 
-    status, preview = "queued", ""
-
     def __init__(self, home, thread, task, revision):
         self.home, self.thread, self.task = home, thread, task
         self.token, self.revision = task["key"], revision
@@ -761,12 +841,8 @@ class _Preparation:
             error = _visible(str(exc), 360) or "预设整理失败"
         except Exception:
             error = "未能完成整理，请检查工程文件与本机依赖"
-        try:
-            with _store(self.home) as db:
-                _complete(db, self.thread, self.task, result=result, error=error)
-        finally:
-            with _guard:
-                _active.pop(self.token, None)
+        with _store(self.home) as db:
+            _complete(db, self.thread, self.task, result=result, error=error)
 
 
 def _organize(home, db, run, thread, data, config):
@@ -784,7 +860,7 @@ def _organize(home, db, run, thread, data, config):
         (run, nonce),
     ).fetchone()
     if existing:
-        return _view(db, _thread(db, run, existing["id"]), config, home=home), None
+        return _view(db, _thread(db, run, existing["id"]), config, home=home)
     old = None
     if thread:
         row = _thread(db, run, thread)
@@ -842,7 +918,7 @@ def _organize(home, db, run, thread, data, config):
         )
     started = now()
     task = dict(
-        key=uuid.uuid4().hex,
+        key="turn_" + uuid.uuid4().hex,
         request=request,
         started=started,
         stage="source",
@@ -852,7 +928,7 @@ def _organize(home, db, run, thread, data, config):
         task["auto_title"] = title
     if revision:
         task["instruction"] = revision["instruction"]
-    job = _Preparation(home, thread, task, revision)
+    pid = _start(home, thread, task["key"], revision=revision)
     text = "按建议调整预设" if revision else label
     if request.get("goals"):
         text += " · " + str(len(request["goals"])) + " 项"
@@ -863,11 +939,9 @@ def _organize(home, db, run, thread, data, config):
     db.execute(
         """UPDATE threads SET preset=?,updated=?,pending=?,pid=?,error='',archived=0
                   WHERE id=?""",
-        (encode(task), started, job.token, os.getpid(), thread),
+        (encode(task), started, task["key"], pid, thread),
     )
-    return _view(
-        db, db.execute("SELECT * FROM threads WHERE id=?", (thread,)).fetchone(), config, home=home
-    ), job
+    return _view(db, db.execute("SELECT * FROM threads WHERE id=?", (thread,)).fetchone(), config, home=home)
 
 
 def _publish(home, db, row, token):
@@ -1064,8 +1138,8 @@ def _feedback(home, db, row, data):
     return card
 
 
-def dispatch(home, data, *, pending_intake=None, language=None):
-    """Interactive local monitor only. A thread never grants project access."""
+def dispatch(home, data, *, language=None):
+    """Workspace owner interaction. A thread never grants project access."""
     if not isinstance(data, dict) or not isinstance(data.get("action"), str):
         raise RunError("无效的助手请求")
     home = Path(home).resolve()
@@ -1085,25 +1159,16 @@ def dispatch(home, data, *, pending_intake=None, language=None):
         "preview_file",
         "download_file",
     ):
-        return drafts.dispatch(
-            home, key, run, command, data, config, pending_intake=pending_intake, language=language
-        )
+        return drafts.dispatch(home, key, run, command, data, config, language=language)
     if command == "preset_tasks":
         return _tasks(home, run if data.get("replies") is True else None)
     if command == "organize":
         with _store(home) as db:
-            result, job = _organize(home, db, run, key, data, config)
-            if job:
-                with _guard:
-                    _active[job.token] = job
-        if job:
-            threading.Thread(target=job.execute, name="curator-" + job.thread[:8], daemon=True).start()
-        return result
+            return _organize(home, db, run, key, data, config)
     if command == "search":
         from .pilot_tools import search
 
         return search(home, run, data.get("query"), data.get("scope"), offset=data.get("offset", 0))
-    job = None
     with _store(home) as db:
         if command == "settings":
             if "access" in data:
@@ -1231,15 +1296,10 @@ def dispatch(home, data, *, pending_intake=None, language=None):
         # restart or a non-prefix correction, return the normal full snapshot.
         if command == "read" and data.get("stream") and "before" not in data:
             offset = data.get("offset")
-            with _guard:
-                live = _active.get(row["pending"])
-                if (
-                    isinstance(live, _Request)
-                    and data["stream"] == live.stream
-                    and type(offset) is int
-                    and 0 <= offset <= len(live.preview)
-                ):
-                    return dict(delta=live.preview[offset:], status=live.status, **live.progress())
+            live = _progress(home, row)
+            preview = live.pop("preview", "")
+            if data["stream"] == live.get("stream") and type(offset) is int and 0 <= offset <= len(preview):
+                return dict(delta=preview[offset:], **live)
         if command == "files":
             files = _files(db, key)
             validate_documents(files)
@@ -1314,11 +1374,11 @@ def dispatch(home, data, *, pending_intake=None, language=None):
                 raise RunError("委托正在创建")
             if row["preset"] and _task(row)["key"] == row["pending"]:
                 raise RunError("整理中，可最小化对话")
-            with _guard:
-                task = _active.get(row["pending"])
-                if task:
-                    task.cancel.set()
-            db.execute("UPDATE threads SET pending=NULL,model_thread=NULL,error='' WHERE id=?", (key,))
+            if _TURN.fullmatch(row["pending"]):
+                (_area(home) / row["pending"]).unlink(missing_ok=True)
+            db.execute(
+                "UPDATE threads SET pending=NULL,pid=NULL,model_thread=NULL,error='' WHERE id=?", (key,)
+            )
         elif command == "send":
             if row["pending"]:
                 raise RunError("请先停止当前回复")
@@ -1382,7 +1442,6 @@ def dispatch(home, data, *, pending_intake=None, language=None):
                     or (files[0]["name"] if files else "引用片段" if quotes else "图片")
                 )[:32]
             # Pass by value. Overlapping requests may come from tabs with different languages.
-            job = _Request(home, run, key, data, language=config.get("language") if run else language)
             names = [{"name": f["name"]} for f in files] + images + quotes
             if change == "retry_at":
                 db.execute("UPDATE messages SET request_id=? WHERE id=?", (nonce, question["id"]))
@@ -1404,18 +1463,22 @@ def dispatch(home, data, *, pending_intake=None, language=None):
             model = row["session_model"] or _model_settings(db, config, home)["model"]
             if connections.connection_id(model) != connections.active_id(home):
                 raise RunError("此对话绑定其他模型连接。请新建对话，或切回原连接后继续。")
+            token = "turn_" + uuid.uuid4().hex
+            fields = ("mode_explicit", "environment", "system_env", "mode", "preset")
+            pid = _start(
+                home,
+                key,
+                token,
+                language=config.get("language") if run else language,
+                options={k: data[k] for k in fields if k in data},
+            )
             db.execute(
                 "UPDATE threads SET title=?,updated=?,pending=?,pid=?,session_model=?,error='' WHERE id=?",
-                (title, now(), job.token, os.getpid(), model, key),
+                (title, now(), token, pid, model, key),
             )
-            with _guard:
-                _active[job.token] = job
-        result = _view(
+        return _view(
             db, _thread(db, run, key), config, data.get("before") if command == "read" else None, home=home
         )
-    if job:
-        threading.Thread(target=job.execute, name="pilot-" + key[:8], daemon=True).start()
-    return result
 
 
 class _Request:
@@ -1453,6 +1516,7 @@ class _Request:
         self._steps = []
         self._stage = "queued"
         self._since = time.monotonic()
+        self.output = None
 
     def _activity(self):
         # A short fixed vocabulary and monotonic durations only. Never retain
@@ -1461,18 +1525,19 @@ class _Request:
         return [*self._steps, dict(kind=self._stage, ms=ms)]
 
     def progress(self):
-        # Called under _guard. Offsets count Unicode scalars on the server;
+        # Offsets count Unicode scalars on the server;
         # browsers echo them without converting to UTF-16 indices.
         return dict(activity=self._activity(), stream=self.stream, offset=len(self.preview))
 
     def _phase(self, status, kind, text=""):
-        with _guard:
-            if self._stage != kind:
-                self._steps = self._activity()
-                self._stage, self._since = kind, time.monotonic()
-            if not text.startswith(self.preview):
-                self.stream = uuid.uuid4().hex
-            self.status, self.preview = status, text
+        if self._stage != kind:
+            self._steps = self._activity()
+            self._stage, self._since = kind, time.monotonic()
+        if not text.startswith(self.preview):
+            self.stream = uuid.uuid4().hex
+        self.status, self.preview = status, text
+        if self.output is not None:
+            publish(self.output, dict(self.progress(), tick=time.monotonic(), status=status, preview=text))
 
     def execute(self):
         error, reply, card, session = "", "", None, None
@@ -1497,37 +1562,33 @@ class _Request:
         except Exception:
             # Raw model, shell and SQLite errors may contain local paths.
             error = "未能读取助手回复，请重试"
-        try:
-            with _store(self.home) as db:
-                from .pilot_tools import READ_ONLY
+        with _store(self.home) as db:
+            from .pilot_tools import READ_ONLY
 
-                if (
-                    card
-                    and card["type"] == "action"
-                    and card["action"] not in READ_ONLY
-                    and db.execute("SELECT access FROM preferences WHERE id=1").fetchone()[0] != "confirm"
-                ):
-                    reply, card = "助手处于只读模式，未执行操作。", None
-                row = db.execute(
-                    """UPDATE threads SET pending=NULL,pid=NULL,model_thread=?,updated=?,error=?
-                                    WHERE id=? AND pending=?""",
-                    (session, now(), error, self.key, self.token),
+            if (
+                card
+                and card["type"] == "action"
+                and card["action"] not in READ_ONLY
+                and db.execute("SELECT access FROM preferences WHERE id=1").fetchone()[0] != "confirm"
+            ):
+                reply, card = "助手处于只读模式，未执行操作。", None
+            row = db.execute(
+                """UPDATE threads SET pending=NULL,pid=NULL,model_thread=?,updated=?,error=?
+                                WHERE id=? AND pending=?""",
+                (session, now(), error, self.key, self.token),
+            )
+            if row.rowcount and reply:
+                previous = self.previous if card and card.get("action") == "create" else None
+                drafts.save(
+                    db,
+                    self.key,
+                    previous,
+                    card,
+                    reply,
+                    self.downloads,
+                    activity=self._activity(),
+                    unread=True,
                 )
-                if row.rowcount and reply:
-                    previous = self.previous if card and card.get("action") == "create" else None
-                    drafts.save(
-                        db,
-                        self.key,
-                        previous,
-                        card,
-                        reply,
-                        self.downloads,
-                        activity=self._activity(),
-                        unread=True,
-                    )
-        finally:
-            with _guard:
-                _active.pop(self.token, None)
 
     def _turn(self, client, model, thread, prompt, schema, limit, *, background=None):
         self._phase("queued", "queued")

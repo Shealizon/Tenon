@@ -1,13 +1,124 @@
-# Tenon Agent API
+# Tenon 工作区与 Agent API
 
-程序可以通过 `tenon call` 或 `tenon_runtime.Session` 操作同一运行。两个入口共用[工具目录](../tenon_runtime/tools.py)、[授权规则](../tenon_runtime/roles.py)和[执行逻辑](../tenon_runtime/session.py)。本文示例适用于 `tenon-lean 0.21.0`，启动、预算、等待和恢复见 [CLI](CLI.md)。
+本机用户可直接通过 `tenon_runtime.Workspace` 管理工作区。项目参与者可以通过 `tenon call` 或 `tenon_runtime.Session` 操作同一运行。两个入口共用[工具目录](../tenon_runtime/tools.py)、[授权规则](../tenon_runtime/roles.py)和[执行逻辑](../tenon_runtime/session.py)。本文示例适用于 `tenon-lean 0.22.0`，启动、预算、等待和恢复见 [CLI](CLI.md)。
 
+- [本机工作区与角色会话](#本机工作区与角色会话)
+- [管理接口速查](#管理接口速查) · [异步任务与恢复](#异步任务与恢复)
 - [用 Python 完成一次证明](#用-python-完成一次证明)
 - [发现工具和参数](#发现工具和参数)
 - [会话与权限](#会话与权限)
 - [从计划到核验](#从计划到核验)
 - [并发更新与错误恢复](#并发更新与错误恢复)
 - [读取事件与交付](#读取事件与交付)
+
+## 本机工作区与角色会话
+
+两个 Python 入口都由 `tenon-lean` 提供。项目、Pilot、知识库、核验与后台任务均可由本地进程直接调用。Panel 可选，负责浏览器展示、交互和文件选择。CLI 与 Panel 可共用同一个 [数据目录](CLI.md#环境检查)。
+
+| 调用者 | 使用的接口 | 授权范围 |
+| --- | --- | --- |
+| 本机用户或受信任的本机程序 | `Workspace.open(home)`，对应 [工作区命令](CLI.md#独立工作区) | 自己的工作区和有权管理的项目。可跨项目操作。不能传参与者凭据，设置了 `TENON_TOKEN_FILE` 时拒绝打开 |
+| 项目参与者或受托智能体 | `Session.open(run_id, ...)`，对应 `tenon call` | 由登记的身份、角色、任务、Lean 工程和当前状态共同限定。`session.tools()` 列出可用工具 |
+
+`Session` 的 `workspace` 参数是运行内的 Lean 工程名。`owner` 是项目角色，不授予操作其他项目、账户或全局文献库的权限。接入外部模型时只向它提供获授权的 `Session` 工具，工作区操作由用户端在核对项目、范围和费用后执行。
+
+### 用 Python 管理项目
+
+下面的脚本在新目录创建暂停的项目，保存一份参考资料，等待入库并导出阶段报告。全程无需模型或面板，基础工程需要相应的 Lean 工具链。请保存输出的目录、运行 ID 与批次 ID 以便续查。
+
+```python
+from pathlib import Path
+from tempfile import mkdtemp
+from uuid import uuid4
+from tenon_runtime import Workspace
+
+home = Path(mkdtemp(prefix="tenon-demo-"))
+ws = Workspace.open(home)
+request = uuid4().hex
+project = ws.call(
+    "project.create", request_id=request, title="加零",
+    problem="证明任意自然数 n 满足 n + 0 = n。", system_env="basic",
+    max_agents=2, budget={"max_turns": 20}, start=False,
+)
+run = project["id"]
+print(home, run)
+view = ws.call("project.snapshot", run=run)
+print(view["state"], view["actions"])
+if view["budget_editable"]:
+    ws.call("project.budget", run=run, version=view["budget"]["version"],
+            changes={"max_turns": 30})
+
+notes = home / "notes.md"
+notes.write_text("# 加零\n定理 1 对任意自然数 n，n + 0 = n。", encoding="utf-8")
+receipt = ws.call(
+    "reference.batch", run=run, request_id=uuid4().hex,
+    items=[{"action": "upload", "file": ws.attachment(notes)}],
+)
+print(receipt["job"])
+result = ws.wait("reference.batch", receipt, run=run, timeout=120)
+for item in result["items"]:
+    if item["state"] != "done":
+        raise RuntimeError(item["error"] or result["state"])
+    print(ws.call("reference.detail", run=run, id=item["result"]["id"])["title"])
+
+graph = ws.call("project.graph", run=run, node=view["goal"], dependencies=True)
+print([(g["id"], g["proof_status"]) for g in graph["nodes"]])
+name, content = ws.call("project.export", run=run, kind="report")
+with (home / name).open("xb") as out:
+    out.write(content)
+```
+
+`Workspace.open()` 省略 `home` 时使用默认数据目录。`call("域.操作", **参数)` 将关键字参数传给对应的本地操作，`action` 保留给内部路由。一般返回字典或列表。`project.export` 返回文件名和字节串。`attachment(path)` 将 UTF-8 文本或 PDF 转为附件对象，大小上限分别为 10 MiB 和 32 MiB。`partial=True` 可用于资料入库时保留未完全提取的 PDF。
+
+### 管理接口速查
+
+下表中项目操作传 `run=run`，命题使用稳定的 `goal` ID。修改前重读快照。操作失败时应核对权限、当前状态和版本，不应自动放宽预算、重发已接收请求或覆盖其他客户端的修改。
+
+| 操作 | 参数与处理 |
+| --- | --- |
+| `project.list`、`project.snapshot`、`project.summary` | 分别读取项目列表、交互快照和报告摘要。`project.graph` 可传 `node`、`dependencies=True`、`dependents=True`、`depth=2`。返回的 `nodes` 按稳定 ID 去重 |
+| `project.create`、`project.edit` | 新建可传 `files=[ws.attachment(path)]`、`preset={"id": key, "version": n}` 或 `system_env="basic"`。`start=True` 异步准备并启动，`id` 仅表示受理。`project.template` 提供配置和 `editable`，尚可编辑时按创建字段提交完整配置，避免把只读字段传回 `project.edit` |
+| `revision.info`、`revision.revise` | 已启动的用户委托等 `can_edit` 后传最新 `version`、`state`、新 `problem` 和 `keep=[原目标ID]`。`keep=[]` 请求重新形式化。`revision.view` 按历史版本查原委托 |
+| `project.control`、`project.update` | 前者按快照的 `actions` 选择 `request`，传 `expected_state` 防止过期操作。后者一次改一项，如 `favorite=True`。`project.budget`、`project.mode`、`project.models` 用各自的 `version` 与 `changes` |
+| `settings.show`、`connection.list`、`collection.list` | 分别查新项目默认值、模型连接和项目分组。连接及分组写操作传最新 `version`。永久清理先 `purge.preview`，经明确确认后在同一个 `Workspace` 实例用返回的 `token` 调 `purge.confirm` |
+| `pilot.send`、`pilot.read` | `message` 为问题。续聊传 `thread`，提供稳定的 `request_id` 支持重试。主页省略 `run`，项目对话每次传原 `run`。`pilot.search` 用 `query` 搜索命题。确认委托用 `pilot.confirm_draft` 加 `thread` 与最新卡片的 `proposal`，默认暂停 |
+| `reference.list`、`reference.batch` | 省略 `run` 使用全局库。项目批次需显式指定运行。`reference.identify` 用 `text` 拆分题录。`reference.copy` 用 `id` 和 `**{"from": "@library"}` 复制到项目。见 [批次动作和重试](CLI.md#资料批次) |
+| `library.list`、`library.read` | `blocks[].id` 指向项目的声明块。`library.source`、`library.definitions` 按 `goal` 取源码或定义。`preset.list` 列出共享预设，传 `run` 可查看项目使用的版本 |
+| `preset.import`、`preset.audit` | `source="directory", path=str(root)` 导入源码快照。用 `id`、`version` 与 `mode="full"` 独立核验。交付后整理使用 `preset.prepare`，核对差异后 `preset.publish`。恢复历史 `preset.restore` 同时传目标 `version` 和当前 `base` |
+| `delivery.axioms`、`delivery.note` | 前者读取交付证据和公理路径。后者要传匹配的 `fingerprint`，会调用 Owner 补写缺失的说明。整轮验收用 `Session.call("delivery.show")` 的 `accepted` 判断 |
+
+### 异步任务与恢复
+
+`ws.wait(operation, receipt, interval=0.25, timeout=None, **params)` 轮询已受理的操作。超时以秒计，默认无限等待，超时抛出 `RunError`。等待超时或关闭客户端不会撤销这些任务。重开客户端后用下表中的查询操作获取回执，再决定是否继续等待。
+
+| 可等待的提交 | 重连查询与等待参数 | 结果判断 |
+| --- | --- | --- |
+| `pilot.send`、`pilot.organize` | `pilot.read` 传 `thread=receipt["thread"]["id"]`。项目内等待要保留 `run` | `status` 为 `idle` 或 `error` 时返回。检查 `error` 和最后一条 Pilot 消息，操作卡仍需确认 |
+| `reference.batch`、`reference.batch_retry` | `reference.batch_status` 传 `job=receipt["job"]`，等待使用同一资料库 `run` | `state` 为 `completed` 时逐项检查，`interrupted` 可按原 `job` 恢复未完成项 |
+| `preset.audit` | `preset.audit_status`，查询和等待均传原 `id`、`version`。同一工作区同时只核验一个预设 | 查看 `state`、`mode`、`errors` 和 `rows`。系统环境 `ready`、指定声明通过和全工程通过各有不同范围 |
+
+以上三种查询结果本身也可以传给 `wait`。`project.create`、`project.control` 等操作独立通过项目快照或 `tenon wait --run ID` 跟踪。下例接续上面的脚本，重新打开工作区核验基础 Lean 环境。
+
+```python
+ws = Workspace.open(home)
+systems = ws.call("preset.systems")["systems"]
+basic = next(s for s in systems if s["id"] == "basic")
+key = {"id": basic["id"], "version": basic["version"]}
+ticket = ws.call("preset.audit", **key)
+audit = ws.wait("preset.audit", ticket, timeout=120, **key)
+print(audit["state"])
+```
+
+要使用 Pilot，先配置可用模型。以下操作会发出模型请求，适合按需执行。
+
+```python
+ticket = ws.call("pilot.send", run=run, message="概述这个项目的委托。", request_id=uuid4().hex)
+thread = ticket["thread"]["id"]
+reply = ws.wait("pilot.send", ticket, run=run, timeout=300)
+if reply["status"] == "error":
+    raise RuntimeError(reply["error"])
+print([m["text"] for m in reply["messages"] if m["role"] == "pilot"][-1:])
+```
 
 ## 用 Python 完成一次证明
 

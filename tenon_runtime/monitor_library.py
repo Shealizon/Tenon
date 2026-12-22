@@ -1,4 +1,4 @@
-"""Read-only LeanBlock catalog for a single monitor.
+"""Read-only Lean declaration catalog for local clients.
 
 Only registered, local workspaces are traversed. SQLite is used for committed
 draft revisions, never for prompts, diagnostics or unsubmitted model output.
@@ -142,15 +142,23 @@ def _index_ledger(path, stream, index, digest):
         else ("run_id", "snapshot", "actor", "tool", "action_kind", "outcome")
     )
     last_snapshot, complete = None, False
+    # Decode every record, retaining only the latest matching row per key.
+    # Projecting every revision wastes work on large append-only histories.
+    latest = {}
     for line in iter(lambda: stream.readline(16 * _MB + 1), b""):
-        entry = _json(line) if len(line) <= 16 * _MB else None
-        if not entry:
+        try:
+            entry = _json(line.decode("utf-8")) if len(line) <= 16 * _MB else None
+        except UnicodeDecodeError:
+            entry = _json(line)
+        if not isinstance(entry, dict) or not entry:
             raise RunError("核验记录不完整")
         digest.update(line)
         complete = line.endswith(b"\n")
         last_snapshot = entry.get("snapshot")
         if entry.get(field) == expected and isinstance(entry.get(key), str):
-            index[entry[key]] = {k: entry.get(k) for k in fields}
+            latest[entry[key]] = entry
+    for ident, entry in latest.items():
+        index[ident] = {k: entry.get(k) for k in fields}
     return (index, last_snapshot), complete
 
 

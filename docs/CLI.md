@@ -1,15 +1,118 @@
 # Tenon 命令行
 
-适用于 `tenon-lean 0.21.0`。本文使用 macOS 或 Linux 终端。Python 客户端、工具参数和外部程序接手见 [Agent API](API.md)。
+适用于 `tenon-lean 0.22.0`。本文使用 macOS 或 Linux 终端。Python 客户端、工具参数和外部程序接手见 [Agent API](API.md)。
 
 | 目标 | 从这里开始 |
 | --- | --- |
+| 只用核心管理项目、对话和知识库 | [独立工作区](#独立工作区) · [资料批次](#资料批次) · [Lean 预设与导出](#lean-预设与导出) |
 | 检查本机、试跑 Lean | [环境检查](#环境检查) |
 | 把问题或论文交给多名 Agent | [创建一次运行](#创建一次运行) |
 | 控制成本、并发和进度 | [调度与预算](#调度与预算) · [控制运行](#控制运行) |
 | 接收事件并判断结果 | [日志和交付](#日志和交付) · [退出码](#退出码) |
 | 排查中断、恢复项目 | [故障处理](#故障处理) |
 | 自己编辑 Lean，或让当前 Agent 直接写证明 | [文件工作流](#文件工作流) · [Python 端到端示例](API.md#用-python-完成一次证明) |
+
+## 独立工作区
+
+只安装 `tenon-lean` 即可使用下列命令。Tenon 管理项目、Pilot、各证明角色、资料与预设、调度和核验。Panel 提供浏览器交互、图形布局和本机文件选择。两者指定相同 `TENON_HOME` 即可共享数据，无需启动 HTTP 服务或迁移项目。
+
+**本机用户**通过工作区命令管理自己的数据。**受托参与者**用 `tenon tools --run "$id" --json` 查授权，再用 `tenon call` 或对应工具命令。指定 `--actor`、`--role`、`--token-file` 或 `TENON_TOKEN_FILE` 时不能调用本机管理命令。Python 对应 [Workspace 与 Session](API.md#本机工作区与角色会话)。
+
+### 创建与查看
+
+下面在一次性目录创建暂停的委托，使用基础 Lean 环境，不发模型请求。正式工作时使用自己的数据目录，每项新委托分配独立的 `request_id`。
+
+```sh
+export TENON_HOME="$(mktemp -d)"
+tenon project list --json
+run_json=$(tenon project create --title '加零' --system-env basic \
+  --problem '证明任意自然数 n 满足 n + 0 = n。' --input - --json <<'JSON'
+{"request_id":"docs_new_project_001","max_agents":2,"budget":{"max_turns":20}}
+JSON
+) &&
+id=$(printf '%s\n' "$run_json" | python -c 'import json,sys; print(json.load(sys.stdin)["id"])') &&
+tenon project snapshot --run "$id" --json
+tenon graph --run "$id" --node problem --dependencies --dependents --depth 2 --json
+tenon library list --run "$id" --json
+tenon project summary --run "$id" --json
+```
+
+`project create` 使用工作区默认设置。可重复给 `--file` 附加论文，或通过 `--input 文件`、`--input -` 传 JSON 对象。提交编号为 16–80 位字母、数字、下划线或连字符，重试同一次提交时保留编号和全部参数。加 `--start` 会移交后台准备并在就绪后启动证明，可能消耗模型额度。收到 `id` 后通过 `project snapshot` 查看 `state`、`actions`、`integrity`。已有计划、手动 Owner 等场景见 [创建一次运行](#创建一次运行)。
+
+| 目标 | 命令与判断 |
+| --- | --- |
+| 浏览证明 | `graph` 省略节点返回全图。`--node` 接受稳定 ID 或显示编号，`--dependencies` 看依赖，`--dependents` 看引用者。省略 `--depth` 追到底，`0` 只看自身。用 `proof_status` 区分正式通过、条件通过、证伪和未证明 |
+| 查 Lean 源码 | `library read --id 声明块ID` 读取 `blocks[].id` 对应的代码。`library source --goal 目标ID` 与 `library definitions --goal 目标ID` 按命题查询。注意 `truncated` 与 `limits` |
+| 修改委托 | 初始工程仍可编辑时用 `project template` 查看原配置，`project edit` 提交完整的创建参数。已开始的用户委托先暂停交接，等 `revision info` 的 `can_edit=true`，用 `revision revise` 提交 `version`、`state`、`problem` 和要保留的 `keep` 目标 ID 数组。`revision view --version N` 查看历史 |
+| 管理运行 | `project update` 每次改一个字段，如 `{"favorite":true}`。`project control` 接受 `{"request":"drain","expected_state":"running"}` 等当前 `actions` 允许的操作。`project budget`、`project mode`、`project models` 分别传 `version` 和 `changes`，版本取快照的 `budget.version`、`mode_version`、`models.version` |
+| 分组与清理 | `collection list` 查询组和版本，`collection move` 按版本批量移动。`purge preview --run "$id"` 查看永久删除范围，`purge delete` 必须在交互终端再次确认。仅整理列表可用 `project update` 归档 |
+
+上表项目命令均带 `--run "$id"`。例如，首次创建的示例预算版本为 `0`，下面将累计上限改为 30。遇到版本冲突应重读快照，核对差异后再决定是否提交。
+
+```sh
+printf '%s\n' '{"version":0,"changes":{"max_turns":30}}' |
+  tenon project budget --run "$id" --input - --json
+```
+
+### Pilot 与模型
+
+```sh
+tenon settings show --json
+tenon connection list --json
+tenon pilot settings --json
+tenon pilot list --json
+tenon pilot search '加零' --run "$id" --json
+```
+
+- `settings save` 设置新项目默认值。`connection login codex` 引导设备登录。使用 API 时通过 `connection save --input -` 从标准输入传连接配置和密钥，避免写入参数或历史。先读 `connection list` 的 `version` 与 `choices`，再用 `connection defaults` 选择同一连接下的模型。
+- `tenon pilot` 进入连续对话，`/exit` 退出。省略 `--run` 使用主页对话。项目内使用 `tenon pilot ask '列出未证明依赖' --run "$id" --detach --json`，保存返回的 `thread.id`。用 `tenon pilot read --thread "$thread" --run "$id" --json` 查进度，`pilot cancel` 请求取消。发送会使用模型，不加 `--detach` 默认等待。
+- 收到委托卡后核对范围、附件、环境和预算。经用户确认，使用 `tenon pilot confirm "$proposal" --thread "$thread" --json` 提交主页对话中最新的 `card.proposal`。默认创建暂停项目，明确要求开始时再加 `--start`。其他操作卡使用对应确认接口。
+
+`connection discover` 主动探测本机可用的模型。常规轮询只需 `connection list`。`project events --before N` 按事件编号向前翻页，`project activity` 查询 Owner 的活动，`project index` 读取命题索引，`project doctor` 检查项目。暂停时用 `project quota` 刷新订阅额度。以上项目操作均带 `--run "$id"`。读取已验收的 Lean 证明用 `library accepted --run "$id" --goal 目标ID`。
+
+### 资料批次
+
+`reference shelf` 查询全局资料库。`reference upload --file 论文.pdf`、`reference identify --input -`（传 `{"text":"…"}`）等工作区操作默认使用全局库，指定 `--run "$id"` 改为项目资料。`reference list --run "$id"`、`reference search` 等原有角色工具仍遵守运行授权。
+
+```sh
+tenon reference batch --input - --wait --json <<'JSON'
+{"request_id":"paper-demo","items":[
+  {"action":"upload","file":{"name":"notes.md","content":"# 加零\n定理 1 对任意自然数 n，n + 0 = n。"}},
+  {"action":"import","item":{"title":"Notes on addition"},"metadataOnly":true}
+]}
+JSON
+tenon reference batch_status --job paper-demo --json
+tenon reference shelf --query '加零' --json
+```
+
+每批 1–4096 项，支持 `recognize`、`import`、`upload`、`copy`、`parse`、`deep`。`metadataOnly` 只保存题录，联网检索、下载或 Pilot 深度解析可能产生额外开销。返回 `job` 表示已接收。`completed` 仍可能包含失败项，逐项查看 `items[].state`、`error`、`result.id` 和 `result.parsed`。省略 `--job` 查询最近批次，`reference batch_retry --job paper-demo --wait --json` 只处理未成功项。查询和重试使用原资料库。将全局文献加入项目时用 `reference copy --run "$id" --id 文献ID --input -`，传 `{"from":"@library"}`。
+
+### Lean 预设与导出
+
+```sh
+tenon preset systems --json
+tenon preset list --run "$id" --json
+printf '%s\n' '{"id":"basic","version":"4.35.0"}' |
+  tenon preset audit --input - --wait --json
+tenon export --run "$id" --format report --output "$TENON_HOME/activity.zip" --json
+```
+
+系统预设版本取 `systems[].version`。`ready` 表示系统环境可用。要核验现有源码，将 `{"source":"directory","path":"/绝对工程路径"}` 或 `{"source":"github","url":"公开仓库地址"}` 传给 `tenon preset import --input - --json`。从 `preset list` 取预设 ID 和整数版本，使用 `tenon preset audit --id "$preset" --version "$version" --mode full --wait --json`。还可选 `quick` 或 `target --target 声明名`。已发起的核验用 `preset audit_status` 和同一 ID、版本查收。检查 `state`、范围、跳过项和诊断。`static`、`partial`、`failed` 均不能视作完整核验通过。
+
+已交付工程可先用 `tenon preset preview --run "$id"` 预览依赖闭包。`tenon preset prepare --run "$id" --scope direct --name 名称` 直接准备新预设，`foundational`、`all`、合并已有预设或自动命名会调用整理智能体。检查 `diff`，用 `preset contents --token "$token"` 查看文件列表，确认后用 `preset publish --token "$token"` 发布。`preset restore` 以历史 `version` 和当前 `base` 创建一个新版本。
+
+`delivery axioms --run "$id"` 读取交付核验记录，核对 `checked`、`flagged` 和每个目标的公理路径。仅当 LLM Owner 的已完成或受阻交付缺少说明时，可用 `delivery note --run "$id" --fingerprint "$fingerprint"` 请求补写，会消耗模型预算。指纹取本次交付的 `fingerprint`。`export` 支持工程 `project`、报告 `report`、两者 `bundle`，以及 `tex`、`pdf`、`full` 和带 `-stats` 的变体。`--output` 不覆盖已有文件。报告可在暂停时导出，工程导出需检查 `project summary` 的 `can_export`。
+
+## 可选桌面面板
+
+安装面板后，直接运行 `tenon` 会打开浏览器。再次启动复用同一工作区的服务。仅需查看运行时使用 `tenon monitor --open`。面向智能体的后台命令如下。
+
+```sh
+tenon desktop --detach --no-browser --json
+tenon desktop --status --json
+```
+
+返回值包含 `running`、`pid`、`url`、`reused` 和 `version`。使用 `tenon desktop --stop` 关闭交互面板。启动和停止可以用同一个 `--home` 选择工作区。独立托管的证明任务继续运行。
 
 ## 环境检查
 
@@ -63,7 +166,7 @@ tenon status --run "$id" --json
 新问题和论文可选以下环境之一。
 
 - `--system-env basic` 使用 Lean 4.35.0 基础工程。
-- `--system-env mathlib` 使用同版本已准备的 Mathlib 预设。首次准备可在[面板](https://github.com/Shealizon/Tenon-Panel)的 Lean 环境中完成。
+- `--system-env mathlib` 使用同版本已准备的 Mathlib 预设。使用 `tenon preset systems --json` 查看是否就绪，首次可用 `tenon preset install mathlib --json` 联网准备。
 - `--environment 路径` 复制已有 Lake 工程和依赖。若还指定 `--toolchain`，应与工程的 `lean-toolchain` 一致。
 
 系统预设与自选工程互斥。未显式选环境时，CLI 根据问题文本是否要求 Mathlib 查找本机依赖。对依赖 Mathlib 的 TeX 论文宜显式选择环境。

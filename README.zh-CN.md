@@ -11,11 +11,11 @@
 - **全流程自动，随时可介入**　你只需要提交问题并确认委托。运行中可以补充文献、修改预算，或告诉 Agent 优先证明哪个节点。为此我做了 [Tenon Panel](https://github.com/Shealizon/Tenon-Panel/blob/main/README.zh-CN.md)，你可以边对话边看证明图，点开任一节点查看数学陈述和 Lean 代码。
 - **接入自己的智能体**　通过 [CLI](docs/CLI.md) 或 [Python API](docs/API.md)，你可以让常用的智能体创建项目、查看证明关系、取回核验通过的 Lean 源码。
 
-如果你平时使用 Codex 或其他能操作本机的智能体，直接把这段话发给它就可以了。
+**让智能体安装。** 在 Codex 等能操作本机的智能体中发送下面这句话。
 
-> 请从 https://github.com/Shealizon/Tenon-Skill 安装 skills/tenon，检查本机环境，运行一个不调用模型的 Lean 示例。等我需要查看证明图时再装面板。
+> 请用 [Tenon Skill](https://github.com/Shealizon/Tenon-Skill) 安装 Tenon 并打开本地面板。先用一个小例子检查 Lean，暂不调用模型。
 
-[Tenon Skill](https://github.com/Shealizon/Tenon-Skill/blob/main/README.zh-CN.md) 会引导智能体完成配置。证明开始后，你仍然可以随时安装面板。
+在 Mac 或终端上可以直接[快速配置](#快速配置)。想先看看证明图，可以[打开三维挂谷回放](https://shealizon.github.io/Tenon-Panel/examples/kakeya/?opening=home&play=1&lang=zh-CN)。
 
 ## 性能与资源消耗
 
@@ -77,7 +77,15 @@
 
 ## 快速配置
 
-手动安装需要 macOS 或 Linux、Git、Python 3.9 及以上版本和 [Elan](https://github.com/leanprover/elan)。在终端依次运行下面的命令。后面的示例继续使用这个终端。
+**使用面板。** 在搭载 Apple 芯片的 Mac 上，打开桌面包里的 **Tenon.app**。在 macOS 或 Linux 上，也可以用 [uv](https://docs.astral.sh/uv/getting-started/installation/) 启动本地安装包。在解压后的 **0.22.0** 目录运行以下命令。
+
+```sh
+uvx --offline --no-index --find-links ./wheels tenon-panel@0.22.0
+```
+
+在浏览器里检查 Lean 环境、选择模型并保存新项目的运行偏好。长期使用可参考[面板的 uv 与 Homebrew 安装说明](https://github.com/Shealizon/Tenon-Panel/blob/main/README.zh-CN.md#安装)。在同一环境装好核心与面板后，运行 `tenon` 就能打开工作区。`tenon desktop --status` 可以找回面板地址。
+
+**只使用核心。** 后面的示例需要源码仓库里的脚本。在 macOS 或 Linux 上准备 Git、Python 3.9 及以上版本和 [Elan](https://github.com/leanprover/elan)。运行以下命令，保持这个终端的虚拟环境处于激活状态。
 
 ```sh
 git clone https://github.com/Shealizon/Tenon.git
@@ -88,6 +96,10 @@ python -m pip install .
 elan toolchain install leanprover/lean4:v4.35.0
 tenon --help
 ```
+
+### 无面板工作区
+
+只安装核心即可运行 `tenon pilot`，用 `tenon project` 创建和控制委托，用 `tenon reference` 管理文献，用 `tenon preset` 管理并核验预设。证明图、Lean 源码和交付报告分别通过 `graph`、`library`、`export` 读取。后台任务由 Tenon 执行，关闭面板后仍可从同一数据目录接手。详见[工作区命令](docs/CLI.md#独立工作区)与 [Python Workspace](docs/API.md#本机工作区与角色会话)。
 
 ## 尝试运行示例
 
@@ -110,7 +122,7 @@ theorem Demo.result (a b : Nat) : (a + b) + 1 = (b + a) + 1 :=
 
 ## 尝试自动证明
 
-这一次只给题目，让 Agent 自己写证明。你可以使用已登录的 Codex CLI，或在[交互面板](https://github.com/Shealizon/Tenon-Panel/blob/main/README.zh-CN.md#配置模型)里设置默认 API 连接。
+这一次只给题目，让 Agent 自己写证明。你可以使用已登录的 Codex CLI，通过 `tenon connection` 设置默认连接，或在[交互面板](https://github.com/Shealizon/Tenon-Panel/blob/main/README.zh-CN.md#配置模型)里设置默认 API 连接。
 
 **第一步，保存题目。** 在 `Tenon` 目录新建 `problem.txt`，写入下面这句话并保存。
 
@@ -136,7 +148,7 @@ tenon delivery show --run "$id" --json
 
 **第四步，查看结果。** 交付记录中出现 `"accepted": true` 就表示整体验收通过。如果运行暂停，用 `tenon status --run "$id"` 查看原因。重新打开终端后，可以用 `tenon list` 找回运行 ID。
 
-在 [Tenon Panel 0.21.0](https://github.com/Shealizon/Tenon-Panel/blob/main/README.zh-CN.md#核对交付结果) 中打开「交付 → 公理审计」，可查看每项结果传递依赖的公理，导出 JSON 报告。Owner 是否生成交付说明不影响 Lean 核验结果。
+在 [Tenon Panel 0.22.0](https://github.com/Shealizon/Tenon-Panel/blob/main/README.zh-CN.md#核对交付结果) 中打开「交付 → 公理审计」，可查看每项结果传递依赖的公理，导出 JSON 报告。Owner 是否生成交付说明不影响 Lean 核验结果。
 
 | 你想做的事 | 命令 |
 | --- | --- |

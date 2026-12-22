@@ -1,4 +1,4 @@
-"""Read-only projection of Tenon runs for the local monitor.
+"""Read-only project queries shared by local clients.
 
 Use a short SQLite read transaction for each poll. No role session, owner
 lock creation, Lean process, new log entry or proof recovery is involved.
@@ -218,6 +218,18 @@ def _summary(row):
     return fields
 
 
+def matches_document(home, run, *, language, version, digest):
+    """Permit a display translation only for the pinned document it accompanies."""
+    with _read(home, run) as (_, _, row):
+        config = _json(row.get("config"))
+    return (
+        config.get("language") == language
+        and config.get("display_labels") == version
+        and isinstance(config.get("document"), dict)
+        and config["document"].get("sha256") == digest
+    )
+
+
 def _budget_near_limit(config):
     """Read the counters already in the catalog row without scanning events."""
     meter = config.get("meter")
@@ -287,13 +299,18 @@ def claim_index(home, key):
     meta = _file(folder / "project", ".proof-project.json")
     goals = _goals(folder, plan, row["goal"], meta)
     fields = ("kind", "statement", "children", "refutes", "decl", "source")
-    return dict(
+    from .graph import number
+
+    view = dict(
         id=key,
         goal=row["goal"],
         scope=_scope(scope),
         events=events,
-        goals={k: {field: g.get(field) for field in fields} for k, g in goals.items()},
+        goals=goals,
     )
+    number(view)
+    view["goals"] = {k: {field: g.get(field) for field in (*fields, "display_id")} for k, g in goals.items()}
+    return view
 
 
 def _route(data):
@@ -1223,7 +1240,11 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
         jobs = db.execute(
             "SELECT id,agent,goal,workspace,state,updated,detail FROM jobs ORDER BY id"
         ).fetchall()
-        held = _conditional_results(db) if any(j["state"] in ("applying", "delivered") for j in jobs) else {}
+        held = (
+            _conditional_results(db)
+            if any(j["state"] in ("applying", "delivered", "conditional") for j in jobs)
+            else {}
+        )
         decisions = db.execute("SELECT id,time,question,state,note FROM decisions ORDER BY id").fetchall()
         controls = {}
         if interactive:
@@ -1302,7 +1323,7 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
         elif not delivery_current(folder, config, meta):
             integrity = "changed"
             receipt = None
-    return dict(
+    view = dict(
         _summary(row),
         **controls,
         revision=config.get("revision", 1),
@@ -1349,6 +1370,11 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
         delivery=receipt,
         integrity=integrity,
     )
+    from .graph import project
+
+    # A delta has no split prefix. Its recipient already has the original order.
+    project(view, meta.get("targets", {}), held, numbered=not recent)
+    return view
 
 
 # The proof reader follows named definitions in this run only. In particular it

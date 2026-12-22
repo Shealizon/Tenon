@@ -151,15 +151,18 @@ class MonitorDataTests(unittest.TestCase):
             self.db.commit()
             data = self.read()
             self.assertEqual(data["jobs"][0]["premises"], ["sub"])
+            self.assertEqual(data["goals"]["main"]["proof_status"], "conditional")
             self.assertNotIn("private-proof-body", json.dumps(data))
             self.assertNotIn(result["condition_key"], json.dumps(data))
         goals["main"]["children"] = []
         self.project(goals, targets)
         self.assertEqual(self.read()["jobs"][0]["premises"], [])
+        self.assertEqual(self.read()["goals"]["main"]["proof_status"], "pending")
         goals["main"]["children"] = ["sub"]
         targets["sub"]["header"] = "theorem sub : False := by"
         self.project(goals, targets)
         self.assertEqual(self.read()["jobs"][0]["premises"], [])
+        self.assertEqual(self.read()["goals"]["main"]["proof_status"], "pending")
         self.db.execute("UPDATE jobs SET state='rejected'")
         self.db.commit()
         self.assertNotIn("premises", self.read()["jobs"][0])

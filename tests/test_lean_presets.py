@@ -181,7 +181,7 @@ class LeanPresetTests(unittest.TestCase):
     def test_auto_and_all_keep_selection_and_check_subscription(self, check):
         reply = dict(name="基础", summary="定理集", sections=[dict(title="通用", goals=["other"])])
         with (
-            patch("tenon_runtime.cli.codex_path", return_value="/uninvoked"),
+            patch("tenon_runtime.startup.codex_path", return_value="/uninvoked"),
             patch("tenon_runtime.pilot.check_quota") as quota,
             patch("tenon_runtime.codex.Codex") as codex,
         ):

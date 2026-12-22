@@ -13,6 +13,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from tests.local_workers import spawn
+
 from tenon_runtime import pilot, presets
 from tenon_runtime.codex import Codex
 from tenon_runtime.state import Journal, RunError, encode
@@ -20,12 +22,15 @@ from tenon_runtime.state import Journal, RunError, encode
 
 class PilotPresetTests(unittest.TestCase):
     def setUp(self):
+        mock_worker = patch.object(pilot, "spawn", spawn)
+        mock_worker.start()
+        self.addCleanup(mock_worker.stop)
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name).resolve()
         self.verify = self.mock(patch.object(presets, "_verify"))
         self.turn = self.mock(patch.object(Codex, "turn", autospec=True))
-        self.mock(patch("tenon_runtime.cli.codex_path", return_value="/mock/codex"))
+        self.mock(patch("tenon_runtime.startup.codex_path", return_value="/mock/codex"))
         self.mock(
             patch(
                 "tenon_runtime.budget._query_quota", return_value=([dict(name="primary", remaining=80)], None)
@@ -175,8 +180,10 @@ class PilotPresetTests(unittest.TestCase):
         thread = self.isolated(
             """
 import json, sys, threading
-from tenon_runtime import cli, pilot, presets
-cli.codex_path = lambda *a, **kw: '/mock/codex'
+from tenon_runtime import startup, pilot, presets
+from tests.local_workers import spawn
+pilot.spawn = spawn
+startup.codex_path = lambda *a, **kw: '/mock/codex'
 entered = threading.Event()
 def hold(*args, **kwargs):
     entered.set()

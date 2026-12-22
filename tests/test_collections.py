@@ -126,15 +126,11 @@ class CollectionTests(unittest.TestCase):
         clear = pilot_drafts.propose(self.home, "", dict(op, collection=""), {}, card, [])
         self.assertEqual(clear["params"]["collection"], "")
         data = dict(card["params"], request_id="a_collection_submission")
-        work = []
-        with self.assertRaises(RunError):
-            commission.create(self.home, dict(data, collection="missing"), pending=work)
-        self.assertFalse(work)
-        key = commission.create(self.home, data, pending=work)["id"]
-        try:
+        with patch.object(commission.background, "spawn") as launch:
+            with self.assertRaises(RunError):
+                commission.create(self.home, dict(data, collection="missing"), start=True)
+            launch.assert_not_called()
+            key = commission.create(self.home, data, start=True)["id"]
             self.assertEqual(collections.read(self.home)["members"], {key: first})
-            self.assertEqual(commission.create(self.home, data, pending=work)["id"], key)
-            self.assertEqual(len(work), 1)
-        finally:
-            for job in work:
-                job(abort=True)
+            self.assertEqual(commission.create(self.home, data, start=True)["id"], key)
+            launch.assert_called_once()

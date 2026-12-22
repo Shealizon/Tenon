@@ -426,6 +426,8 @@ class Journal:
         # The cached frontier is disposable. Never invent missing run configuration.
         row["progress"] = progress if isinstance(progress, dict) else {}
         row["project"] = str(self.project)
+        if row["state"] == "preparing" and not self.owned():
+            row.update(state="setup_failed", detail="准备中断，委托与附件已保留")
         if row["state"] in LIVE:
             if not self.owned():
                 row.update(state="interrupted", pid=None, detail="监控进程已退出，可用 resume 从本轮记录恢复")

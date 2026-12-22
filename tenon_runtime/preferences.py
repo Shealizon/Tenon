@@ -52,3 +52,14 @@ def validated(value):
     result["preset"] = value["preset"]
     result["mode"] = "fast" if value["preset"] == "performance" else "economy"
     return result
+
+
+def save(home, value):
+    """Persist only validated defaults. Does not modify any existing project."""
+    from tenon.store import write
+
+    prefs = validated(value)
+    home = Path(home)
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write(home / "preferences.json", prefs)
+    return prefs

@@ -214,24 +214,31 @@ def _evidence(plan, key):
     )
 
 
-def _counterevidence(plan, key, targets):
-    """Do not infer falsity from failure, an agent note, or a task name."""
+def recorded_negation(items, key, targets):
+    """Check the identity of a recorded negative proof. Acceptance still requires _evidence."""
+    from tenon.plan import premises
+
     alternative = key + "-refutation"
     candidate = targets.get(alternative, {})
     if (
         candidate.get("refutes") != key
         or key not in targets
-        or plan.states.get(alternative) != "done"
-        or plan.items[alternative].get("proof") != f"{candidate['workspace']}#{alternative}"
+        or items.get(alternative, {}).get("proof") != f"{candidate['workspace']}#{alternative}"
     ):
-        return {}
+        return False
     try:
-        expected = negative_check(targets[key], (targets.get(c) for c in plan.premises(alternative)))
+        expected = negative_check(targets[key], (targets.get(c) for c in premises(items, alternative)))
     except ProofError:
+        return False
+    return candidate == dict(expected, refutes=key)
+
+
+def _counterevidence(plan, key, targets):
+    """Do not infer falsity from failure, an agent note, or a task name."""
+    alternative = key + "-refutation"
+    if plan.states.get(alternative) != "done" or not recorded_negation(plan.items, key, targets):
         return {}
-    if candidate != dict(expected, refutes=key):
-        return {}
-    return dict(_evidence(plan, alternative), refutes=key, header=candidate["header"])
+    return dict(_evidence(plan, alternative), refutes=key, header=targets[alternative]["header"])
 
 
 def _active_reason(plan, key, targets):

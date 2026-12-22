@@ -7,12 +7,17 @@ import time
 import unittest
 from unittest.mock import patch
 
+from tests.local_workers import spawn
+
 from tenon_runtime import pilot
 from tenon_runtime.state import RunError
 
 
 class UnreadTests(unittest.TestCase):
     def setUp(self):
+        mock_worker = patch.object(pilot, "spawn", spawn)
+        mock_worker.start()
+        self.addCleanup(mock_worker.stop)
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.home = Path(folder.name).resolve()

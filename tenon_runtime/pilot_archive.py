@@ -191,7 +191,7 @@ def _matches(folder, row, config, item):
 
 
 def _apply(home, item, proposal, target, undo):
-    from .project_actions import _action_locks, _PanelJournal, _update_project
+    from .project_actions import _action_locks, ProjectJournal, _update_project
 
     lock = _action_locks[item["id"]]
     if not lock.acquire(blocking=False):
@@ -211,7 +211,7 @@ def _apply(home, item, proposal, target, undo):
                 raise RunError("项目已变化")
 
         _update_project(
-            _PanelJournal(folder, home=home), {"archived": target}, guard=guard, archive_batch=proposal
+            ProjectJournal(folder, home=home), {"archived": target}, guard=guard, archive_batch=proposal
         )
     finally:
         lock.release()

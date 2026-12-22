@@ -5,6 +5,7 @@ never run a repository's Lake configuration, plugins or cached executables.
 """
 
 import base64
+from contextlib import nullcontext
 import io
 import json
 import os
@@ -16,7 +17,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 import zipfile
@@ -24,6 +24,7 @@ import zlib
 
 from tenon import kernel_gate
 from . import presets as shelf
+from .background import lease, preview, publish, spawn
 from .declarations import MODULE, module_imports, _masked
 from .documents import _bounded
 from .monitor_library import _safe_name, _visible
@@ -675,10 +676,6 @@ def _run(home, item, mode, target, update):
     return report
 
 
-_guard = threading.Lock()
-_active = {}
-
-
 def _item(home, data):
     key = data["id"]
     if key in _GLOBAL:
@@ -697,66 +694,101 @@ def _item(home, data):
         return shelf._load(db, key, shelf._version(data["version"]))
 
 
+def _digest(item):
+    # Invalidate older reports that did not bind private declarations to modules.
+    return kernel_gate.fingerprint([2, MATHLIB_REVISION, item["files"]])
+
+
+def _worker(data):
+    fd = data["fd"]
+    home = Path(data["home"])
+    mode, target = data["mode"], data["target"]
+    key, version = data["id"], data["version"]
+
+    def update(phase, **details):
+        publish(fd, dict(id=key, version=version, mode=mode, target=target, phase=phase, **details))
+
+    started = time.monotonic()
+    try:
+        os.set_inheritable(fd, False)
+        try:
+            item = _item(home, data)
+            if _digest(item) != data["digest"]:
+                raise RunError("预设已变化")
+            result = _run(home, item, mode, target.strip(), update)
+        except (
+            RunError,
+            OSError,
+            ValueError,
+            TypeError,
+            IndexError,
+            KeyError,
+            RecursionError,
+            AttributeError,
+        ):
+            result = dict(
+                state="failed", mode=mode, target=target, message="无法读取编译产物或依赖，请检查工具链及模块"
+            )
+        result.update(created=now(), duration=round(time.monotonic() - started, 2))
+        with shelf._db(home) as db:
+            db.execute(
+                "UPDATE audits SET report=? WHERE id=? AND version=? AND digest=? AND report=?",
+                (encode(result), key, version, data["digest"], data["reservation"]),
+            )
+    finally:
+        os.close(fd)
+
+
 def dispatch(home, data):
     if data["action"] == "import":
         return _import(home, data)
-    # Avoid deserializing and hashing a full project on every progress poll.
-    slot = (home, data["id"], data["version"])
-    with _guard:
-        if slot in _active:
-            return dict(_active[slot])
-    item = _item(home, data)
-    key, version = item["id"], item["version"]
-    # Invalidate older reports that did not bind private declarations to modules.
-    digest = kernel_gate.fingerprint([2, MATHLIB_REVISION, item["files"]])
-    with _guard:
-        if data["action"] == "audit_status":
-            if slot in _active:
-                return dict(_active[slot])
-            with shelf._db(home) as db:
-                old = db.execute(
-                    "SELECT report FROM audits WHERE id=? AND version=? AND digest=?", (key, version, digest)
-                ).fetchone()
-                return json.loads(old[0]) if old else dict(state="idle")
-        mode, target = data.get("mode", "full"), data.get("target", "")
-        if key in _GLOBAL:
-            mode, target = "system", ""
-        elif mode not in ("quick", "full", "target") or not isinstance(target, str) or len(target) > 512:
-            raise RunError("请选择核验范围")
-        if mode == "target" and not target.strip():
-            raise RunError("请指定核验目标")
-        if _active:
-            raise RunError("已有预设在核验，请稍后再试")
-        # Crash recovery must never show an earlier successful check for the new scope.
-        stale = dict(state="failed", mode=mode, target=target, message="核验中断，请重新核验", created=now())
-        with shelf._db(home) as db:
-            db.execute("INSERT OR REPLACE INTO audits VALUES(?,?,?,?)", (key, version, digest, encode(stale)))
-        _active[slot] = dict(state="running", phase="prepare", mode=mode, target=target)
+    status = data["action"] == "audit_status"
+    key, version = data["id"], data["version"]
+    mode, target = data.get("mode", "full"), data.get("target", "")
+    if key in _GLOBAL:
+        mode, target = "system", ""
+    elif mode not in ("quick", "full", "target") or not isinstance(target, str) or len(target) > 512:
+        raise RunError("请选择核验范围")
+    if mode == "target" and not target.strip():
+        raise RunError("请指定核验目标")
 
-    def update(phase, **details):
-        with _guard:
-            _active[slot] = dict(state="running", phase=phase, mode=mode, target=target, **details)
+    path = home / "presets" / ".audit.lock"
+    with shelf._db(home) as db, nullcontext() if status else lease(path) as fd:
+        if fd is None:
+            # Polling a large live snapshot must not read and hash all its files.
+            live = preview(path)
+            if live.get("id") == key and live.get("version") == version:
+                if status or (live["mode"], live["target"]) == (mode, target):
+                    return dict(live, state="running")
+            if not status:
+                raise RunError("已有预设在核验，请稍后再试")
+        else:
+            os.ftruncate(fd, 0)
+        digest = _digest(_item(home, data))
+        if status:
+            old = db.execute(
+                "SELECT report FROM audits WHERE id=? AND version=? AND digest=?", (key, version, digest)
+            ).fetchone()
+            return json.loads(old[0]) if old else dict(state="idle")
 
-    def worker():
-        started = time.monotonic()
-        try:
-            try:
-                result = _run(home, item, mode, target.strip(), update)
-            except (OSError, ValueError, TypeError, IndexError, KeyError, RecursionError, AttributeError):
-                result = dict(
-                    state="failed",
-                    mode=mode,
-                    target=target,
-                    message="无法读取编译产物或依赖，请检查工具链及模块",
-                )
-            result.update(created=now(), duration=round(time.monotonic() - started, 2))
-            with shelf._db(home) as db:
-                db.execute(
-                    "INSERT OR REPLACE INTO audits VALUES(?,?,?,?)", (key, version, digest, encode(result))
-                )
-        finally:
-            with _guard:
-                _active.pop(slot, None)
-
-    threading.Thread(target=worker, daemon=True, name="tenon-preset-audit").start()
-    return dict(state="running", phase="prepare", mode=mode, target=target)
+        # Commit a scoped failure receipt before handoff. Losing the worker or
+        # a newer request replacing this receipt can never resurrect old proof.
+        stale = dict(
+            state="failed",
+            mode=mode,
+            target=target,
+            message="核验中断，请重新核验",
+            created=now(),
+            attempt=secrets.token_hex(12),
+        )
+        reservation = encode(stale)
+        db.execute("INSERT OR REPLACE INTO audits VALUES(?,?,?,?)", (key, version, digest, reservation))
+        db.commit()
+        request = dict(id=key, version=version, mode=mode, target=target, phase="prepare")
+        publish(fd, request)
+        spawn(
+            _worker,
+            dict(request, fd=fd, home=str(home), digest=digest, reservation=reservation),
+            pass_fds=(fd,),
+        )
+        return dict(request, state="running")

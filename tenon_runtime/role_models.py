@@ -166,7 +166,7 @@ def save(db, config, current, changes, *, home=None, efforts=None, adopt=None):
         previous = config.get("model")
         config.update(model=defaults["model"], **updated, models_version=current["version"] + 1)
         if not connections.is_api(defaults["model"]):
-            from .cli import codex_path
+            from .startup import codex_path
 
             config["codex"] = codex_path(None)
         db.execute("UPDATE run SET config=?,updated=?", (encode(config), now()))

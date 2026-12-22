@@ -1,6 +1,7 @@
 """Project operations shared by local clients. Transactions stay inside the runtime."""
 
 import json
+import os
 import re
 from pathlib import Path
 from typing import NamedTuple
@@ -21,36 +22,47 @@ from .monitor_data import (
 from .monitor_data import _visible as visible
 from .monitor_library import _bytes, _digest, _evidence
 from .project_actions import _action_locks
-from .project_actions import _execute_action as execute_action
-from .project_actions import _finish_submission as finish_submission
-from .project_actions import _matches_state as matches_state
-from .project_actions import _PanelJournal as ProjectJournal
+from .project_actions import ProjectJournal
 from .project_actions import _update_project as update_project
-from .project_actions import _validate_action as validate_action
-from .state import LIVE, Journal, RunError, set_mode
+from .state import FINISHED, LIVE, UNPREPARED, Halt, Journal, RunError, set_mode
 
 __all__ = [
+    "Workspace",
     "ActionContext",
+    "ActionConflict",
+    "ActionDenied",
+    "InvalidAction",
+    "control",
     "ProjectJournal",
     "RestartRequired",
     "accepted_proof",
     "action_context",
     "action_lock",
     "editable_folder",
-    "execute_action",
-    "finish_submission",
-    "matches_state",
     "project_owner",
+    "project_operation",
     "save_budget",
+    "validate_settings",
     "save_settings",
     "update_project",
-    "validate_action",
     "visible",
 ]
 
 
 class RestartRequired(RunError):
     """Switching model providers requires pausing an older worker first."""
+
+
+class ActionConflict(RunError):
+    """The action no longer applies or the project is busy."""
+
+
+class ActionDenied(RunError):
+    """Project or work area privileges are required."""
+
+
+class InvalidAction(RunError):
+    """Malformed action or parameters."""
 
 
 class ActionContext(NamedTuple):
@@ -71,6 +83,41 @@ def project_owner(home, run_id):
         return folder, row["state"], _local_owner(folder, db)
 
 
+def project_operation(home, run, verb, params):
+    """Recheck ownership and readiness while holding the same lock for every local client."""
+    lock = action_lock(run)
+    if not lock.acquire(blocking=False):
+        raise ActionConflict("项目正在处理其他操作，请稍后重试")
+    try:
+        folder, state, owned = project_owner(home, run)
+        if not owned or os.environ.get("TENON_TOKEN_FILE"):
+            raise ActionDenied("仅项目所有者可操作")
+        journal = ProjectJournal(folder, home=home)
+        if verb == "update":
+            return update_project(journal, params)
+        if state in UNPREPARED:
+            raise RunError("工程尚未准备就绪")
+        if verb == "edit":
+            from .commission import create
+
+            return create(home, dict(params, edit=run))
+        if verb == "doctor" and not params:
+            from .recovery import inspect_run
+
+            report = inspect_run(journal, live=state in LIVE)
+            return {k: [visible(i["message"]) for i in report[k]] for k in ("issues", "warnings")}
+        if verb == "quota" and not params:
+            from .startup import codex_path
+
+            if state in FINISHED or state in LIVE:
+                raise RunError("请在暂停后重新读取")
+            budget.refresh(journal, codex_path(None))
+            return {"ok": True}
+        raise InvalidAction("请检查项目参数")
+    finally:
+        lock.release()
+
+
 def action_context(home, run_id):
     """Capture available actions and pending decisions in the same snapshot."""
     with _read(home, run_id) as (folder, db, row):
@@ -81,9 +128,69 @@ def action_context(home, run_id):
         return ActionContext(folder, row["state"], owned, delegated, pending, actions)
 
 
+def control(home, run_id, data):
+    """Apply one local owner action. Never grant authority from request parameters."""
+    from . import project_actions
+    from .state import home_path
+
+    if os.environ.get("TENON_TOKEN_FILE"):
+        raise ActionDenied("仅本机项目所有者可操作")
+    if not isinstance(run_id, str) or not isinstance(data, dict):
+        raise InvalidAction("请求格式无效")
+    data = data.copy()
+    try:
+        project_actions._validate_action(data)
+    except RunError as exc:
+        raise InvalidAction(str(exc)) from exc
+    except (TypeError, ValueError, RecursionError):
+        raise InvalidAction("请求格式无效，请刷新后重试") from None
+
+    home = home_path(home)
+    lock = action_lock(run_id)
+    if not lock.acquire(blocking=False):
+        raise ActionConflict("本项目正在处理其他操作")
+    try:
+        context = action_context(home, run_id)
+        if not context.owned or (data["action"] == "chat" and not context.delegated):
+            raise ActionDenied("此项目不允许该操作")
+        if (
+            data["action"] not in context.actions
+            or not project_actions._matches_state(data.get("expected_state", context.state), context.state)
+            or ("number" in data and data["number"] not in context.pending)
+        ):
+            raise ActionConflict("运行状态已变化，请刷新后重试")
+        journal = ProjectJournal(context.folder, home=home)
+        prefix = ""
+        try:
+            if "replan" in data:
+                from .pilot import request_replan
+
+                request_replan(journal, context.state, data["replan"])
+                prefix = "已记录规划请求，未能确认启动。"
+            return project_actions._execute_action(journal, context.state, data)
+        except RunError as exc:
+            raise ActionConflict(prefix + str(exc)) from exc
+    finally:
+        lock.release()
+
+
 def editable_folder(home, run_id):
     with _read(home, run_id) as (folder, db, row):
         return folder if _can_edit_settings(folder, db, row) else None
+
+
+def validate_settings(endpoint, data):
+    optional = {"efforts", "adopt"} if endpoint == "models" else set()
+    if (
+        set(data) - optional != {"version", "changes"}
+        or type(data["version"]) is not int
+        or not 0 <= data["version"] <= budget.MAX_INTEGER
+        or not isinstance(data["changes"], dict)
+        or (endpoint == "mode" and set(data["changes"]) != {"mode"})
+    ):
+        raise InvalidAction("请求格式无效，请刷新后重试")
+    if endpoint == "budget":
+        budget.validate(data["changes"])
 
 
 def save_budget(home, folder, run_id, data):
@@ -162,3 +269,192 @@ def accepted_proof(home, run_id, goal):
         and nodes[goal]["lean_file"] == name
     )
     return {"file": name, "code": source.decode("utf-8")}
+
+
+class Workspace:
+    """Local user's API. A delegated role uses Session, never the owner's workspace."""
+
+    def __init__(self, home=None):
+        from .state import home_path
+
+        if os.getenv("TENON_TOKEN_FILE"):
+            raise RunError("参与者请使用 Session 或 tenon call")
+        self.home = home_path(home)
+        if self.home.exists() and (not self.home.is_dir() or self.home.stat().st_uid != os.getuid()):
+            raise RunError("请使用本机用户自己的工作区")
+        self._library = self._purge = None
+
+    @classmethod
+    def open(cls, home=None):
+        return cls(home)
+
+    def attachment(self, path, *, partial=False):
+        """Materialize the same text and origin receipt used by desktop uploads."""
+        from .references import parse_upload
+
+        path = Path(path).expanduser()
+        pdf = path.suffix.lower() == ".pdf"
+        limit = (32 if pdf else 10) << 20
+        if not path.is_file() or path.stat().st_size > limit:
+            raise RunError("文件不存在或过大")
+        with path.open("rb") as stream:
+            raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise RunError("文件过大")
+        if pdf:
+            parsed = parse_upload(self.home, raw, partial=partial)
+            return dict(name=path.name + ".txt", content=parsed["content"], origin=parsed["origin"])
+        return dict(name=path.name, content=raw.decode("utf-8-sig"))
+
+    def call(self, operation, **params):
+        """Invoke a domain's own validated operation. No arbitrary imports or method lookup."""
+        from . import monitor_data, monitor_report, preferences
+
+        if os.environ.get("TENON_TOKEN_FILE"):
+            raise ActionDenied("参与者请使用 Session 或 tenon call")
+
+        group, _, verb = operation.partition(".")
+        home = self.home
+        if not verb or "action" in params:
+            raise RunError("请指定一项工作区操作")
+        if operation == "connection.discover":
+            from .connections import discover
+            from .startup import codex_path
+
+            try:
+                tool = codex_path(None)
+            except RunError:
+                tool = None
+            return discover(home, tool)[0]
+        if group in ("pilot", "reference", "preset", "collection", "revision", "connection", "delivery"):
+            # Keep imports lazy. Reading a project does not load model clients or paper parsers.
+            if group == "pilot":
+                from .pilot import dispatch
+            elif group == "reference":
+                from .references import dispatch
+
+                params.setdefault("run", "@library")
+            elif group == "preset":
+                from .presets import dispatch
+            elif group == "collection":
+                from .collections import dispatch
+            elif group == "revision":
+                from .revisions import dispatch
+            elif group == "delivery":
+                from .delivery_tools import dispatch
+
+                params["id"] = params.pop("run", None)
+            else:
+                from .connections import dispatch
+            try:
+                return dispatch(home, dict(params, action=verb))
+            except Halt as exc:
+                raise ActionConflict("请先检查当前项目状态") from exc
+        if group == "purge":
+            from .purge import Purge
+
+            if self._purge is None:
+                self._purge = Purge(home, background=False)
+            return self._purge.dispatch(dict(params, action=verb))
+        if operation == "settings.show":
+            return preferences.load(home)
+        if operation == "settings.save":
+            return preferences.save(home, params)
+        if operation == "project.list":
+            return monitor_data.list_runs(home)
+        if operation == "project.inspect":
+            from .commission import inspect_directory
+
+            return inspect_directory(params)
+        if operation == "project.create":
+            from .commission import create
+
+            start = params.pop("start", False)
+            if type(start) is not bool or "edit" in params:
+                raise RunError("请使用明确的启动选项。修改委托请使用 revision")
+            thread = params.pop("thread", None)
+            return create(home, params, start=start, thread=thread)
+        run = params.pop("run", None)
+        if group == "project" and verb in ("edit", "update", "quota", "doctor"):
+            return project_operation(home, run, verb, params)
+        if operation == "project.control":
+            params["action"] = params.pop("request")
+            return control(home, run, params)
+        folder, state, owned = project_owner(home, run)
+        if not owned:
+            raise RunError("仅项目所有者可操作")
+        if operation == "project.events":
+            return monitor_data.earlier_events(home, run, params["before"])
+        if operation == "project.index":
+            return monitor_data.claim_index(home, run)
+        if operation == "project.activity":
+            return monitor_data.owner_activity(home, run)
+        if state in UNPREPARED and operation in ("project.summary", "project.export"):
+            raise RunError("工程尚未准备就绪")
+        if operation == "project.snapshot":
+            return monitor_data.snapshot(home, run, interactive=True, **params)
+        if operation == "project.template":
+            from .commission import template
+
+            return template(home, run)
+        if operation == "project.summary":
+            return monitor_report.summary(home, run)
+        if operation == "project.export":
+            return monitor_report.export(home, run, params.get("kind", "project"))
+        if operation == "project.graph":
+            from .graph import graph
+
+            return graph(monitor_data.snapshot(home, run), **params)
+        if operation in ("project.models", "project.mode", "project.budget"):
+            validate_settings(verb, params)
+            if editable_folder(home, run) is None:
+                raise ActionDenied("当前项目不可修改设置")
+            if verb == "budget":
+                return save_budget(home, folder, run, params)
+            return save_settings(home, folder, run, verb, params)
+        if group == "library":
+            from .monitor_library import Library
+
+            if self._library is None:
+                self._library = Library(home)
+            if verb == "list":
+                return self._library.read(run)
+            if verb == "read":
+                return self._library.read(run, params["id"])
+            if verb == "accepted":
+                return accepted_proof(home, run, params["goal"])
+            if verb == "source":
+                return self._library.goal(run, params["goal"])
+            if verb == "definitions":
+                return monitor_data.definitions(home, run, params["goal"])
+        raise RunError("未知的工作区操作")
+
+    def wait(self, operation, result, *, interval=0.25, timeout=None, **params):
+        """Poll an existing receipt. Timing out never resubmits or cancels work."""
+        import time
+
+        begin = time.monotonic()
+        run = params.get("run", "")
+        if operation in ("pilot.send", "pilot.organize", "pilot.read"):
+            query, args = "pilot.read", dict(thread=result["thread"]["id"], run=run)
+
+            def active():
+                return result["status"] not in ("error", "idle")
+        elif operation in ("preset.audit", "preset.audit_status"):
+            query, args = "preset.audit_status", dict(id=params["id"], version=params["version"])
+
+            def active():
+                return result["state"] == "running"
+        elif operation in ("reference.batch", "reference.batch_retry", "reference.batch_status"):
+            query, args = "reference.batch_status", dict(job=result["job"], run=run or "@library")
+
+            def active():
+                return result["state"] == "running"
+        else:
+            raise RunError("此操作不支持等待")
+        while active():
+            if timeout is not None and time.monotonic() - begin >= timeout:
+                raise RunError("等待超时，任务仍可查询")
+            time.sleep(max(0.05, interval))
+            result = self.call(query, **args)
+        return result

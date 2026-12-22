@@ -11,11 +11,11 @@
 - **Decide when to intervene.** Confirm the task and let the agents work, or ask them to prioritize a bottleneck, supply a reference or change the budget. [Tenon Panel](https://github.com/Shealizon/Tenon-Panel) lets you follow each decision from the conversation to the proof graph and Lean source.
 - **Use your own agent.** The [CLI](docs/CLI.md) and [Python API](docs/API.md) let your agent create a project, inspect the proof graph and retrieve verified Lean files.
 
-To get started with Codex or another agent that can run local commands, send it this request.
+**Start with an agent.** Send this to Codex or another agent with local terminal access.
 
-> Install skills/tenon from https://github.com/Shealizon/Tenon-Skill. Check my setup and run the local Lean demo without calling a model. Ask me before installing the panel.
+> Use [Tenon Skill](https://github.com/Shealizon/Tenon-Skill) to install Tenon and open my local workspace. Check Lean with a small example before using a model.
 
-[Tenon Skill](https://github.com/Shealizon/Tenon-Skill) handles the setup. You can add the panel while a proof is running.
+For a terminal or a Mac, see [Quick setup](#quick-setup). To try the proof graph right away, [open the Kakeya replay](https://shealizon.github.io/Tenon-Panel/examples/kakeya/?opening=home&play=1&lang=en).
 
 ## Performance and resource usage
 
@@ -77,7 +77,15 @@ In a separate four-workspace test, changing when the root proof started raised f
 
 ## Quick setup
 
-On macOS or Linux, install Git, Python 3.9+ and [Elan](https://github.com/leanprover/elan). Run the following commands in a terminal. Keep this terminal open for the examples.
+**With the panel.** On a Mac with Apple silicon, open **Tenon.app** in the desktop bundle. On macOS or Linux, you can run the two local wheels with [uv](https://docs.astral.sh/uv/getting-started/installation/). Run this in the extracted **0.22.0** directory.
+
+```sh
+uvx --offline --no-index --find-links ./wheels tenon-panel@0.22.0
+```
+
+The setup page checks Lean, lets you choose a model and saves defaults for new projects. [Tenon Panel](https://github.com/Shealizon/Tenon-Panel#installation) covers installation with uv and Homebrew. If both packages are installed in the same environment, run `tenon` to open the workspace. Run `tenon desktop --status` to retrieve its address.
+
+**Core only.** For the example scripts below, use this source checkout on macOS or Linux. You need Git, Python 3.9+ and [Elan](https://github.com/leanprover/elan). Keep the virtual environment active while you work through the examples.
 
 ```sh
 git clone https://github.com/Shealizon/Tenon.git
@@ -88,6 +96,10 @@ python -m pip install .
 elan toolchain install leanprover/lean4:v4.35.0
 tenon --help
 ```
+
+### Headless workspace
+
+The core installation includes `tenon pilot` for chat, `tenon project` for commissions and run control, `tenon reference` for papers and `tenon preset` for Lean environments and audits. Use `graph`, `library` and `export` for dependency queries, source inspection and delivery. Tenon owns background work. You can close Panel and reconnect through the same data directory. See the [CLI](docs/CLI.md#独立工作区) and [Python Workspace](docs/API.md#本机工作区与角色会话) guides.
 
 ## Run a local example
 
@@ -110,7 +122,7 @@ The final summary should show `2/2`. Tenon checked both declarations and verifie
 
 ## Let the agents prove it
 
-This time, give Tenon only the problem. Use a signed-in Codex CLI or set a default API connection in [Tenon Panel](https://github.com/Shealizon/Tenon-Panel#model-setup).
+This time, give Tenon only the problem. Use a signed-in Codex CLI or set a default API connection with `tenon connection` or in [Tenon Panel](https://github.com/Shealizon/Tenon-Panel#model-setup).
 
 **1. Save the question.** Create `problem.txt` in the `Tenon` directory and save this one line.
 
@@ -136,7 +148,7 @@ tenon delivery show --run "$id" --json
 
 **4. Read the result.** Look for `"accepted": true` in the delivery record. If the run paused, `tenon status --run "$id"` shows why. To find the ID again later, run `tenon list`.
 
-In [Tenon Panel 0.21.0](https://github.com/Shealizon/Tenon-Panel#check-the-results), open **Delivery → Axiom audit** to inspect the transitive axioms behind each result and export a JSON report. Lean verification is independent of the Owner’s delivery note.
+In [Tenon Panel 0.22.0](https://github.com/Shealizon/Tenon-Panel#check-the-results), open **Delivery → Axiom audit** to inspect the transitive axioms behind each result and export a JSON report. Lean verification is independent of the Owner’s delivery note.
 
 | Next step | Command |
 | --- | --- |

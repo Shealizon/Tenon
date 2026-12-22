@@ -13,9 +13,9 @@ from pathlib import Path
 import re
 from zipfile import ZIP_DEFLATED, ZipFile
 
+from .graph import verdict
 from .monitor_data import (
     _conditional_results,
-    _current_premises,
     _json,
     _matches_commission,
     _origin,
@@ -198,19 +198,8 @@ def _counts(root, goals, targets, items, held, integrity):
             continue
         if goal.get("kind") == "definition":
             counts["definitions"] += 1
-        elif integrity:
-            counts["pending"] += 1
-        elif results.get(key) == "refuted" or (
-            targets.get(key + "-refutation", {}).get("refutes") == key
-            and goals.get(key + "-refutation", {}).get("proof")
-        ):
-            counts["refuted"] += 1
-        elif goal.get("proof") and results.get(key, "proved") == "proved":
-            counts["proved"] += 1
-        elif key in held and _current_premises(key, held[key]["conditional"], goals, targets):
-            counts["conditional"] += 1
         else:
-            counts["pending"] += 1
+            counts[verdict(key, goals, targets, results.get(key), held, integrity)] += 1
     return {key: counts[key] for key in ("proved", "conditional", "refuted", "pending", "definitions")}
 
 
@@ -408,7 +397,7 @@ def _inspect(home, run_id, *, evidence_only=False, document=False):
                 result["toolchain"] = _visible(toolchain.decode("utf8", "replace").strip(), 100)
         branches = {}
         todo = [item["goal"] for item in items]
-        root_ids = set(todo)
+        root_ids = {i["goal"]: i.get("status") for i in items}
         for key in todo:
             if key in branches or key not in goals:
                 continue
@@ -416,14 +405,11 @@ def _inspect(home, run_id, *, evidence_only=False, document=False):
             target = meta.get("targets", {}).get(key, {})
             children = [child for child in goal.get("children", []) if child in goals]
             todo.extend(children)
-            status = "review" if integrity else ("proved" if goal.get("proof") else "pending")
-            if (
-                key in held
-                and not goal.get("proof")
-                and not integrity
-                and _current_premises(key, held[key]["conditional"], goals, meta.get("targets", {}))
-            ):
-                status = "conditional"
+            status = (
+                "review"
+                if integrity
+                else verdict(key, goals, meta.get("targets", {}), root_ids.get(key), held, integrity)
+            )
             # Extract formal statements only from the checked source bytes,
             # never from a draft or a declaration supplied by the model.
             signature = None

@@ -16,6 +16,7 @@ from tenon_runtime.commission import create, inspect_directory, template
 from tenon_runtime.proof import ProofProject
 from tenon_runtime.monitor_data import list_runs, snapshot
 from tenon_runtime.recovery import inspect_run
+from tenon_runtime.runtime import launch, supervise
 from tenon_runtime.source import source_lookup
 from tenon_runtime.state import Journal, RunError, run_ids
 
@@ -31,7 +32,7 @@ class CommissionTests(unittest.TestCase):
         self.root = Path(temp.name).resolve()
         self.home = self.root / "home"
         reject = patch(
-            "tenon_runtime.cli.launch", side_effect=AssertionError("Creation must not launch an agent")
+            "tenon_runtime.runtime.launch", side_effect=AssertionError("Creation must not launch an agent")
         )
         reject.start()
         self.addCleanup(reject.stop)
@@ -241,14 +242,12 @@ class CommissionTests(unittest.TestCase):
         source = self.root / "source"
         small_workspace(source, "Main")
         before = set(source.iterdir())
-        pending = []
         with self.assertRaisesRegex(RunError, "背景工程以外"):
             create(
                 self.home,
                 dict(problem="test", environment=str(source), location=str(source)),
-                pending=pending,
+                start=True,
             )
-        self.assertFalse(pending)
         self.assertEqual(set(source.iterdir()), before)
 
     def test_custom_location_remains_visible_and_restorable_but_cannot_be_redirected(self):
@@ -307,6 +306,93 @@ class CommissionTests(unittest.TestCase):
             with self.assertRaises(RunError):
                 create(self.home, {"problem": "x", **fields})
         self.assertEqual(run_ids(self.home), [first["id"]])
+
+    def test_retry_needs_an_owned_receipt_and_never_reuses_a_restored_copy(self):
+        form = dict(problem="one", system_env="basic", request_id="Z" * 32)
+        journal = self.prepare(**form)
+        with journal.lock():
+            key = checkpoint(journal)["checkpoint"]
+        clone = restore(self.home, journal.id, key)["id"]
+        with patch("tenon_runtime.commission.run_ids", return_value=[clone, journal.id]):
+            self.assertEqual(create(self.home, form)["id"], journal.id)
+        with patch("tenon_runtime.monitor_data._local_owner", return_value=False):
+            with self.assertRaisesRegex(RunError, "所有者"):
+                create(self.home, form)
+        with journal.connect() as db:
+            db.execute("BEGIN EXCLUSIVE")
+            with self.assertRaisesRegex(RunError, "稍后重试"):
+                create(self.home, form)
+        self.assertEqual(set(run_ids(self.home)), {journal.id, clone})
+
+    def test_handoff_respects_intervening_pause_or_commission_edit(self):
+        from tenon_runtime import project_actions
+
+        with patch.object(project_actions, "_execute_action") as resume:
+            journal = self.prepare(problem="one", system_env="basic")
+            journal.control("pause")
+            project_actions._finish_submission(journal)
+            other = self.prepare(problem="two", system_env="basic")
+            self.prepare(edit=other.id, problem="new", system_env="basic")
+            project_actions._finish_submission(other)
+            resume.assert_not_called()
+
+    def test_confirmation_survives_client_exit_and_duplicate_request(self):
+        import subprocess
+        import sys
+        import time
+
+        form = dict(problem="one", system_env="basic", request_id="C" * 32, budget=dict(max_turns=1))
+        env = dict(
+            os.environ,
+            TENON_HOME=str(self.home),
+            CODEX_HOME=str(self.root / "empty"),
+            TENON_CODEX=shutil.which("false"),
+        )
+        cmd = [
+            sys.executable,
+            "-c",
+            "from tenon_runtime.commission import create; import json,sys; "
+            "print(json.dumps(create(None, json.loads(sys.argv[1]), start=True)))",
+            json.dumps(form),
+        ]
+        key = json.loads(subprocess.check_output(cmd, env=env, timeout=10))["id"]
+        stage = Journal.select(self.home, key)
+        self.assertEqual(create(self.home, form, start=True), {"id": key})
+        with self.assertRaisesRegex(RunError, "提交内容已更改"):
+            create(self.home, form)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if not stage.owned() and stage.info()["state"] not in ("preparing", "paused"):
+                break
+            time.sleep(0.1)
+        events = [e["kind"] for e in stage.events()]
+        self.assertEqual(events.count("prepared"), 1)
+        self.assertEqual(events.count("start"), 1)
+        self.assertFalse(stage.owned())
+        self.assertEqual(run_ids(self.home), [key])
+
+    def test_manual_binding_and_action_guards(self):
+        from tenon_runtime import pilot, workspace
+
+        form = dict(problem="one", system_env="basic", request_id="D" * 32)
+        with self.assertRaises(RunError):
+            create(self.home, form, thread="missing")
+        self.assertEqual(run_ids(self.home), [])
+        with pilot._store(self.home) as db:
+            thread = pilot._thread(db, "", "", create=True)["id"]
+        result = create(self.home, form, thread=thread)
+        self.assertEqual(create(self.home, form, thread=thread), result)
+        key = result["id"]
+        view = pilot.dispatch(self.home, dict(action="read", run=key, thread=thread))
+        self.assertEqual(view["thread"]["run"], key)
+        with self.assertRaises(workspace.ActionConflict):
+            workspace.control(self.home, key, dict(action="stop", expected_state="running"))
+        with self.assertRaises(workspace.InvalidAction):
+            workspace.control(self.home, key, dict(action="resume", actor="owner"))
+        with patch.dict(os.environ, TENON_TOKEN_FILE="untrusted"), self.assertRaises(workspace.ActionDenied):
+            workspace.control(self.home, key, dict(action="stop"))
+        self.assertTrue(workspace.control(self.home, key, dict(action="stop"))["ok"])
+        self.assertEqual(Journal.select(self.home, key).info()["state"], "stopped")
 
     def test_edit_replaces_only_unstarted_input_and_preserves_metadata(self):
         db = self.prepare(problem="old", budget=dict(min_remaining_percent=15))
@@ -379,8 +465,6 @@ class CommissionTests(unittest.TestCase):
                 create(self.home, dict(problem="another", reuse=db.id))
 
     def test_supervisor_handoff_keeps_external_workspace_and_shared_home(self):
-        from tenon_runtime.runtime import launch, supervise
-
         parent = self.root / "custom"
         parent.mkdir()
         journal = self.prepare(problem="test", location=str(parent))

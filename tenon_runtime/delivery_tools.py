@@ -7,7 +7,7 @@ from tenon import kernel_gate
 from . import monitor_library as library
 from .monitor_data import _file, _json, _local_owner, _matches_commission, _read
 from .monitor_report import _layout, _manifest
-from .project_actions import _PanelJournal, _action_locks
+from .project_actions import ProjectJournal, _action_locks
 from .state import RunError, attributed
 
 STALE = "核验记录与当前工程不一致，请先复核工程。"
@@ -185,7 +185,7 @@ def retry_note(home, run, fingerprint):
     with _read(home, run) as (folder, db, _):
         if not _local_owner(folder, db):
             raise RunError("仅本机项目所有者可操作")
-    journal = _PanelJournal(folder, home=home)
+    journal = ProjectJournal(folder, home=home)
     with journal.lock():
         actor = Roles(journal).authenticate()
         _, config, report, _, _ = _project(home, run)

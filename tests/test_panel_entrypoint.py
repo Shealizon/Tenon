@@ -60,3 +60,20 @@ class PanelEntrypointTests(TestCase):
         self.assertTrue(args.interactive)
         self.assertTrue(args.json)
         self.assertEqual(args.port, 4567)
+
+    @patch("importlib.metadata.distribution")
+    def test_bare_tenon_and_desktop(self, distribution):
+        desktop = Mock(return_value=0)
+        distribution.return_value.entry_points = [
+            SimpleNamespace(name="desktop", group="tenon.commands", load=Mock(return_value=desktop))
+        ]
+        with patch.dict(os.environ):
+            os.environ.pop("TENON_TOKEN_FILE", None)
+            self.assertEqual(main([]), 0)
+            desktop.assert_called_once_with([])
+            self.assertEqual(main(["desktop", "--status", "--json"]), 0)
+            desktop.assert_called_with(["--status", "--json"])
+            os.environ["TENON_TOKEN_FILE"] = "delegated"
+            with redirect_stderr(StringIO()):
+                self.assertEqual(main([]), 2)
+            self.assertEqual(desktop.call_count, 2)

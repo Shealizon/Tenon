@@ -9,6 +9,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from tests.local_workers import spawn
+
 from tenon_runtime import api_client, connections, pilot, pilot_drafts, pilot_web, presets, reference_enrich
 from tenon_runtime.codex import CodexError, DEFAULT_MODEL
 from tenon_runtime.state import RunError
@@ -19,6 +21,9 @@ ROUTE = "api:0123456789abcdef:deepseek-flash"
 
 class GatewayTests(unittest.TestCase):
     def setUp(self):
+        mock_worker = patch.object(pilot, "spawn", spawn)
+        mock_worker.start()
+        self.addCleanup(mock_worker.stop)
         root = TemporaryDirectory()
         self.addCleanup(root.cleanup)
         self.home = Path(root.name).resolve()
@@ -38,7 +43,7 @@ class GatewayTests(unittest.TestCase):
         self.configure()
         for mock in (
             patch.object(connections, "client", self.client),
-            patch("tenon_runtime.cli.codex_path", side_effect=AssertionError("unexpected Codex")),
+            patch("tenon_runtime.startup.codex_path", side_effect=AssertionError("unexpected Codex")),
             patch("tenon_runtime.budget._query_quota", side_effect=AssertionError("unexpected quota")),
         ):
             mock.start()

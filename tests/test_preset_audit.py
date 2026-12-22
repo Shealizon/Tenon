@@ -10,6 +10,8 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
+from tests.local_workers import spawn
+
 from tenon_runtime import presets, preset_audit as audit
 from tenon_runtime.state import RunError
 
@@ -105,6 +107,7 @@ class AuditTest(unittest.TestCase):
         with self.assertRaisesRegex(RunError, "普通源码"):
             self.pin()
 
+    @patch.object(audit, "spawn", spawn)
     def test_no_isolation_or_no_toolchain_never_executes_source(self):
         with patch.object(audit.subprocess, "Popen", side_effect=AssertionError):
             pin = self.pin(**upload("Source.lean", b"import Mathlib\ntheorem hole : True := by sorry\n"))
@@ -130,7 +133,7 @@ class AuditTest(unittest.TestCase):
             result = self.check(pin, mode="target", target=ambiguous)
             self.assertEqual(result["state"], "failed")
             self.assertIn("歧义", result["message"])
-        with patch.object(audit.sys, "platform", "unsupported"):
+        with patch.object(audit.sys, "platform", "unsupported"), patch.object(audit, "spawn", spawn):
             self.assertFalse(self.check(pin, mode="target", target="Main#")["errors"])
         report = dict(rows=[], errors=[])
         row = dict(module="Main", skip=False, localSorry=False, axioms=["propext"], refs=[])

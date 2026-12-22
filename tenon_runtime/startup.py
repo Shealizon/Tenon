@@ -1,0 +1,225 @@
+"""Shared startup options and preparation for both delegated and explicit Lean runs."""
+
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import shutil
+from typing import Optional
+
+from . import budget, connections, slots
+from .codex import DEFAULT_MODEL
+from .proof import NoWorkspace, ProofProject
+from .protocol import DEFAULT_TOOLCHAIN, MATHLIB_REVISION, basic_workspace, mathlib_environment, new_input
+from .report import save_review
+from .scheduling import DEFAULT_MODE
+from .scope import document
+from .state import Journal, RunError, home_path
+
+
+@dataclass
+class StartOptions:
+    """The same defaults apply to CLI arguments, commissions and examples."""
+
+    home: Optional[Path] = None
+    run: Optional[str] = None
+    paper: Optional[Path] = None
+    plan: Optional[Path] = None
+    case: Optional[Path] = None
+    workspace: Optional[list] = None
+    environment: Optional[Path] = None
+    system_env: Optional[str] = None
+    owner: Optional[str] = None
+    goal: Optional[str] = None
+    problem: Optional[str] = None
+    toolchain: Optional[str] = None
+    codex: Optional[str] = None
+    model: Optional[str] = None
+    paused: bool = False
+    max_turns: int = 60
+    max_agents: int = 4
+    lean_slots: int = 0
+    strategy: str = "auto"
+    mode: str = DEFAULT_MODE
+    attempts: int = 3
+    timeout: int = 300
+    lean_timeout: int = 1200
+
+
+APP_CODEX = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+STRATEGIES = ("auto", "solo", "grouped", "hierarchical")
+
+
+def codex_path(value):
+    path = value or os.environ.get("TENON_CODEX")
+    resolved = shutil.which(path) if path else shutil.which("codex") or shutil.which(APP_CODEX)
+    if not resolved:
+        raise RunError("找不到 Codex CLI，请指定 --codex 路径")
+    return str(Path(resolved).absolute())
+
+
+def _limits(args):
+    return {key: vars(args)[key] for key in budget.FIELDS if key in vars(args)}
+
+
+def start(args, *, title="", uploads=(), journal=None, intake=None, progress=None):
+    home = home_path(args.home)
+    if not args.model:
+        defaults = connections.defaults(home)
+        args.model = defaults["model"]
+        intake = dict(intake or {}, **connections.for_project(defaults))
+    overrides = (intake or {}).get("role_models", {})
+    connections.domains(home, args.model, overrides)
+    limits = budget.validate(_limits(args))
+    slots.validate_slots("max_agents", args.max_agents)
+    lean_slots = slots.validate_slots("lean_slots", getattr(args, "lean_slots", 0))
+    if args.run:
+        raise RunError("每次 start 都创建新的运行 ID，续跑请用 resume")
+    if args.problem and (args.plan or args.case):
+        raise RunError("--problem 只适用于新问题或 --paper")
+    if args.workspace and not args.plan:
+        raise RunError("--workspace 需配合 --plan")
+    if not (args.plan or args.case or args.paper or (args.problem or "").strip()):
+        raise RunError("请选择 --case、--plan、--paper 或 --problem")
+    fresh = not (args.plan or args.case)
+    toolchain = args.toolchain or DEFAULT_TOOLCHAIN
+    system = getattr(args, "system_env", None)
+    if system and (not fresh or args.environment or toolchain != DEFAULT_TOOLCHAIN):
+        raise RunError("系统预设限新问题或论文使用，不可叠加自定义环境或其他工具链")
+    auto_environment = fresh and not args.environment and system != "basic"
+    startup = None
+    if system == "mathlib":
+        from .mathlib_warm import Startup
+
+        startup = Startup(home_path(args.home), progress)
+    if auto_environment:
+        revision = MATHLIB_REVISION if system == "mathlib" else None
+        args.environment = mathlib_environment(
+            home_path(args.home), toolchain, args.problem, revision=revision
+        )
+    if args.environment:
+        if not fresh:
+            raise RunError("--environment 只适用于 --problem 或 --paper")
+        args.environment = args.environment.expanduser().resolve(strict=True)
+        version = args.environment / "lean-toolchain"
+        if version.is_file() and args.toolchain and version.read_text().strip() != args.toolchain:
+            raise RunError("--toolchain 与背景工程的 lean-toolchain 不符")
+    owner = args.owner or ("llm" if fresh else "human")
+    if not shutil.which("lake"):
+        raise RunError("找不到 Lake，请确认 PATH")
+    try:
+        executable = (
+            "codex"
+            if not args.codex and connections.api_only(args.model, overrides)
+            else codex_path(args.codex)
+        )
+    except RunError:
+        if not args.paused or args.codex or os.environ.get("TENON_CODEX"):
+            raise
+        executable = "codex"
+    journal = journal or Journal.new(home_path(args.home))
+    try:
+        source = args.case or args.plan
+        if source is None:
+            source = new_input(
+                journal.path / "input",
+                args.problem,
+                args.paper,
+                args.goal,
+                toolchain,
+                inventory=owner == "llm",
+                environment=args.environment,
+            )
+        if args.case and not source.is_dir() or not args.case and not source.is_file():
+            raise RunError("请检查输入目录或计划文件的路径")
+        try:
+            project = ProofProject.prepare(
+                source,
+                journal.project,
+                goal=args.goal,
+                workspaces=args.workspace,
+                environment=args.environment,
+                claim_environment=startup.claim if startup else None,
+                timeout=args.lean_timeout,
+            )
+        except ValueError as exc:
+            if auto_environment and args.environment:
+                raise RunError(
+                    "本机 Mathlib 依赖与锁定版本不一致，请在 Lean 环境中选择完整的 Mathlib 工程"
+                ) from exc
+            raise
+        except NoWorkspace:
+            if not args.plan or args.workspace:
+                raise
+            folder = journal.path / "input"
+            folder.mkdir()
+            basic_workspace(folder, toolchain)
+            shutil.copyfile(source, folder / "plan.json")
+            project = ProofProject.prepare(
+                folder / "plan.json",
+                journal.project,
+                goal=args.goal,
+                workspaces=["main"],
+                timeout=args.lean_timeout,
+            )
+        config = {k: getattr(args, k) for k in ("max_agents", "attempts", "timeout", "lean_timeout", "model")}
+        config["lean_slots"] = lean_slots
+        config.update(limits)
+        config["strategy"] = getattr(args, "strategy", "auto")
+        config["mode"] = getattr(args, "mode", DEFAULT_MODE)
+        config["evaluate_on_completion"] = getattr(args, "evaluate_on_completion", False)
+        if getattr(args, "prover_effort", None):
+            if args.model != DEFAULT_MODEL:
+                raise RunError("--prover-effort 仅适用于 Astra")
+            config["prover_effort"] = args.prover_effort
+        if args.environment:
+            config["environment"] = str(args.environment)
+            version = project._workspace(project.environment) / "lean-toolchain"
+            if not version.exists():
+                version.write_text(toolchain + "\n")
+        if system:
+            config.update(system_env=system, system_toolchain=toolchain)
+            if system == "mathlib":
+                config["mathlib_revision"] = MATHLIB_REVISION
+                config["mathlib_startup"] = startup.finish(project)
+        config.update(
+            model_gateway=1,
+            management="layered",
+            context_scope="branch",
+            codex=executable,
+            plan=str(project.plan.relative_to(project.root)),
+            owner=owner,
+            inventory=fresh and owner == "llm",
+            request=args.problem or "",
+            fixed=list(project.targets),
+            document=document(journal),
+            input=next(k for k in ("case", "plan", "paper", "problem") if getattr(args, k)),
+        )
+        origin = args.paper or source
+        if title:
+            config["title"] = title
+        if uploads:
+            # Keep user documents out of every Lake root, including when a
+            # submitted document happens to be called lakefile.lean.
+            folder = journal.path / "input" / ".uploads"
+            folder.mkdir(mode=0o700)
+            for path in uploads:
+                shutil.copyfile(path, folder / path.name)
+            config["files"] = [path.name for path in uploads]
+            origin = folder / uploads[0].name if len(uploads) == 1 else journal.path / "input/paper.tex"
+        if intake:
+            config.update(intake)
+        if progress:
+            progress("project")
+        journal.init(project, origin.resolve(), config)
+        journal.frontier(project.next())
+        if args.paused:
+            save_review(journal)
+        else:
+            from .runtime import launch
+
+            launch(journal)
+        return journal
+    except BaseException:
+        if not journal.database.exists():
+            shutil.rmtree(journal.path, ignore_errors=True)
+        raise

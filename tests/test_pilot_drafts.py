@@ -1,11 +1,14 @@
 """Pilot draft revisions, immutable documents and single-commit intake."""
 
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 import unittest
 from unittest.mock import patch
+
+from tests.local_workers import spawn
 
 from tenon_runtime import pilot, pilot_drafts as drafts
 from tenon_runtime.codex import Codex
@@ -13,6 +16,21 @@ from tenon_runtime.state import RunError
 
 
 class DraftTests(unittest.TestCase):
+    def defer_start(self):
+        """Keep the same descriptor and immutable request across the simulated handoff."""
+        self.work = []
+
+        def hold(entry, payload, *, pass_fds):
+            (fd,) = pass_fds
+            self.assertEqual(fd, payload["fd"])
+            request = json.loads(json.dumps(payload))
+            request["fd"] = os.dup(fd)
+            self.work.append(lambda: entry(request))
+
+        worker = patch("tenon_runtime.commission.background.spawn", side_effect=hold)
+        self.addCleanup(worker.stop)
+        worker.start()
+
     def test_confirmation_publishes_the_input_before_launch(self):
         from tenon_runtime import project_actions, monitor_data, commission
 
@@ -20,12 +38,12 @@ class DraftTests(unittest.TestCase):
         self.action.update(max_agents=8, lean_slots=3)
         card = self.propose(files=[file])
         request = dict(action="confirm_draft", thread=self.thread, start=True, proposal=card["proposal"])
-        work = []
-        result = pilot.dispatch(self.home, request, pending_intake=work, language="en")
+        self.defer_start()
+        result = pilot.dispatch(self.home, request, language="en")
         key = result["id"]
         self.assertTrue(result["preparing"])
-        self.assertEqual(pilot.dispatch(self.home, request, pending_intake=work), dict(id=key, applied=True))
-        self.assertEqual(len(work), 1)
+        self.assertEqual(pilot.dispatch(self.home, request), dict(id=key, applied=True))
+        self.assertEqual(len(self.work), 1)
         first = monitor_data.snapshot(self.home, key, interactive=True)
         self.assertEqual((first["max_agents"], first["lean_slots"]), (8, 3))
         self.assertEqual(first["state"], "preparing")
@@ -46,7 +64,7 @@ class DraftTests(unittest.TestCase):
             state.set_mode(db, db.execute("SELECT * FROM run").fetchone(), "fast", channel="cli")
         (stage.path / ".submitted" / file["name"]).write_text("unexpected edit")
         with patch.object(project_actions, "_execute_action") as resume:
-            project_actions._finish_submission(work.pop())
+            self.work.pop()()
             resume.assert_called_once()
         ready = monitor_data.snapshot(self.home, key, interactive=True)
         self.assertEqual((ready["max_agents"], ready["lean_slots"]), (8, 3))
@@ -64,15 +82,15 @@ class DraftTests(unittest.TestCase):
         from tenon_runtime import monitor_data, commission
         from tenon_runtime.state import Journal
 
-        work = []
         data = dict(problem="原题", system_env="basic", request_id="request_123456789")
-        key = commission.create(self.home, data, pending=work)["id"]
-        work.pop()(abort=True)
+        with patch("tenon_runtime.commission.background.spawn", side_effect=OSError):
+            key = commission.create(self.home, data, start=True)["id"]
         self.assertFalse(Journal.select(self.home, key).owned())
         self.assertEqual(monitor_data.snapshot(self.home, key)["state"], "setup_failed")
         self.assertEqual(commission.template(self.home, key)["problem"], "原题")
-        self.assertEqual(commission.create(self.home, data, pending=work)["id"], key)
-        self.assertFalse(work)
+        with patch("tenon_runtime.commission.background.spawn") as launch:
+            self.assertEqual(commission.create(self.home, data, start=True)["id"], key)
+            launch.assert_not_called()
 
     def test_cancellation_or_failed_preflight_never_launches(self):
         from tenon_runtime import project_actions, monitor_data, commission
@@ -81,13 +99,13 @@ class DraftTests(unittest.TestCase):
         file = dict(name="original.tex", content="题面")
         data = dict(problem="试验", system_env="basic", files=[file])
         with patch.object(project_actions, "_execute_action") as resume:
+            self.defer_start()
             for cancel in (False, True):
-                work = []
-                key = commission.create(self.home, data, pending=work)["id"]
+                key = commission.create(self.home, data, start=True)["id"]
                 if cancel:
                     Journal.select(self.home, key).control("stop")
                 with patch.object(commission, "start", side_effect=RunError("导入失败")):
-                    project_actions._finish_submission(work.pop())
+                    self.work.pop()()
                 snap = monitor_data.snapshot(self.home, key, interactive=True)
                 self.assertEqual(snap["state"], "stopped" if cancel else "setup_failed")
                 self.assertNotIn("resume", snap["actions"])
@@ -116,7 +134,8 @@ class DraftTests(unittest.TestCase):
 
     def propose(self, **args):
         with (
-            patch("tenon_runtime.cli.codex_path", return_value="/mock/codex"),
+            patch.object(pilot, "spawn", spawn),
+            patch("tenon_runtime.startup.codex_path", return_value="/mock/codex"),
             patch("tenon_runtime.budget._query_quota", return_value=([{"remaining": 90}], None)),
             patch.object(Codex, "turn", return_value=("session", dict(message="已拟好", action=self.action))),
         ):
@@ -217,7 +236,7 @@ class DraftTests(unittest.TestCase):
 
         data = dict(mode="economy", max_agents=4, strategy="auto", problem="自然数加法", system_env="basic")
         self.assertEqual(drafts.estimate(self.home, data, []), {"count": 0})
-        with patch("tenon_runtime.cli.codex_path", return_value="/mock/codex"):
+        with patch("tenon_runtime.startup.codex_path", return_value="/mock/codex"):
             for i in range(4):
                 run = commission.create(self.home, data)["id"]
                 with monitor_data._read(self.home, run) as (folder, db, row):

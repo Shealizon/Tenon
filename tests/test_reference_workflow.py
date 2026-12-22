@@ -58,7 +58,7 @@ class ReferenceWorkflow(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name).resolve()
         for mock in (
-            patch("tenon_runtime.cli.codex_path", return_value="disabled"),
+            patch("tenon_runtime.startup.codex_path", return_value="disabled"),
             patch.object(pilot, "Codex", side_effect=AssertionError("No real model calls")),
             patch.object(reference_enrich, "schedule", side_effect=AssertionError("Private text")),
         ):

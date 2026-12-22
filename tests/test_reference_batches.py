@@ -26,7 +26,7 @@ class ReferenceBatches(unittest.TestCase):
         self.https = self.mock(
             patch.object(papers, "_PublicHTTPS", side_effect=AssertionError("Unexpected network"))
         )
-        self.mock(patch("tenon_runtime.cli.codex_path", return_value="disabled"))
+        self.mock(patch("tenon_runtime.startup.codex_path", return_value="disabled"))
         reference_import._crossref.cache_clear()
         self.addCleanup(reference_import._crossref.cache_clear)
         self.run_id = self.project()

@@ -2,17 +2,12 @@
 
 from pathlib import Path
 import re
-import sqlite3
 import tempfile
-import threading
 
 from . import reference_import, reference_index, references as refs
 from .protocol import obj, array, enum
 from .state import RunError, encode, now
 
-_lock = threading.Lock()
-_queue = {}
-_active = set()
 _kind = enum(
     "theorem", "lemma", "proposition", "corollary", "definition", "conjecture", "remark", "example", "claim"
 )
@@ -37,44 +32,10 @@ bibliography 只补原文书目条目的键、首行号与准确标题。仅题�
 note 用一句话说明实际补全的内容或仍缺什么。不要给出证明，不写入原文。"""
 
 
-def resolving(folder, key):
-    with _lock:
-        return (folder, key) in _active
-
-
 def schedule(home, folder, key):
-    # Only server-fetched public editions are eligible. A pasted title or local
-    # preprint never becomes a network query via an in-document arXiv stamp.
-    with _lock:
-        job = (folder, key)
-        if job in _active:
-            return
-        idle = not _active
-        _active.add(job)
-        _queue[job] = home
-        if idle:
-            threading.Thread(target=_drain, daemon=True, name="reference-links").start()
+    from .reference_jobs import schedule_links
 
-
-def _drain():
-    while True:
-        with _lock:
-            if not _queue:
-                return
-            job = next(iter(_queue))
-            home = _queue.pop(job)
-        folder, key = job
-        try:
-            with refs._store(folder) as db:
-                doc = refs._detail(db, key)
-            _resolve(home, folder, doc)
-        except (RunError, OSError, sqlite3.Error, ValueError, TypeError, KeyError):
-            pass  # Persisted gaps stay visible and retryable.
-        finally:
-            with _lock:
-                _active.discard(job)
-                if not _active:
-                    return
+    return schedule_links(home, folder, key)
 
 
 def _resolve(home, folder, doc):
@@ -240,6 +201,5 @@ def enrich(home, folder, run, config, doc, *, deep):
                 )
             doc = refs._detail(db, key)
     if doc.get("publicFiles") and doc["refCount"] > doc["linkedCount"]:
-        schedule(home, folder, key)
-        doc["resolving"] = True
+        doc["resolving"] = schedule(home, folder, key)
     return doc

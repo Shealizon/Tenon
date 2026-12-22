@@ -132,6 +132,21 @@ class WorkspaceEvidence:
         return "done", key, ""
 
 
+def premises(items, key):
+    """A nonempty collection adds no extra mathematical step."""
+    todo, seen = list(reversed(items[key].get("children", []))), set()
+    while todo:
+        child = todo.pop()
+        if child in seen:
+            continue
+        seen.add(child)
+        g = items[child]
+        if g.get("kind") == "group" and g.get("children"):
+            todo.extend(reversed(g.get("children", [])))
+        else:
+            yield child
+
+
 class Plan:
     """One root. Ordered, shared prerequisites. Only groups close by aggregation."""
 
@@ -307,18 +322,7 @@ class Plan:
             self.states[key] = self._state(key, g)
 
     def premises(self, key):
-        """A nonempty collection adds no extra mathematical step."""
-        todo, seen = list(reversed(self.items[key].get("children", []))), set()
-        while todo:
-            child = todo.pop()
-            if child in seen:
-                continue
-            seen.add(child)
-            g = self.items[child]
-            if g.get("kind") == "group" and g.get("children"):
-                todo.extend(reversed(g.get("children", [])))
-            else:
-                yield child
+        return premises(self.items, key)
 
     def inputs(self, key):
         for child in self.premises(key):

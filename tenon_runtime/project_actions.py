@@ -11,7 +11,7 @@ from .monitor_data import _can_edit_settings, _journal_locks, _local_owner, _rea
 from .state import LIVE, Journal, RunError, attributed, encode
 
 
-class _PanelJournal(Journal):
+class ProjectJournal(Journal):
     """Serialize short SQLite transactions with local polling, never whole model turns."""
 
     @contextmanager
@@ -158,19 +158,26 @@ def _execute_action(journal, state, data):
     return dict(ok=True)
 
 
-def _finish_submission(prepare):
-    """Keep an accepted start alive across browser navigation and reload."""
-    journal = prepare()
-    if not journal:
-        return
+def _finish_submission(journal):
+    """Run only after successful preparation and rechecking ownership and state."""
     from .codex import CodexError
+    from .commission import editable
     from .mathlib_warm import prewarm
 
     try:
         with _read(journal.home, journal.id) as (folder, db, row):
-            if not _local_owner(folder, db) or row["state"] != "paused":
+            # A pause or replacement can land between the two owner locks.
+            # Replacing a prepared input advances all setting versions.
+            config = json.loads(row["config"])
+            if (
+                folder != journal.path
+                or not _local_owner(folder, db)
+                or row["request"] != "run"
+                or config.get("models_version")
+                or not editable(db, row, config)
+            ):
                 return
-        _execute_action(_PanelJournal(folder, home=journal.home), "paused", {"action": "resume"})
+        _execute_action(ProjectJournal(folder, home=journal.home), "paused", {"action": "resume"})
     except (RunError, CodexError, OSError, sqlite3.Error, KeyError, ValueError, RuntimeError):
         # The paused project can be started manually. Never auto-retry a launch.
         with journal.connect(write=True) as db:

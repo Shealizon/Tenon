@@ -450,7 +450,9 @@ def _project_items(home, run, view):
         status = claims.get(key, "blocked" if goal.get("blocked") else "pending")
         if view["integrity"]:
             status = "review"
-        yield _entry("claim", run, key, label, text, status, name)
+        if not view["integrity"] and goal.get("proof_status") in ("proved", "conditional", "refuted"):
+            status = goal["proof_status"]
+        yield _entry("claim", run, key, label, text, status, name, display_id=goal.get("display_id", ""))
     for block in blocks:
         if not block["goals"] or block["kind"] == "definition":
             yield _entry(
@@ -559,7 +561,7 @@ def search(home, run, query, scope=None, *, view=None, offset=0):
     terms = tuple(dict.fromkeys(phrase.split()))
     ranked = []
     for item in _entries(home, run, scope, query, view):
-        names = tuple(folded(item[k]) for k in ("label", "decl", "key"))
+        names = tuple(folded(item.get(k, "")) for k in ("label", "decl", "key", "display_id"))
         body = folded(item["statement"])
         text = " ".join((*names, body))
         if scope != "mathlib" and not all(t in text for t in terms):

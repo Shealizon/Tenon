@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from cases.prepare import TOOLCHAIN, small_workspace
 from tenon.plan import Plan
-from tenon_runtime import cli, commission, mathlib_warm, presets
+from tenon_runtime import cli, commission, mathlib_warm, presets, startup
 from tenon_runtime.checkpoints import list_checkpoints
 from tenon_runtime.packages import git
 from tenon_runtime.proof import ProofError, ProofProject
@@ -31,7 +31,7 @@ class MathlibIntakeTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name).resolve()
         self.base = mathlib_cache_path(self.home, TOOLCHAIN)
-        launcher = patch("tenon_runtime.cli.launch", side_effect=AssertionError("no model calls"))
+        launcher = patch("tenon_runtime.runtime.launch", side_effect=AssertionError("no model calls"))
         launcher.start()
         self.addCleanup(launcher.stop)
 
@@ -68,7 +68,10 @@ class MathlibIntakeTests(unittest.TestCase):
         return package
 
     def create(self, **data):
-        row = commission.create(self.home, data)
+        with patch.object(mathlib_warm, "prewarm") as refill:
+            row = commission.create(self.home, data)
+        if data.get("system_env") == "mathlib":
+            refill.assert_called_once_with(self.home)
         return Journal.select(self.home, row["id"])
 
     def test_system_environments_are_read_only_and_explicit_basic_wins(self):
@@ -115,7 +118,7 @@ class MathlibIntakeTests(unittest.TestCase):
 
         with self.assertRaises(RunError):
             self.create(problem="research", system_env="mathlib")
-        with patch.object(cli, "MATHLIB_REVISION", revision), patch.object(ProofProject, "_run", run):
+        with patch.object(startup, "MATHLIB_REVISION", revision), patch.object(ProofProject, "_run", run):
             with self.assertRaisesRegex(RunError, "导入失败"):
                 self.create(problem="research", system_env="mathlib")
             self.assertEqual(list(run_ids(self.home)), [])
@@ -212,7 +215,7 @@ class MathlibIntakeTests(unittest.TestCase):
 
         with (
             patch.object(mathlib_warm, "MATHLIB_REVISION", revision),
-            patch.object(cli, "MATHLIB_REVISION", revision),
+            patch.object(startup, "MATHLIB_REVISION", revision),
             patch.object(ProofProject, "_run", run),
         ):
             yield calls
@@ -366,7 +369,7 @@ class MathlibIntakeTests(unittest.TestCase):
     def test_preflight_before_codex_and_journal(self):
         args = cli.parser().parse_args(["start", "--problem", self.request])
         args.run, args.home = None, self.home
-        with patch("tenon_runtime.cli.codex_path", side_effect=AssertionError("too early")):
+        with patch("tenon_runtime.startup.codex_path", side_effect=AssertionError("too early")):
             with self.assertRaisesRegex(RunError, "Mathlib.*--environment"):
                 cli.start(args)
         with self.assertRaisesRegex(RunError, "Mathlib"):

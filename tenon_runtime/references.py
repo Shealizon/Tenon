@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import tempfile
 from uuid import uuid4
 
@@ -79,7 +80,13 @@ def _store(folder):
     path = folder / "references.sqlite3"
     for suffix in ("", "-journal", "-wal", "-shm"):
         f = Path(str(path) + suffix)
-        if f.is_symlink() or f.exists() and (f.stat().st_uid != os.getuid() or f.stat().st_nlink != 1):
+        # The SQLite rollback journal can disappear at any commit, so inspect
+        # its identity once and never follow symlinks.
+        try:
+            info = f.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
             raise RunError("资料索引不可用")
     with closing(sqlite3.connect(path, timeout=12)) as db, db:
         db.row_factory = sqlite3.Row
@@ -105,6 +112,11 @@ def _store(folder):
         db.execute(
             "CREATE TABLE IF NOT EXISTS links (doc TEXT,digest TEXT,line INTEGER,data TEXT,PRIMARY KEY(doc,digest,line))"
         )
+        db.execute("""CREATE TABLE IF NOT EXISTS batches (
+            job TEXT, pos INTEGER, op TEXT, doc TEXT, digest TEXT, payload TEXT, created TEXT,
+            state TEXT DEFAULT 'pending', result TEXT, error TEXT DEFAULT '', pid INTEGER,
+            PRIMARY KEY(job,pos))""")
+        db.execute("CREATE INDEX IF NOT EXISTS active_jobs ON batches(doc,op) WHERE pid IS NOT NULL")
         yield db
 
 
@@ -543,10 +555,9 @@ def _card(db, key, detail=False):
                     entry.update(json.loads(line[2]))
                     break
     if doc.get("publicFiles"):
-        from .reference_enrich import resolving
+        from .reference_jobs import resolving
 
-        folder = Path(db.execute("PRAGMA database_list").fetchone()[2]).parent
-        doc["resolving"] = resolving(folder, key)
+        doc["resolving"] = resolving(db, key)
     doc["parsed"] = any(x["size"] for x in files)
     doc.setdefault("year", "")
     doc.setdefault("doi", "")
@@ -661,8 +672,7 @@ def add_paper(home, folder, paper, source="arxiv", fields=None, *, key=None, rec
     if resolve_links and public and doc["refCount"] > doc["linkedCount"]:
         from .reference_enrich import schedule
 
-        schedule(home, folder, key)
-        doc["resolving"] = True
+        doc["resolving"] = schedule(home, folder, key)
     doc.pop("index")
     doc.pop("linkedCount")
     doc.pop("annotations")
@@ -1017,18 +1027,29 @@ def dispatch(home, data, *, byte_range=None, language=None):
 
     home = home_path(home)
     run = data.get("run")
+    if data.get("action") in ("batch", "batch_status", "batch_retry", "stage"):
+        from .reference_jobs import dispatch as batch
+
+        return batch(home, data, language)
     if run == "@library":
-        from .reference_library import dispatch as library
+        from .reference_library import _area, dispatch as library
 
-        return library(home, data, byte_range=byte_range, language=language)
-    if not run:
-        raise RunError("请先选择项目")
-    folder, row, config = _project(home, run)
-    if data["action"] == "copy":
-        from .reference_library import copy_to
+        folder = _area(home)
+        result = library(home, data, byte_range=byte_range, language=language)
+    else:
+        if not run:
+            raise RunError("请先选择项目")
+        folder, row, config = _project(home, run)
+        if data["action"] == "copy":
+            from .reference_library import copy_to
 
-        return copy_to(home, data, folder, row, config)
-    return _dispatch(home, data, folder, row, config, run, byte_range=byte_range)
+            return copy_to(home, data, folder, row, config)
+        result = _dispatch(home, data, folder, row, config, run, byte_range=byte_range)
+    if data["action"] in ("list", "search", "detail"):
+        from .reference_jobs import progress
+
+        return progress(folder, result)
+    return result
 
 
 def _dispatch(home, data, folder, row, config, run, *, byte_range=None):

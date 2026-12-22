@@ -1,0 +1,141 @@
+"""No Panel, model calls or server required for this round trip."""
+
+import ast
+from contextlib import redirect_stdout, redirect_stderr
+from importlib.metadata import PackageNotFoundError
+import io
+import json
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+import zipfile
+
+from tenon_runtime import Workspace, RunError, cli
+from tenon_runtime.graph import graph, number, verdict
+
+
+class WorkspaceTests(TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        env = patch.dict(os.environ, TENON_CODEX=sys.executable)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("TENON_TOKEN_FILE", None)
+        self.ws = Workspace.open(self.root / "data")
+
+    def invoke(self, *args, data=None, error=False):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        argv = ["--home", str(self.ws.home), "--json", *args]
+        if data is not None:
+            argv.extend(["--input", "-"])
+        with (
+            patch("sys.stdin", io.StringIO(json.dumps(data))),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            rc = cli.main(argv)
+        if error:
+            self.assertNotEqual(rc, 0, stdout.getvalue())
+            return json.loads(stderr.getvalue())["error"]
+        self.assertEqual(rc, 0, stderr.getvalue())
+        return json.loads(stdout.getvalue())
+
+    def test_core_package_has_no_panel_dependency(self):
+        src = Path(cli.__file__).parent
+        for path in src.glob("*.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    self.assertFalse((node.module or "").startswith("tenon_panel"), path)
+                elif isinstance(node, ast.Import):
+                    self.assertFalse(any(a.name.startswith("tenon_panel") for a in node.names), path)
+        with (
+            patch("importlib.metadata.distribution", side_effect=PackageNotFoundError),
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(cli.main([]), 0)
+        self.assertIn("project", out.getvalue())
+
+    def test_workspace_round_trip(self):
+        settings = dict(preset="economy", max_agents=1, lean_slots=1, max_turns=10)
+        self.invoke("settings", "save", data=settings)
+        self.assertEqual(self.ws.call("settings.show")["max_turns"], 10)
+        params = dict(problem="证明 True", system_env="basic", request_id="stable_request_id")
+        run = self.invoke("project", "create", data=params)["id"]
+        self.assertEqual(self.ws.call("project.create", **params)["id"], run)
+        args = ["--run", run]
+        view = self.invoke("project", "snapshot", *args)
+        self.assertEqual((view["state"], view["max_agents"]), ("paused", 1))
+        self.assertEqual(
+            self.ws.call("project.edit", run=run, problem="证明 1 = 1", system_env="basic")["id"], run
+        )
+        self.invoke("project", "update", *args, data={"favorite": True})
+        self.assertTrue(self.invoke("project", "list")[0]["favorite"])
+        current = self.ws.call("project.snapshot", run=run)
+        version = current["budget"]["version"]
+        change = dict(version=version, changes=dict(max_turns=15))
+        self.invoke("project", "budget", *args, data=change)
+        self.invoke("project", "budget", *args, data=change, error=True)
+        self.invoke("project", "budget", *args, data=dict(change, version=True), error=True)
+        self.invoke(
+            "project", "control", *args, data=dict(request="resume", expected_state="completed"), error=True
+        )
+        self.assertEqual(self.ws.call("project.snapshot", run=run)["state"], "paused")
+        root = current["goal"]
+        label = self.invoke("project", "index", *args)["goals"][root]["display_id"]
+        result = self.invoke("graph", *args, "--node", label, "--depth", "0")
+        self.assertEqual(result["nodes"][0]["id"], root)
+        self.assertIn("blocks", self.invoke("library", "list", *args))
+        path = self.root / "report.zip"
+        self.invoke("export", *args, "--format", "report", "--output", str(path))
+        with zipfile.ZipFile(path) as f:
+            self.assertIn("delivery.json", f.namelist())
+        self.invoke("export", *args, "--format", "report", "--output", str(path), error=True)
+        self.invoke(
+            "export", *args, "--format", "project", "--output", str(self.root / "invalid"), error=True
+        )
+        self.assertFalse((self.root / "invalid").exists())
+        self.invoke("delivery", "axioms", *args, error=True)
+
+    def test_owner_operations_reject_delegation(self):
+        for option in ("--actor", "--role", "--token-file"):
+            self.invoke("project", "list", option, "delegated", error=True)
+        with patch.dict(os.environ, TENON_TOKEN_FILE="/no/credentials"):
+            with self.assertRaises(RunError):
+                Workspace.open(self.ws.home)
+            with self.assertRaises(RunError):
+                self.ws.call("project.list")
+            self.invoke("reference", "shelf", error=True)
+
+    def test_wait_validation_precedes_side_effects(self):
+        with patch.object(Workspace, "call") as call:
+            self.invoke("preset", "publish", "--wait", "--token", "ticket", error=True)
+            call.assert_not_called()
+            call.return_value = {"state": "ready"}
+            self.invoke("preset", "audit", "--id", "basic", "--version", "4.35.0", "--wait")
+            call.assert_called_once_with("preset.audit", id="basic", version="4.35.0")
+
+    def test_shared_dag_roles_and_depth(self):
+        goals = {
+            k: dict(children=list(v), kind="claim", statement=k, proof_status="pending")
+            for k, v in dict(a="bc", b="d", c="d", d="e", e="").items()
+        }
+        view = dict(goals=goals, goal="a", id="run", state="paused", integrity=None, jobs=[])
+        number(view)
+
+        def keys(**options):
+            return [g["id"] for g in graph(view, node="L03", **options)["nodes"]]
+
+        self.assertEqual(keys(dependents=True, dependencies=True, depth=1), ["b", "c", "d", "e"])
+        self.assertEqual(keys(dependents=True), ["a", "b", "c", "d"])
+        self.assertEqual(keys(dependents=True, depth=0), ["d"])
+        with self.assertRaises(RunError):
+            keys(depth=-1)
+        self.assertEqual(verdict("a", goals, {}, "refuted", {}, None), "pending")
+        goals["b"]["proof"] = "main#b"
+        self.assertEqual(verdict("b", goals, {}, None, {}, "changed"), "pending")

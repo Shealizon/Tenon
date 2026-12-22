@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -477,7 +478,7 @@ def _probe(home, c, key, paid):
 
 
 def dispatch(home, data, *, observed_codex=None):
-    """Only the local interactive monitor can write this file. Never echo a key."""
+    """Local workspace settings. Never echo a key."""
     home = Path(home)
     action = data.get("action")
     if action == "list":
@@ -620,3 +621,150 @@ def for_project(default, changes=None, *, home=None, efforts=None):
 
 def api_only(model, roles):
     return all(is_api(roles.get(k) or model) for k in ("owner", "manager", "prover", "doctor"))
+
+
+def select_model(home, account, model, *, effort="keep", observed_codex=None):
+    """Change connection without transferring overrides to an unrelated model."""
+    route = next((r for r in account["routes"] if model in r["choices"]), None)
+    if route is None:
+        raise RunError("请先检查可用模型")
+    # Preserve explicit role choices still supported by this account.
+    # A removed role override must not transfer its old effort to a different model.
+    roles = {k: v for k, v in account["roles"].items() if v in route["choices"]}
+    levels = {
+        k: v
+        for k, v in account["efforts"].items()
+        if roles.get(k, model) == account["roles"].get(k, account["saved"])
+        and v in route["levels"].get(roles.get(k, model), [])
+    }
+    if effort not in (None, "keep", "auto") and effort not in route["levels"].get(model, []):
+        raise RunError("模型不支持所选思考强度")
+    if effort != "keep":
+        levels = {k: v for k, v in levels.items() if k in roles}
+        if effort and effort in route["levels"].get(model, []):
+            levels.update({role: effort for role in ROLES if not roles.get(role)})
+    return dispatch(
+        home,
+        dict(
+            action="defaults",
+            version=account["version"],
+            defaults=dict(model=model, roles=roles, efforts=levels),
+        ),
+        observed_codex=observed_codex if route["id"] == "codex" else None,
+    )
+
+
+def display_email(client):
+    """Read one display field only. Older clients may not provide an email."""
+    from .codex import CodexError
+
+    try:
+        result = client._rpc("account/read", dict(refreshToken=False))
+    except (CodexError, OSError, ValueError):
+        return None
+    account = result.get("account") if isinstance(result, dict) else None
+    if not isinstance(account, dict) or account.get("type") != "chatgpt":
+        return None
+    email = account.get("email")
+    if (
+        isinstance(email, str)
+        and email.isprintable()
+        and len(email) <= 254
+        and re.fullmatch(r'[^\s@<>"\\]+@[^\s@<>"\\]+', email)
+    ):
+        return email
+    return None
+
+
+def identity(home, version, tool):
+    from .codex import Codex, CodexError
+
+    if _read(home)["version"] != version:
+        return None
+    try:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            Codex(Path(tmp), executable=tool, timeout=5, home=home) as client,
+        ):
+            client._connect()
+            email = display_email(client)
+    except (OSError, ValueError, subprocess.SubprocessError, CodexError):
+        return None
+    return email if _read(home)["version"] == version else None
+
+
+def discover(home, tool):
+    from . import role_models
+    from .codex import Codex, CodexError, checked_profile, client_environment
+    from .codex_login import _models
+    from .preferences import preferred_model
+
+    # Discovery is read-only. The CLI may have switched subscriptions since
+    # the last installation, so its on-disk cache cannot authorize a choice.
+    data = _read(home)
+    live = None
+    models, levels = [], {}
+    logged = False
+    email = None
+    if tool:
+        try:
+            profile = checked_profile(home, state=data)
+            flags = ["-c", 'cli_auth_credentials_store="file"'] if profile else []
+            logged = (
+                subprocess.run(
+                    [tool, *flags, "login", "status"],
+                    env=client_environment(profile),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=12,
+                ).returncode
+                == 0
+            )
+            if logged:
+                with (
+                    tempfile.TemporaryDirectory() as tmp,
+                    Codex(Path(tmp), executable=tool, timeout=12, home=home) as client,
+                ):
+                    client._connect()
+                    live = _models(client)
+                    email = display_email(client)
+                if live:
+                    models, levels = role_models.detected_options(
+                        home,
+                        dict(codex_models=live, codex_recommended=getattr(live, "recommended", None)),
+                    )
+        except (OSError, ValueError, subprocess.SubprocessError, CodexError):
+            pass
+    routes = []
+    if logged:
+        routes.append(
+            dict(
+                name="Codex",
+                id="codex",
+                choices=models,
+                levels=levels,
+                preferred=models[0] if models else None,
+            )
+        )
+    for row in data["connections"]:
+        names = [m["model"] for m in row["models"]]
+        prefix = "api:" + row["id"] + ":"
+        routes.append(
+            dict(
+                name=row["name"],
+                id=row["id"],
+                choices=[prefix + n for n in names],
+                levels={prefix + m["model"]: m["efforts"] for m in row["models"]},
+                preferred=prefix + preferred_model(names) if names else None,
+            )
+        )
+    account = dict(
+        version=data["version"],
+        routes=routes,
+        login=logged,
+        saved=data["defaults"].get("model"),
+        efforts=data["defaults"].get("efforts", {}),
+        roles=data["defaults"].get("roles", {}),
+    )
+    return account, live, email

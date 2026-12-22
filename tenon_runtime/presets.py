@@ -17,6 +17,7 @@ import re
 import secrets
 import signal
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import time
@@ -206,10 +207,12 @@ def _db(home):
         raise RunError("预设目录异常")
     for suffix in ("", "-journal", "-wal", "-shm"):
         file = Path(str(path) + suffix)
-        if file.is_symlink() or (
-            file.exists()
-            and (not file.is_file() or file.stat().st_nlink != 1 or file.stat().st_uid != os.getuid())
-        ):
+        try:
+            info = file.lstat()
+        except FileNotFoundError:
+            # Concurrent audit and status calls can close the SQLite journal.
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
             raise RunError("预设目录异常")
     db = sqlite3.connect(path, timeout=5)
     db.row_factory = sqlite3.Row
@@ -759,7 +762,7 @@ def _verify(home, src, record, *, progress):
 def _curate(home, src, keys, mode, previous, suggested, *, progress, revision):
     """One low priority turn over existing signatures. No editor or shell is delegated."""
     from . import connections
-    from .cli import codex_path
+    from .startup import codex_path
     from .codex import Codex, CodexError, DEFAULT_MODEL
     from .pilot import check_quota
     from .protocol import array, obj

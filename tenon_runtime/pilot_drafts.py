@@ -249,7 +249,7 @@ def propose(home, run, op, preferences, previous, files, local=""):
 
 
 def make(home, run, params, files, preferences, previous=None):
-    from .cli import STRATEGIES
+    from .startup import STRATEGIES
     from .protocol import DEFAULT_TOOLCHAIN
 
     data = {k: v for k, v in params.items() if k in _FIELDS}
@@ -388,7 +388,7 @@ def receipt(db, thread, run, proposal):
             return dict(id=card["project"], applied=True)
 
 
-def dispatch(home, thread, run, command, data, config, *, pending_intake=None, language=None):
+def dispatch(home, thread, run, command, data, config, *, language=None):
     from .pilot import _settings, _store
 
     if not thread:
@@ -467,26 +467,31 @@ def dispatch(home, thread, run, command, data, config, *, pending_intake=None, l
         # Reserve this transcript, not the whole Pilot DB, during Lake preparation.
         token = "draft_" + current["proposal"]
         db.execute("UPDATE threads SET pending=?,pid=? WHERE id=?", (token, os.getpid(), thread))
-    try:
-        result = commission.create(
-            home,
-            dict(payload, request_id=token, connection_version=current.get("connection_version", 0)),
-            pending=pending_intake,
-            language=language,
-            expected_domains=current.get("domains", []),
-        )
+
+    def record_receipt(key):
         with _store(home) as db:
-            current.update(applied=True, project=result["id"])
+            current.update(applied=True, project=key)
             db.execute(
                 "UPDATE messages SET card=? WHERE thread=? AND json_extract(card,'$.proposal')=?",
                 (encode(current), thread, current["proposal"]),
             )
-            db.execute(
+            changed = db.execute(
                 """UPDATE threads SET run=?,updated=?,pending=NULL,pid=NULL,model_thread=NULL
                           WHERE id=? AND pending=?""",
-                (run or result["id"], now(), thread, token),
+                (run or key, now(), thread, token),
             )
-        return result
+            if not changed.rowcount:
+                raise RunError("委托已更新，请查看最新版本")
+
+    try:
+        return commission.create(
+            home,
+            dict(payload, request_id=token, connection_version=current.get("connection_version", 0)),
+            start=data.get("start", False),
+            language=language,
+            expected_domains=current.get("domains", []),
+            _receipt=record_receipt,
+        )
     except Exception:
         with _store(home) as db:
             db.execute("UPDATE threads SET pending=NULL,pid=NULL WHERE id=? AND pending=?", (thread, token))

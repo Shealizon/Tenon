@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext
 from datetime import datetime, timedelta
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -209,7 +210,7 @@ class HomeProjectTests(TestCase):
         with pilot._store(self.home) as db:
             key = pilot._thread(db, "", "", create=True)["id"]
             req = pilot._Request(self.home, "", key, {}, language="en")
-            db.execute("UPDATE threads SET pending=?,pid=? WHERE id=?", (req.token, 0, key))
+            db.execute("UPDATE threads SET pending=?,pid=? WHERE id=?", (req.token, os.getpid(), key))
             db.execute(
                 "INSERT INTO messages(thread,time,role,text,request_id) VALUES(?,?,?,?,?)",
                 (key, now(), "user", f"Review Sample problem [{self.run}]", uuid4().hex),
@@ -219,7 +220,6 @@ class HomeProjectTests(TestCase):
             ("session", dict(message="A missing lemma.", action=dict(kind="reply", suggestions=[]))),
         ]
         with (
-            patch.dict(pilot._active, {req.token: req}),
             patch.object(pilot, "_client", return_value=nullcontext(SimpleNamespace())),
             patch.object(req, "_turn", side_effect=replies) as turn,
         ):

@@ -13,20 +13,16 @@ import time
 from . import budget, feedback, slots
 from . import connections
 from .codex import DEFAULT_MODEL, CodexError
-from .proof import NoWorkspace, ProofError, ProofProject
-from .protocol import DEFAULT_TOOLCHAIN, MATHLIB_REVISION, basic_workspace, mathlib_environment, new_input
-from .report import budget_lines, budget_snapshot, delivery_markdown, markdown, review, save_review
-from .runtime import Supervisor, launch
+from .proof import ProofError
+from .report import budget_lines, budget_snapshot, delivery_markdown, markdown, review
 from .scheduling import DEFAULT_MODE, MODES, effective_mode
-from .scope import document
 from .session import Session
+from .startup import STRATEGIES, StartOptions, _limits, codex_path, start
 from .state import FINISHED, LIVE, RUN_ID, Journal, RunError, encode, home_path, run_ids, run_path, set_mode
 from .tool_cli import add_tools, brief, credentials, invoke
 
 
-APP_CODEX = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
 LEGACY = {"plan", "tree", "check", "verify", "hot", "attest", "replay", "note", "run"}
-STRATEGIES = ("auto", "solo", "grouped", "hierarchical")
 MODE_HELP = "运行模式。economy 经济，fast 效率。保留证明策略、预算与并发上限"
 
 
@@ -79,14 +75,10 @@ def _budget_options(cmd, *, initial=False):
     group.add_argument(
         "--max-turns",
         type=positive,
-        default=60 if initial else argparse.SUPPRESS,
+        default=StartOptions.max_turns if initial else argparse.SUPPRESS,
         metavar="N",
         help="自动请求保护上限（新运行默认 60），含重试，不含等待。低于响应上限时会先触发请求保护",
     )
-
-
-def _limits(args):
-    return {key: vars(args)[key] for key in budget.FIELDS if key in vars(args)}
 
 
 def _slot_options(cmd, *, initial=False):
@@ -94,14 +86,14 @@ def _slot_options(cmd, *, initial=False):
         "--max-agents",
         type=int,
         choices=range(1, slots.MAX_SLOTS + 1),
-        default=4 if initial else argparse.SUPPRESS,
+        default=StartOptions.max_agents if initial else argparse.SUPPRESS,
         help="所有角色共享的模型并发上限，等待和工具执行不占名额",
     )
     cmd.add_argument(
         "--lean-slots",
         type=lambda s: 0 if s.lower() == "auto" else int(s),
         choices=range(slots.MAX_SLOTS + 1),
-        default=0 if initial else argparse.SUPPRESS,
+        default=StartOptions.lean_slots if initial else argparse.SUPPRESS,
         metavar=f"auto|1–{slots.MAX_SLOTS}",
         help="Lean 核验并发上限，默认自动",
     )
@@ -119,7 +111,7 @@ def parser():
         prog="tenon",
         parents=[base],
         description="独立运行、管理及核验 Lean 证明",
-        epilog="原有 plan、tree、check、verify、hot、review 工程路径等命令继续可用。",
+        epilog="安装面板后，直接运行 tenon 打开工作区，tenon desktop --help 查看启动选项。原有 plan、tree、check、verify、hot、review 工程路径等命令继续可用。",
     )
     commands = root.add_subparsers(dest="command", required=True)
 
@@ -179,7 +171,7 @@ def parser():
     start.add_argument(
         "--strategy",
         choices=(*STRATEGIES, "direct"),
-        default="auto",
+        default=StartOptions.strategy,
         help="auto 按范围选择并按需升级，solo 整组直证，grouped 关联分组，"
         "hierarchical 分层协作，direct 按依赖顺序逐项证明",
     )
@@ -197,9 +189,13 @@ def parser():
         help="固定 Astra Prover 思考强度，默认按重试次数调整",
     )
     _budget_options(start, initial=True)
-    start.add_argument("--attempts", type=positive, default=3, help="每个目标连续试证次数")
-    start.add_argument("--timeout", type=positive, default=300, help="单次模型调用超时秒数")
-    start.add_argument("--lean-timeout", type=positive, default=1200, help="单次核验命令超时秒数")
+    start.add_argument(
+        "--attempts", type=positive, default=StartOptions.attempts, help="每个目标连续试证次数"
+    )
+    start.add_argument("--timeout", type=positive, default=StartOptions.timeout, help="单次模型调用超时秒数")
+    start.add_argument(
+        "--lean-timeout", type=positive, default=StartOptions.lean_timeout, help="单次核验命令超时秒数"
+    )
     start.add_argument("--codex", help="Codex 可执行文件，默认从 PATH 查找")
     start.add_argument(
         "--model",
@@ -237,16 +233,10 @@ def parser():
         cmd.add_argument("number", help="例如 D-001")
         cmd.add_argument("--note", default="")
         cmd.add_argument("--resume", action="store_true", help="处理完后立即恢复")
-    add_tools(commands, base)
+    from .workspace_cli import add_commands
+
+    add_commands(add, add_tools(commands, base), base)
     return root
-
-
-def codex_path(value):
-    path = value or os.environ.get("TENON_CODEX")
-    resolved = shutil.which(path) if path else shutil.which("codex") or shutil.which(APP_CODEX)
-    if not resolved:
-        raise RunError("找不到 Codex CLI，请指定 --codex 路径")
-    return str(Path(resolved).absolute())
 
 
 def doctor(args):
@@ -284,168 +274,6 @@ def doctor(args):
         checks["error"] = str(exc)
     checks["ok"] = bool(checks["lean"] and checks["lake"] and checks.get("login"))
     return checks
-
-
-def start(args, *, title="", uploads=(), journal=None, intake=None, progress=None):
-    home = home_path(args.home)
-    if not args.model:
-        defaults = connections.defaults(home)
-        args.model = defaults["model"]
-        intake = dict(intake or {}, **connections.for_project(defaults))
-    overrides = (intake or {}).get("role_models", {})
-    connections.domains(home, args.model, overrides)
-    limits = budget.validate(_limits(args))
-    slots.validate_slots("max_agents", args.max_agents)
-    lean_slots = slots.validate_slots("lean_slots", getattr(args, "lean_slots", 0))
-    if args.run:
-        raise RunError("每次 start 都创建新的运行 ID，续跑请用 resume")
-    if args.problem and (args.plan or args.case):
-        raise RunError("--problem 只适用于新问题或 --paper")
-    if args.workspace and not args.plan:
-        raise RunError("--workspace 需配合 --plan")
-    if not (args.plan or args.case or args.paper or (args.problem or "").strip()):
-        raise RunError("请选择 --case、--plan、--paper 或 --problem")
-    fresh = not (args.plan or args.case)
-    toolchain = args.toolchain or DEFAULT_TOOLCHAIN
-    system = getattr(args, "system_env", None)
-    if system and (not fresh or args.environment or toolchain != DEFAULT_TOOLCHAIN):
-        raise RunError("系统预设限新问题或论文使用，不可叠加自定义环境或其他工具链")
-    auto_environment = fresh and not args.environment and system != "basic"
-    startup = None
-    if system == "mathlib":
-        from .mathlib_warm import Startup
-
-        startup = Startup(home_path(args.home), progress)
-    if auto_environment:
-        revision = MATHLIB_REVISION if system == "mathlib" else None
-        args.environment = mathlib_environment(
-            home_path(args.home), toolchain, args.problem, revision=revision
-        )
-    if args.environment:
-        if not fresh:
-            raise RunError("--environment 只适用于 --problem 或 --paper")
-        args.environment = args.environment.expanduser().resolve(strict=True)
-        version = args.environment / "lean-toolchain"
-        if version.is_file() and args.toolchain and version.read_text().strip() != args.toolchain:
-            raise RunError("--toolchain 与背景工程的 lean-toolchain 不符")
-    owner = args.owner or ("llm" if fresh else "human")
-    if not shutil.which("lake"):
-        raise RunError("找不到 Lake，请确认 PATH")
-    try:
-        executable = (
-            "codex"
-            if not args.codex and connections.api_only(args.model, overrides)
-            else codex_path(args.codex)
-        )
-    except RunError:
-        if not args.paused or args.codex or os.environ.get("TENON_CODEX"):
-            raise
-        executable = "codex"
-    journal = journal or Journal.new(home_path(args.home))
-    try:
-        source = args.case or args.plan
-        if source is None:
-            source = new_input(
-                journal.path / "input",
-                args.problem,
-                args.paper,
-                args.goal,
-                toolchain,
-                inventory=owner == "llm",
-                environment=args.environment,
-            )
-        if args.case and not source.is_dir() or not args.case and not source.is_file():
-            raise RunError("请检查输入目录或计划文件的路径")
-        try:
-            project = ProofProject.prepare(
-                source,
-                journal.project,
-                goal=args.goal,
-                workspaces=args.workspace,
-                environment=args.environment,
-                claim_environment=startup.claim if startup else None,
-                timeout=args.lean_timeout,
-            )
-        except ValueError as exc:
-            if auto_environment and args.environment:
-                raise RunError(
-                    "本机 Mathlib 依赖与锁定版本不一致，请在 Lean 环境中选择完整的 Mathlib 工程"
-                ) from exc
-            raise
-        except NoWorkspace:
-            if not args.plan or args.workspace:
-                raise
-            folder = journal.path / "input"
-            folder.mkdir()
-            basic_workspace(folder, toolchain)
-            shutil.copyfile(source, folder / "plan.json")
-            project = ProofProject.prepare(
-                folder / "plan.json",
-                journal.project,
-                goal=args.goal,
-                workspaces=["main"],
-                timeout=args.lean_timeout,
-            )
-        config = {k: getattr(args, k) for k in ("max_agents", "attempts", "timeout", "lean_timeout", "model")}
-        config["lean_slots"] = lean_slots
-        config.update(limits)
-        config["strategy"] = getattr(args, "strategy", "auto")
-        config["mode"] = getattr(args, "mode", DEFAULT_MODE)
-        config["evaluate_on_completion"] = getattr(args, "evaluate_on_completion", False)
-        if getattr(args, "prover_effort", None):
-            if args.model != DEFAULT_MODEL:
-                raise RunError("--prover-effort 仅适用于 Astra")
-            config["prover_effort"] = args.prover_effort
-        if args.environment:
-            config["environment"] = str(args.environment)
-            version = project._workspace(project.environment) / "lean-toolchain"
-            if not version.exists():
-                version.write_text(toolchain + "\n")
-        if system:
-            config.update(system_env=system, system_toolchain=toolchain)
-            if system == "mathlib":
-                config["mathlib_revision"] = MATHLIB_REVISION
-                config["mathlib_startup"] = startup.finish(project)
-        config.update(
-            model_gateway=1,
-            management="layered",
-            context_scope="branch",
-            codex=executable,
-            plan=str(project.plan.relative_to(project.root)),
-            owner=owner,
-            inventory=fresh and owner == "llm",
-            request=args.problem or "",
-            fixed=list(project.targets),
-            document=document(journal),
-            input=next(k for k in ("case", "plan", "paper", "problem") if getattr(args, k)),
-        )
-        origin = args.paper or source
-        if title:
-            config["title"] = title
-        if uploads:
-            # Keep user documents out of every Lake root, including when a
-            # submitted document happens to be called lakefile.lean.
-            folder = journal.path / "input" / ".uploads"
-            folder.mkdir(mode=0o700)
-            for path in uploads:
-                shutil.copyfile(path, folder / path.name)
-            config["files"] = [path.name for path in uploads]
-            origin = folder / uploads[0].name if len(uploads) == 1 else journal.path / "input/paper.tex"
-        if intake:
-            config.update(intake)
-        if progress:
-            progress("project")
-        journal.init(project, origin.resolve(), config)
-        journal.frontier(project.next())
-        if args.paused:
-            save_review(journal)
-        else:
-            launch(journal)
-        return journal
-    except BaseException:
-        if not journal.database.exists():
-            shutil.rmtree(journal.path, ignore_errors=True)
-        raise
 
 
 def wait_for(db):
@@ -509,6 +337,8 @@ def chat(db, prompt):
                 return f"第 {number} 条消息尚未答复，请查看 messages"
             time.sleep(0.25)
     with db.lock():
+        from .runtime import Supervisor
+
         return Supervisor(db).chat(prompt)
 
 
@@ -539,6 +369,14 @@ def command(args):
         return 0
     if any(v is not None for v in credentials(args).values()):
         raise RunError("指定身份时请使用 tools、call 或对应的工具子命令")
+    if getattr(args, "local_operation", False):
+        from .workspace_cli import command as local_command
+
+        try:
+            local_command(home, args, output)
+        except (TypeError, KeyError, AttributeError, IndexError) as exc:
+            raise RunError("请检查操作参数及数据格式") from exc
+        return 0
     if cmd == "models":
         options = connections.public(home)
         labels = {
@@ -763,8 +601,35 @@ def command(args):
     return 0
 
 
+def desktop(argv, *, implicit=False):
+    """Find only the optional panel distribution, keeping core-only installs independent."""
+    from importlib.metadata import PackageNotFoundError, distribution
+
+    if os.environ.get("TENON_TOKEN_FILE"):
+        print("Desktop requires the workspace owner. 请从工作区所有者的终端启动面板。", file=sys.stderr)
+        return 2
+    try:
+        entries = distribution("tenon-panel").entry_points
+    except PackageNotFoundError:
+        entries = ()
+    for entry in entries:
+        if entry.group == "tenon.commands" and entry.name == "desktop":
+            return entry.load()(argv)
+    if implicit:
+        parser().print_help()
+        return 0
+    print(
+        "Install the matching Tenon Panel to open the workspace. 请先安装匹配的 Tenon 面板。"
+        "\nhttps://github.com/Shealizon/Tenon-Panel  ·  tenon --help",
+        file=sys.stderr,
+    )
+    return 2
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if not argv or argv[0] == "desktop":
+        return desktop(argv[1:], implicit=not argv)
     flags = argv[: argv.index("--")] if "--" in argv else argv
     routed = any(
         arg.split("=", 1)[0] in ("--run", "--token-file", "--role", "--home") for arg in flags

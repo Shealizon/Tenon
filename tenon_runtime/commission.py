@@ -12,8 +12,8 @@ import sqlite3
 import tempfile
 import unicodedata
 
-from . import budget, role_models, connections
-from .cli import STRATEGIES, parser, start
+from . import background, budget, role_models, connections
+from .startup import STRATEGIES, StartOptions, start
 from .proof import LAKE_FILES, ProofError, inside, lake_root, workspace_names
 from .report import save_review
 from .scheduling import MODES, DEFAULT_MODE
@@ -276,7 +276,7 @@ def template(home, run_id):
 @contextmanager
 def _submission(home, data):
     """Treat retries as a single request across tabs and local monitor processes."""
-    from .monitor_data import _json, _read
+    from .monitor_data import SnapshotUnavailable, _json, _local_owner, _read
 
     token = data.get("request_id")
     if token is None:
@@ -292,15 +292,24 @@ def _submission(home, data):
         fcntl.flock(fd, fcntl.LOCK_EX)
         for key in run_ids(home):
             try:
-                with _read(home, key) as (_, _, row):
+                with _read(home, key) as (path, db, row):
                     previous = _json(row["config"])
+                    if previous.get("request_id") != token:
+                        continue
+                    owned = _local_owner(path, db)
+            except SnapshotUnavailable as exc:
+                # A busy journal may contain the receipt. Never dispatch twice.
+                if any(part in str(exc.__cause__) for part in ("locked", "busy")):
+                    raise RunError("运行记录暂不可用，请稍后重试") from exc
+                continue
             except RunError:
                 continue
-            if previous.get("request_id") == token:
-                if previous.get("request_hash") != digest:
-                    raise RunError("提交内容已更改，请重新提交")
-                yield {}, key
-                return
+            if not owned:
+                raise RunError("仅本机项目所有者可操作")
+            if previous.get("request_hash") != digest:
+                raise RunError("提交内容已更改，请重新提交")
+            yield {}, key
+            return
         yield dict(request_id=token, request_hash=digest), None
     finally:
         os.close(fd)
@@ -415,8 +424,6 @@ def _prepare(args, data, title, intake, location, *, reserved=None):
         documents = tmp / "documents"
         documents.mkdir()
         uploads = _documents(data.get("files", []), documents)
-        if not uploads and not args.problem:
-            raise RunError("请填写委托或添加文件")
         if len(uploads) == 1:
             args.paper = uploads[0]
         elif uploads:
@@ -466,12 +473,42 @@ def _prepare(args, data, title, intake, location, *, reserved=None):
             raise
 
 
-def _reserve(args, data, title, intake, location, pending):
-    """Persist the accepted input before returning to Pilot. Only the owner
-    of the reservation can publish and hand off this particular project."""
+def _setup_failed(stage, error):
+    detail = str(error) if isinstance(error, RunError) else "请检查工程、附件及本机依赖"
+    with stage.connect(write=True) as db:
+        if db.execute(
+            "UPDATE run SET state='setup_failed',detail=?,updated=? WHERE state='preparing'", (detail, now())
+        ).rowcount:
+            record(db, "state", state="setup_failed", detail=detail)
+
+
+def _prepare_and_start(request):
+    """Hold the inherited lock until the approved input is fully materialized."""
+    from .project_actions import _finish_submission
+
+    fd = request["fd"]
+    with os.fdopen(fd, "a") as lock:
+        os.set_inheritable(lock.fileno(), False)
+        args = StartOptions(**request["options"])
+        args.home = Path(args.home)
+        if args.environment:
+            args.environment = Path(args.environment)
+        stage = Journal.select(args.home, request["id"])
+        if not os.path.samestat(os.fstat(fd), (stage.path / "owner.lock").stat()):
+            raise RunError("无效的运行锁")
+        try:
+            _prepare(args, request["data"], request["title"], request["intake"], None, reserved=stage)
+        except Exception as exc:
+            _setup_failed(stage, exc)
+            return
+        shutil.rmtree(stage.path / ".submitted", ignore_errors=True)
+    _finish_submission(stage)
+
+
+def _reserve(args, data, title, intake, location, publish):
+    """Save one recovery copy. Only the private descriptor supplies input to Lean."""
     stage = Journal.new(args.home, location=location)
-    with ExitStack() as stack:
-        stack.enter_context(stage.lock())
+    with stage.lock() as fd:
         try:
             docs = stage.path / ".submitted"
             docs.mkdir(mode=0o700)
@@ -500,30 +537,24 @@ def _reserve(args, data, title, intake, location, pending):
         except BaseException:
             shutil.rmtree(stage.path, ignore_errors=True)
             raise
-        lock = stack.pop_all()
-
-    def prepare(*, abort=False):
-        with lock:
-            try:
-                if abort:
-                    raise RunError("准备中断，委托与附件已保留")
-                _prepare(args, data, title, intake, location, reserved=stage)
-            except Exception as exc:
-                detail = str(exc) if isinstance(exc, RunError) else "请检查工程、附件及本机依赖"
-                with stage.connect(write=True) as db:
-                    if db.execute("SELECT state FROM run").fetchone()[0] == "preparing":
-                        db.execute("UPDATE run SET state='setup_failed',detail=?,updated=?", (detail, now()))
-                        record(db, "state", state="setup_failed", detail=detail)
-                return None
-            shutil.rmtree(docs, ignore_errors=True)
-        return stage
-
-    pending.append(prepare)
+        try:
+            publish(stage.id)
+        except Exception as exc:
+            _setup_failed(stage, exc)
+            raise
+        options = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
+        request = dict(fd=fd, id=stage.id, data=data, title=title, intake=intake, options=options)
+        try:
+            background.spawn(_prepare_and_start, request, pass_fds=(fd,))
+        except (OSError, RuntimeError, ValueError) as exc:
+            # The receipt was committed. A retry must show the failed project, never auto-launch it.
+            _setup_failed(stage, exc)
+            return {"id": stage.id, "preparing": False}
     return {"id": stage.id, "preparing": True}
 
 
-def create(home, data, *, pending=None, expected_domains=None, language=None):
-    """Prepare one independent, paused run. The runtime never starts on upload."""
+def create(home, data, *, start=False, thread=None, expected_domains=None, language=None, _receipt=None):
+    """Create a paused project or explicitly hand off its preparation and launch."""
     fields = {
         "title",
         "problem",
@@ -552,10 +583,16 @@ def create(home, data, *, pending=None, expected_domains=None, language=None):
     for key in ("edit", "reuse"):
         if key in data and (not isinstance(data[key], str) or data[key] and not RUN_ID.fullmatch(data[key])):
             raise RunError("无效的项目 ID")
+    if os.environ.get("TENON_TOKEN_FILE"):
+        raise RunError("仅本机工作区所有者可操作")
+    if type(start) is not bool or (thread is not None and not isinstance(thread, str)):
+        raise RunError("委托启动参数无效")
+    if data.get("edit") and (start or thread):
+        raise RunError("修改已有委托后请单独启动")
     title = _text(data.get("title", "")).strip()
     if len(title) > 80 or not title.isprintable():
         raise RunError("项目名称请使用 80 字以内的单行文本")
-    args = parser().parse_args(["start", "--owner", "llm", "--paused"])
+    args = StartOptions(owner="llm", paused=True, home=home_path(home))
     args.system_env = data.get("system_env")
     if args.system_env is not None and (
         args.system_env not in ("mathlib", "basic")
@@ -565,6 +602,8 @@ def create(home, data, *, pending=None, expected_domains=None, language=None):
     ):
         raise RunError("请选择一个 Lean 环境，系统预设不可与其他工程叠加")
     args.problem = _text(data.get("problem", "")).strip()
+    if not args.problem and not data.get("files"):
+        raise RunError("请填写委托或添加文件")
     if len(args.problem) > 50000:
         raise RunError("委托内容最多 50,000 字，长文请添加附件")
     from .preferences import load as run_preferences
@@ -572,9 +611,13 @@ def create(home, data, *, pending=None, expected_domains=None, language=None):
     prefs = run_preferences(home) if not data.get("edit") else {}
     if prefs:
         args.max_turns = prefs["max_turns"]
-    args.max_agents = validate_slots("max_agents", data.get("max_agents", prefs.get("max_agents", 4)))
-    args.lean_slots = validate_slots("lean_slots", data.get("lean_slots", prefs.get("lean_slots", 0)))
-    args.strategy = data.get("strategy", "auto")
+    args.max_agents = validate_slots(
+        "max_agents", data.get("max_agents", prefs.get("max_agents", args.max_agents))
+    )
+    args.lean_slots = validate_slots(
+        "lean_slots", data.get("lean_slots", prefs.get("lean_slots", args.lean_slots))
+    )
+    args.strategy = data.get("strategy", args.strategy)
     args.mode = data.get("mode", prefs.get("mode", DEFAULT_MODE))
     if args.strategy not in STRATEGIES:
         raise RunError("请选择有效的证明策略")
@@ -582,12 +625,32 @@ def create(home, data, *, pending=None, expected_domains=None, language=None):
         raise RunError("请选择有效的运行模式")
     if type(data.get("evaluate_on_completion", False)) is not bool:
         raise RunError("完成后评估须为布尔值")
-    args.home, args.run = home_path(home), None
     if (args.home / "runs").is_symlink():
         raise RunError("运行目录异常，请检查本机设置")
+    # Include the launch and binding intent in the idempotency check. Preserve
+    # the original hash for older synchronous clients.
+    submission = dict(data)
+    if start:
+        submission["start"] = True
+    if thread:
+        submission["thread"] = thread
     try:
-        with _submission(args.home, data) as (intake, previous):
+        with _submission(args.home, submission) as (intake, previous):
+            if thread:
+                from .pilot import _store, _thread
+
+                # Retrying an accepted request must find the actual binding.
+                with _store(args.home) as db:
+                    if previous:
+                        if not db.execute(
+                            "SELECT 1 FROM threads WHERE id=? AND run=?", (thread, previous)
+                        ).fetchone():
+                            raise RunError("项目已创建，但对话未绑定，请检查项目列表")
+                    elif _thread(db, "", thread)["pending"]:
+                        raise RunError("请等待对话结束后绑定项目")
             if previous:
+                if _receipt:
+                    _receipt(previous)
                 return {"id": previous}
             default = connections.defaults(args.home, version=data.get("connection_version"))
             if data.get("edit"):
@@ -660,12 +723,25 @@ def create(home, data, *, pending=None, expected_domains=None, language=None):
                 if data.get("edit"):
                     raise RunError("项目集设置无效")
                 group(args.home, destination)
-            if pending is not None and not data.get("edit"):
-                result = _reserve(args, data, title, intake, location, pending)
-            else:
-                result = _prepare(args, data, title, intake, location)
-            if destination:
-                attach(args.home, result["id"], destination)
+
+            def publish(key):
+                if destination:
+                    attach(args.home, key, destination)
+                if thread:
+                    from .pilot import dispatch
+
+                    dispatch(args.home, dict(action="bind", run=key, thread=thread))
+                if _receipt:
+                    _receipt(key)
+
+            if start:
+                return _reserve(args, data, title, intake, location, publish)
+            result = _prepare(args, data, title, intake, location)
+            publish(result["id"])
+            if args.system_env == "mathlib":
+                from .mathlib_warm import prewarm
+
+                prewarm(args.home)
             return result
     except (ProofError, OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
         if data.get("environment") or data.get("reuse"):

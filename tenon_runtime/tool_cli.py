@@ -52,6 +52,8 @@ def add_tools(commands, base):
             target = terms if terms and key in ("query?", "queries?") else sub
             target.add_argument("--" + key.rstrip("?").replace("_", "-"), **fields)
 
+    return groups
+
 
 def credentials(args):
     return dict(
