@@ -171,7 +171,13 @@ class SnapshotUnavailable(RunError):
 def _read(home, run_id):
     if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
         raise RunError("无效的运行 ID")
-    folder = run_path(home, run_id)
+    with _journal_locks[run_id], _read_folder(run_path(home, run_id), run_id) as data:
+        yield data
+
+
+@contextmanager
+def _read_folder(folder, run_id):
+    """Read a resolved or quarantined project under the caller's journal mutex."""
     path = folder / "runtime.sqlite3"
     if (
         folder.parent.is_symlink()
@@ -181,10 +187,7 @@ def _read(home, run_id):
     ):
         raise RunError("找不到运行记录")
     try:
-        with (
-            _journal_locks[run_id],
-            closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.3)) as db,
-        ):
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.3)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA query_only=ON")
             db.execute("PRAGMA trusted_schema=OFF")

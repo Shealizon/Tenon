@@ -1,6 +1,7 @@
 """Purge operations only touch a temporary, locally owned proof workspace."""
 
 import base64
+import os
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -8,7 +9,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tenon_runtime import feedback, pilot, pilot_images
+from tenon.portable import mount_directory
+from tenon_runtime import feedback, pilot, pilot_images, purge_queue
 from tenon_runtime.purge import Purge
 from tenon_runtime.state import Journal, RunError, encode, now
 
@@ -95,8 +97,13 @@ class PurgeTests(unittest.TestCase):
         home = self.chat()
         extra = self.temp / "original.tex"
         extra.write_text("untouched")
-        (removable.path / "external").symlink_to(extra)
-        (removable.project / "papers").symlink_to(ordinary.project)
+        if os.name == "nt":
+            os.link(extra, removable.path / "external")
+        else:
+            (removable.path / "external").symlink_to(extra)
+        mount_directory(ordinary.project, removable.project / "papers")
+        kept = ordinary.project / "keep.lean"
+        kept.write_text("untouched")
         with locked.lock():
             plan = self.preview()
         self.assertEqual([t["id"] for t in plan["items"]], [removable.id])
@@ -110,6 +117,8 @@ class PurgeTests(unittest.TestCase):
             self.assertTrue(run.database.exists())
             self.assertTrue(run.project.is_dir())
         self.assertEqual(extra.read_text(), "untouched")
+        self.assertEqual(kept.read_text(), "untouched")
+        self.assertEqual(self.purge.cleanup.status()["jobs"], [])
 
     def test_collection_cleanup_keeps_group_and_other_projects(self):
         from tenon_runtime import collections
@@ -131,7 +140,10 @@ class PurgeTests(unittest.TestCase):
         plan = self.preview(run.id)
         original = self.temp / "original"
         original.write_text("private")
-        (run.path / "owner.lock").symlink_to(original)
+        if os.name == "nt":
+            os.link(original, run.path / "owner.lock")
+        else:
+            (run.path / "owner.lock").symlink_to(original)
         with self.assertRaises(RunError):
             self.confirm(plan)
         self.assertEqual(original.read_text(), "private")
@@ -175,6 +187,39 @@ class PurgeTests(unittest.TestCase):
         self.assertTrue(all(r.database.exists() for r in runs))
         self.assertFalse(list((self.home / "runs").glob(".tenon-delete-*")))
 
+    @unittest.skipUnless(os.name == "nt", "Windows directory sharing")
+    def test_open_file_rolls_back_batch_and_allows_new_preview(self):
+        runs = [self.project() for _ in range(5)]
+        chat = self.chat(runs[0].id)
+        request = dict(action="preview", kind="project", ids=[r.id for r in runs])
+        preview = self.purge.dispatch(request)
+        with runs[-1].database.open("rb"), self.assertRaisesRegex(RunError, "占用"):
+            self.confirm(preview)
+        self.assertTrue(all(r.database.exists() for r in runs))
+        self.assertIn(chat, self.keys())
+        self.assertFalse(list((self.home / "runs").glob(".tenon-delete-*")))
+        self.confirm(self.purge.dispatch(request))
+        self.assertFalse(any(r.path.exists() for r in runs))
+        self.assertNotIn(chat, self.keys())
+        self.assertFalse(self.purge.cleanup.status()["jobs"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows closes the reader before rename")
+    def test_change_during_rename_is_rechecked_before_commit(self):
+        run = self.project()
+        preview = self.preview(run.id)
+        stage = purge_queue._Moves.stage
+
+        def change(moves, path, expected):
+            with run.connect(write=True) as db:
+                db.execute("UPDATE run SET config='{}'")
+            return stage(moves, path, expected)
+
+        with patch.object(purge_queue._Moves, "stage", change), self.assertRaisesRegex(RunError, "已更改"):
+            self.confirm(preview)
+        self.assertTrue(run.database.is_file())
+        self.assertEqual(run.info()["config"], {})
+        self.assertFalse(self.purge.cleanup.status()["jobs"])
+
     def test_replaced_registration_live_owner_and_untrusted_targets(self):
         run = self.project()
         plan = self.preview(run.id)
@@ -183,7 +228,7 @@ class PurgeTests(unittest.TestCase):
         plan = self.preview(run.id)
         external = self.temp / "new"
         run.path.rename(external)
-        run.path.symlink_to(external, target_is_directory=True)
+        mount_directory(external, run.path)
         with self.assertRaises(RunError):
             self.confirm(plan)
         self.assertTrue((external / "runtime.sqlite3").exists())
@@ -279,7 +324,6 @@ class PurgeTests(unittest.TestCase):
 
     def test_large_batch_detaches_before_cleanup_and_progress_is_live(self):
         from threading import Event
-        import shutil
 
         self.purge = Purge(self.home)
         for _ in range(73):
@@ -288,17 +332,17 @@ class PurgeTests(unittest.TestCase):
             self.chat(self.project(archived=True).id)
         ordinary = self.project()
         started, release = Event(), Event()
-        remove = shutil.rmtree
+        remove = purge_queue._remove_tree
         removed = []
 
-        def hold(path):
+        def hold(path, expected):
             if len(removed) == 3:
                 started.set()
                 release.wait(5)
-            remove(path)
+            remove(path, expected)
             removed.append(path)
 
-        with patch("tenon_runtime.purge_queue.shutil.rmtree", side_effect=hold):
+        with patch.object(purge_queue, "_remove_tree", side_effect=hold):
             try:
                 result = self.confirm(self.preview())
                 self.assertEqual((len(result["projects"]), len(result["threads"])), (88, 15))
@@ -317,14 +361,17 @@ class PurgeTests(unittest.TestCase):
                 release.set()
                 worker = self.purge.cleanup.worker
                 if worker:
-                    worker.join(5)
+                    # The completion check covers all 88 directories, including
+                    # Windows filesystem filters. Keep the progress deadline above.
+                    worker.join(30)
+                    self.assertFalse(worker.is_alive(), "background cleanup did not finish")
         self.assertEqual(len(removed), 88)
         self.assertEqual(self.purge.dispatch({"action": "status"}), {"jobs": []})
         self.assertFalse(list((self.home / "runs").glob(".tenon-delete-*")))
 
     def test_failed_file_retries_and_replaced_paths_stay_safe(self):
         run = self.project()
-        with patch("tenon_runtime.purge_queue.shutil.rmtree", side_effect=PermissionError):
+        with patch.object(purge_queue, "_remove_tree", side_effect=PermissionError):
             self.confirm(self.preview(run.id))
         (job,) = self.purge.dispatch({"action": "status"})["jobs"]
         self.assertEqual(job["phase"], "failed")

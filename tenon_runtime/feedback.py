@@ -3,13 +3,10 @@
 from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
-import os
-from pathlib import Path
 import sqlite3
-import stat
 
-from tenon.portable import owned
-from .state import RUN_ID, RunError, encode, home_path, now
+from tenon.portable import owned, private_dir
+from .state import RUN_ID, RunError, check_database, encode, home_path, now
 
 
 SOURCES = ("doctor", "assessment", "manual", "pilot")
@@ -39,24 +36,11 @@ def _store(home, *, write=False, table="reports"):
     # No dependency on a healthy run journal or a mounted project workspace.
     folder = home_path(home) / "feedback"
     if write:
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        private_dir(folder, parents=True)
     if folder.is_symlink() or folder.exists() and (not folder.is_dir() or not owned(folder)):
         raise RunError("反馈目录不可用")
     path = folder / "history.sqlite3"
-    if write:
-        try:
-            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-        except FileExistsError:
-            pass
-    for suffix in ("", "-journal", "-wal", "-shm"):
-        # SQLite can remove the rollback journal at any point during this check.
-        try:
-            file = Path(str(path) + suffix).lstat()
-        except FileNotFoundError:
-            continue
-        if not stat.S_ISREG(file.st_mode) or file.st_nlink != 1 or not owned(Path(str(path) + suffix), file):
-            raise RunError("反馈日志不可用")
-    if not write and not path.exists():
+    if not check_database(path, "反馈日志不可用", create=write):
         yield None
         return
     uri = path.as_uri() + ("?mode=rw" if write else "?mode=ro")

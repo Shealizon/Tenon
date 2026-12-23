@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from tenon_runtime import connections, credentials, wincred
+from tenon_runtime.codex import CredentialError
 from tenon_runtime.state import RunError
 
 
@@ -52,7 +53,12 @@ class VaultCase(unittest.TestCase):
             return row
 
         original = secrets.token_hex(24)
-        result = call("save", 0, connection=dict(base, key=original))
+        try:
+            result = call("save", 0, connection=dict(base, key=original))
+        except RunError as exc:
+            if sys.platform == "win32" and str(exc) == CredentialError.WINDOWS_SESSION:
+                self.skipTest(CredentialError.WINDOWS_SESSION)
+            raise
         ident = result["connections"][0]["id"]
         try:
             model = f"api:{ident}:sample"
@@ -82,7 +88,7 @@ class WindowsAPI(VaultCase):
         for p in (
             patch.object(sys, "platform", "win32"),
             patch.object(wincred, "_api", return_value=self),
-            patch.object(c, "get_last_error", return_value=1168, create=True),
+            patch.object(wincred, "_last_error", return_value=1168),
         ):
             p.start()
             self.addCleanup(p.stop)
@@ -111,6 +117,46 @@ class WindowsAPI(VaultCase):
 
     def CredDeleteW(self, target, kind, flags):
         return self.items.pop(target, None) is not None
+
+    @patch("tenon_runtime.role_models.codex_options", return_value=(["demo"], {}))
+    def test_no_logon_session(self, options):
+        home = self.home / "isolated"
+        path = home / "connections.json"
+        key = secrets.token_hex(24)
+        base = dict(name="test", provider="openai", base_url=self.config["base_url"], models=["sample"])
+        wincred._last_error.return_value = 1312
+
+        def save(version, key, **kwargs):
+            data = dict(action="save", version=version, connection=dict(base, key=key, **kwargs))
+            return connections.dispatch(home, data)
+
+        with patch.object(self, "CredWriteW", return_value=0):
+            with self.assertRaisesRegex(RunError, "Windows 桌面") as err:
+                save(0, key)
+            self.assertNotIn(key, str(err.exception))
+            self.assertFalse(path.exists())
+
+        ident = save(0, key)["connections"][0]["id"]
+        row = connections.resolve(home, f"api:{ident}:sample")
+        original = path.read_bytes()
+        with patch.object(self, "CredReadW", return_value=0):
+            with self.assertRaises(RunError) as err:
+                connections.secret(home, row)
+            self.assertEqual(CredentialError(str(err.exception)).message, CredentialError.WINDOWS_SESSION)
+            self.assertNotIn(key, CredentialError(str(err.exception) + key).message)
+        with patch.object(self, "CredWriteW", return_value=0):
+            with self.assertRaisesRegex(RunError, "Windows 桌面"):
+                save(1, secrets.token_hex(24), id=ident)
+        with patch.object(self, "CredDeleteW", return_value=0):
+            with self.assertRaisesRegex(RunError, "Windows 桌面"):
+                connections.dispatch(home, dict(action="delete", version=1, id=ident))
+            self.assertEqual(path.read_bytes(), original)
+            self.assertTrue(connections.secret(home, row) == key)
+            result = connections.dispatch(home, dict(action="revoke", version=1, id=ident))
+            self.assertTrue(result["remove_failed"])
+            self.assertFalse(result["connections"][0]["has_key"])
+            with self.assertRaises(RunError):
+                connections.secret(home, row)
 
     def test_binding_and_revoke(self):
         self.vault("set", "abc123")
@@ -225,4 +271,8 @@ class SystemVault(VaultCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    result = unittest.main(exit=False).result
+    if not result.wasSuccessful():
+        sys.exit(1)
+    if any(reason == CredentialError.WINDOWS_SESSION for _, reason in result.skipped):
+        sys.exit(3)  # The Windows kit must not report an untested vault as passing.

@@ -17,7 +17,7 @@ import sqlite3
 import stat
 import threading
 
-from tenon.portable import file_lock, open_local, owned
+from tenon.portable import file_lock, open_local, owned, private_dir, relative_path
 from . import pilot
 from .state import RUN_ID, RunError, encode
 
@@ -53,8 +53,38 @@ def _parent(home, name):
 def _check(path, expected):
     if path.is_symlink() or path.resolve() != path or identity(path) != expected:
         raise RunError(_CHANGED)
-    if path.is_dir() and (path.is_mount() or not shutil.rmtree.avoids_symlink_attacks):
+    if path.is_dir() and (path.is_mount() or (os.name != "nt" and not shutil.rmtree.avoids_symlink_attacks)):
         raise RunError(_CHANGED)
+
+
+def _remove_tree(path, expected):
+    if os.name == "nt":
+        _windows_tree(path, expected)
+    else:
+        shutil.rmtree(path)
+
+
+def _windows_tree(path, expected):
+    from tenon._win32 import pinned_directory
+
+    # Windows lacks fd-relative rmtree. Keep every ancestor pinned until its
+    # children are gone. Lake mounts are junctions: remove only the link.
+    with pinned_directory(path):
+        if identity(path) != expected:
+            raise RunError(_CHANGED)
+        with os.scandir(path) as entries:
+            for entry in entries:
+                if not relative_path(entry.name):
+                    raise RunError(_CHANGED)
+                child = path / entry.name
+                attrs = entry.stat(follow_symlinks=False).st_file_attributes
+                if not attrs & stat.FILE_ATTRIBUTE_DIRECTORY:
+                    child.unlink()
+                elif attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    child.rmdir()
+                else:
+                    _windows_tree(child, identity(child))
+    path.rmdir()
 
 
 class _Moves:
@@ -83,6 +113,7 @@ class _Moves:
         os.fsync(self.log.fileno())
         path.rename(hidden)
         _check(hidden, expected)
+        return hidden
 
     def rollback(self):
         for path, hidden, expected in reversed(self.paths):
@@ -124,7 +155,7 @@ class _Moves:
                 if _exists(hidden):
                     _check(hidden, expected)
                     if hidden.is_dir():
-                        shutil.rmtree(hidden)
+                        _remove_tree(hidden, expected)
                     else:
                         hidden.unlink()
             except _ERRORS:
@@ -140,7 +171,7 @@ class _Moves:
 def _journal(home, job, *, create=False):
     """One writer per job, even across simultaneous interactive listeners."""
     area = pilot._area(home) / "cleanup"
-    area.mkdir(mode=0o700, exist_ok=True)
+    private_dir(area)
     if area.is_symlink() or not owned(area) or not _JOB.fullmatch(job):
         raise RunError(_CHANGED)
     path = area / job

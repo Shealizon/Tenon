@@ -53,6 +53,9 @@ for line in sys.stdin:
     rid, p = req.get("id"), req.get("params", {})
     if not method or rid is None:
         continue
+    if mode == "unsupported_" + method:
+        send(id=rid, error={"code": -32601, "message": "TEST_SECRET"})
+        continue
     response = {}
     if method == "initialize":
         origin = p["clientInfo"]["name"]
@@ -69,12 +72,15 @@ for line in sys.stdin:
         else:
             tid = p["threadId"]
             if not (base / tid).is_file():
-                detail = "no rollout found for thread id" if tid == "gone" else "TEST_SECRET"
-                send(id=rid, error={"code": -1, "message": detail})
+                missing = tid == "gone" or mode == "missing_rollout"
+                detail = "no rollout found for thread id TEST_SECRET" if missing else "TEST_SECRET"
+                send(id=rid, error={"code": -32600 if missing else -1, "message": detail})
                 continue
         thread = dict(id=tid, originator=(base / tid).read_text(), status={"type":"idle"},
                       parentThreadId=("bad" if mode=="parent" else None), environments=[],
                       ephemeral=p.get("ephemeral",False))
+        if mode == "legacy":
+            thread.pop("originator")
         if method == "thread/resume":
             thread["environments"] = [dict(environmentId="local", cwd=os.getcwd(),
                                            runtimeWorkspaceRoots=["/other"] if mode=="extra" else [])]
@@ -495,6 +501,40 @@ class CodexTests(unittest.TestCase):
             [data for kind, data in self.events if kind == "request_rejected"],
             [dict(thread_id="gone", category="thread_missing", local=True)],
         )
+
+    def test_missing_thread_provenance_requires_update_before_sending(self):
+        with self.client() as worker:
+            tid = worker.turn("initial", SCHEMA)[0]
+        self.mode.write_text("legacy")
+        for existing in (None, tid):
+            with self.subTest(existing=existing), self.client() as worker:
+                with self.assertRaises(CodexError) as caught:
+                    worker.turn("blocked", SCHEMA, thread_id=existing)
+                self.assertEqual(caught.exception.category, "unsupported_protocol")
+        self.assertEqual(len(self.params("turn/start")), 1)
+        self.assertFalse(self.params("thread/resume"))
+        self.assertEqual(
+            [data for kind, data in self.events if kind == "request_rejected"],
+            [
+                dict(thread_id=existing, category="unsupported_protocol", local=True)
+                for existing in (None, tid)
+            ],
+        )
+
+    def test_only_protocol_failures_before_turn_start_are_local(self):
+        for method in ("initialize", "turn/start"):
+            self.mode.write_text("unsupported_" + method)
+            self.events.clear()
+            with self.subTest(method=method), self.client() as worker:
+                with self.assertRaises(CodexError) as caught:
+                    worker.turn("blocked", SCHEMA)
+                self.assertEqual(caught.exception.category, "unsupported_protocol")
+                self.assertNotIn("TEST_SECRET", str(caught.exception))
+                self.assertEqual(
+                    [kind for kind, _ in self.events if kind == "request_rejected"],
+                    ["request_rejected"] if method == "initialize" else [],
+                )
+        self.assertEqual(len(self.params("turn/start")), 1)
 
     def test_preflight_fails_closed(self):
         for mode in ("agents", "parent", "mcp"):

@@ -1,28 +1,47 @@
 """Accountless CLI, lease and concurrency checks for an installed Tenon or source tree."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 import os
 from pathlib import Path, PureWindowsPath
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Barrier
 import time
 import unittest
+from unittest.mock import patch
 
-from tenon.portable import alive, file_lock, handoff, mount_directory, owned, private, relative_path, user_id
+from tenon.portable import (
+    alive,
+    file_lock,
+    handoff,
+    mount_directory,
+    open_local,
+    owned,
+    private,
+    private_dir,
+    private_output,
+    private_tempfile,
+    relative_path,
+    user_id,
+    write_private,
+)
 from tenon_runtime import background
 from tenon_runtime.monitor_data import _alive
 from tenon_runtime.slots import model_slot
-from tenon_runtime.state import Journal, RunError
+from tenon_runtime.state import Journal, RunError, check_database
 
 
 class NativeTests(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory(prefix="Tenon 临时 ")
         self.addCleanup(tmp.cleanup)
-        self.home = Path(tmp.name).resolve()
+        self.home = Path(tmp.name).resolve() / "home"
+        private_dir(self.home)
+        self.assertTrue(private(self.home))
         self.root = Path(background.__file__).resolve().parents[1]
         self.env = dict(os.environ, TENON_HOME=str(self.home), TENON_CODEX="false")
         self.python = [sys.executable, "-X", "utf8", "-B"]
@@ -37,6 +56,19 @@ class NativeTests(unittest.TestCase):
             check=True,
         )
         self.assertIn(json.loads(result.stdout), ([], {"projects": []}, {"runs": []}))
+
+    def test_first_submission_reopens_without_settings(self):
+        from tenon_runtime import Workspace
+
+        # A request ID takes the submission lock before Journal.new creates runs.
+        home = self.home.parent / "new-workspace"
+        params = dict(problem="True", system_env="basic", request_id="first_submission")
+        with patch.dict(os.environ, TENON_CODEX=sys.executable):
+            os.environ.pop("TENON_TOKEN_FILE", None)
+            run = Workspace.open(home).call("project.create", **params)["id"]
+            self.assertTrue(private(home))
+            self.assertTrue(private(home / "runs"))
+            self.assertEqual(Workspace.open(home).call("project.create", **params)["id"], run)
 
     def test_process_tree_and_native_paths(self):
         from tenon_runtime.assessment import process_sample
@@ -79,10 +111,9 @@ class NativeTests(unittest.TestCase):
 
     def test_native_lock_shared_access_and_owner(self):
         path = self.home / "权限.lock"
-        with path.open("xb") as owner:
+        with os.fdopen(open_local(path, os.O_CREAT | os.O_EXCL | os.O_RDWR), "wb") as owner:
             self.assertTrue(owned(owner.fileno()))
             self.assertGreaterEqual(user_id(), 0)
-        path.chmod(0o600)
         self.assertTrue(private(path))
         with path.open("r+b") as a, path.open("r+b") as b, path.open("r+b") as c:
             file_lock(a, shared=True)
@@ -91,6 +122,58 @@ class NativeTests(unittest.TestCase):
                 file_lock(c, blocking=False)
         with path.open("r+b") as writer:
             file_lock(writer, blocking=False)
+
+    def test_private_storage_and_replacement(self):
+        target = self.home / "session.json"
+        write_private(target, b"old")
+        write_private(target, b"new")
+        self.assertTrue(private(target))
+        self.assertEqual(target.read_bytes(), b"new")
+        with self.assertRaises(ValueError), private_output(target) as out:
+            out.write(b"partial")
+            raise ValueError("cancelled")
+        self.assertEqual(list(self.home.iterdir()), [target])
+        with private_tempfile() as tmp:
+            self.assertTrue(private(tmp.fileno()))
+            tmp.write(b"input")
+            tmp.seek(0)
+            self.assertEqual(tmp.read(), b"input")
+        with self.assertRaises(FileExistsError):
+            private_dir(target)
+        self.assertEqual(target.read_bytes(), b"new")
+
+    def test_database_rejects_linked_files(self):
+        db = self.home / "local.db"
+        self.assertFalse(check_database(db, "unsafe", create=False))
+        self.assertFalse(db.exists())
+        check_database(db, "unsafe")
+        self.assertTrue(private(db))
+        os.link(db, self.home / "other")
+        with self.assertRaises(RunError):
+            check_database(db, "unsafe")
+
+    def test_concurrent_rollback_journal(self):
+        path = self.home / "local.db"
+        check_database(path, "unsafe")
+        with closing(sqlite3.connect(path)) as writer, ThreadPoolExecutor(1) as pool:
+            writer.execute("CREATE TABLE sample(n INTEGER)")
+            writer.execute("INSERT INTO sample VALUES(1)")
+            self.assertTrue(path.with_name("local.db-journal").exists())
+            reader = pool.submit(check_database, path, "unsafe", create=False)
+            time.sleep(0.025)
+            writer.commit()
+            self.assertTrue(reader.result(timeout=2))
+            self.assertEqual(writer.execute("SELECT n FROM sample").fetchall(), [(1,)])
+
+    def test_untrusted_journal_stays_rejected(self):
+        path = self.home / "local.db"
+        check_database(path, "unsafe")
+        journal = path.with_name("local.db-journal")
+        journal.write_bytes(b"do not use")
+        with patch("tenon_runtime.state.owned", side_effect=lambda p, info: p != journal):
+            with self.assertRaises(RunError):
+                check_database(path, "unsafe")
+        self.assertEqual(journal.read_bytes(), b"do not use")
 
     def test_worker_handoff_survives_parent_close(self):
         journal = Journal.new(self.home)
@@ -126,6 +209,31 @@ os.close(fd)
         self.assertFalse(_alive(journal.path))
         with journal.lock():
             self.assertTrue(journal.owned())
+
+    @unittest.skipUnless(os.name == "nt", "Windows console inheritance")
+    def test_background_venv_does_not_open_a_window(self):
+        from tenon.portable import BACKGROUND_FLAGS
+
+        self.assertTrue(BACKGROUND_FLAGS & subprocess.CREATE_NO_WINDOW)
+        self.assertFalse(BACKGROUND_FLAGS & subprocess.DETACHED_PROCESS)
+        # The venv redirector launches another python.exe. Check that process too.
+        probe = """
+import ctypes as c
+from ctypes.wintypes import HWND
+console = c.windll.kernel32.GetConsoleWindow
+console.restype = HWND
+visible = c.windll.user32.IsWindowVisible
+visible.argtypes = [HWND]
+print(bool(visible(console())))
+"""
+        child = subprocess.run(
+            [*self.python, "-c", probe],
+            capture_output=True,
+            check=True,
+            timeout=20,
+            creationflags=BACKGROUND_FLAGS,
+        )
+        self.assertEqual(child.stdout.strip(), b"False")
 
     def test_cancel_an_active_request(self):
         from tenon_runtime.pilot import _Cancelled
@@ -170,7 +278,8 @@ os.close(fd)
         from tenon_runtime.proof import ProofProject
         from tenon_runtime.protocol import DEFAULT_TOOLCHAIN, new_input
 
-        source = new_input(self.home / "委托", "反身性", None, None, DEFAULT_TOOLCHAIN)
+        toolchain = os.getenv("TENON_TEST_TOOLCHAIN") or DEFAULT_TOOLCHAIN
+        source = new_input(self.home / "委托", "反身性", None, None, toolchain)
         project = ProofProject.prepare(source, self.home / "验证 project")
         name = "Main/Identity.lean"
         header = "import Init\ntheorem Main.identity (n : Nat) : n + 0 = n := by"

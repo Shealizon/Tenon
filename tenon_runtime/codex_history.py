@@ -11,6 +11,7 @@ import sqlite3
 import time
 import uuid
 
+from tenon.portable import open_local, private_dir
 from .background import lease
 from .codex import Codex, CodexError, originator, profile_path
 from .startup import codex_path
@@ -141,8 +142,7 @@ def _apply(db, client, work, previous, folder, scope, undo):
     batch = uuid.uuid4().hex
     path = folder / (batch + ".jsonl")
     counts = Counter()
-    with path.open("x", encoding="utf-8") as log:
-        path.chmod(0o600)
+    with os.fdopen(open_local(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY), "w", encoding="utf-8") as log:
         print(json.dumps(dict(scope=scope, sections=sections, undo=undo)), file=log, flush=True)
         for key, action in work.items():
             current = db.execute(
@@ -193,7 +193,7 @@ def organize(home, *, personal=False, apply=False, undo=None, limit=None):
         result = dict(preview=not (apply or undo), personal=personal, planned=dict(Counter(work.values())))
         if result["preview"] or not work:
             return result
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        private_dir(folder, parents=True)
         with lease(folder / "lock") as acquired:
             if acquired is None:
                 raise RunError("已有对话整理任务")

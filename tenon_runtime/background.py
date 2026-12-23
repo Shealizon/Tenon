@@ -7,10 +7,9 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
-import tempfile
 import threading
 
-from tenon.portable import handoff, lease_fd, open_local, owned, private
+from tenon.portable import BACKGROUND_FLAGS, handoff, lease_fd, open_local, owned, private, private_tempfile
 
 from .codex import worker_environment
 from .session_keys import worker_input
@@ -32,7 +31,7 @@ def spawn(entry, payload, *, pass_fds=(), key_home=None):
     # Do not expose input (including file contents) in argv, logs or named files.
     # A regular descriptor also avoids a pipe write blocking inside a transaction.
     fd = pass_fds[0] if pass_fds else None
-    with tempfile.TemporaryFile() as request, handoff(fd) as (child_fd, options):
+    with private_tempfile() as request, handoff(fd) as (child_fd, options):
         args = [sys.executable, "-I", "-B", "-X", "utf8", "-c", code, str(root)]
         if fd is not None:
             if pass_fds != (fd,) or payload.get("fd") != fd:
@@ -56,8 +55,7 @@ def spawn(entry, payload, *, pass_fds=(), key_home=None):
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
-                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                | getattr(subprocess, "DETACHED_PROCESS", 0),
+                creationflags=BACKGROUND_FLAGS,
                 **options,
             )
     # Long-lived callers reap the child. Short-lived clients can exit immediately.

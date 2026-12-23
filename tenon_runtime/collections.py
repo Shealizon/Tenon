@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from uuid import uuid4
 
-from tenon.portable import file_lock, open_local
+from tenon.portable import file_lock, open_local, private_dir
 from tenon.store import write
 
 from . import monitor_data as monitor
@@ -74,7 +74,7 @@ def _validate(groups, members):
 @contextmanager
 def _edit(home):
     home = Path(home)
-    home.mkdir(parents=True, exist_ok=True)
+    private_dir(home, parents=True)
     fd = open_local(home / ".collections.lock", os.O_CREAT | os.O_RDWR)
     try:
         file_lock(fd)

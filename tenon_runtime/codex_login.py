@@ -10,10 +10,10 @@ import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from tenon.portable import file_lock
+from tenon.portable import file_lock, private_dir, private_stage
 from tenon.store import write
-from .codex import Codex, CodexError, CodexTimeout, profile_path
-from .connections import _read, public, route_guard
+from .codex import Codex, CodexError, CodexTimeout, checked_profile, profile_path
+from .connections import _read, is_api, public, route_guard
 from .state import RunError
 
 
@@ -28,7 +28,7 @@ def _check(home, version):
     return state
 
 
-def _account_key(client):
+def _account_key(client, *, expected=()):
     """Keep only a digest of the ChatGPT identity reported by the login RPC."""
     info = client._rpc("account/read", dict(refreshToken=False))
     account = info.get("account") or {}
@@ -41,7 +41,15 @@ def _account_key(client):
     workspace = (info.get("workspaceRouting") or {}).get("chatgptAccountId")
     identity = (f"id:{user}" if user else "email:" + email.strip().casefold()) + "\0"
     identity += f"id:{workspace}" if workspace else "name:" + (account.get("workspaceName") or "")
-    return hashlib.sha256(identity.encode()).hexdigest()
+    key = hashlib.sha256(identity.encode()).hexdigest()
+    if expected and key not in expected and isinstance(email, str) and email.strip():
+        # Older CLIs reported only email and workspace name. Allow that exact
+        # match for a catalog read inside the same profile, never to move a login.
+        legacy = "email:" + email.strip().casefold() + "\0name:" + (account.get("workspaceName") or "")
+        key = hashlib.sha256(legacy.encode()).hexdigest()
+    if expected and key not in expected:
+        raise CodexError("账号不匹配", "authentication")
+    return key
 
 
 def _legacy_key(home):
@@ -81,7 +89,7 @@ def _install(home, version, source=None, *, account_key=None, models=None):
                 raise RunError("Codex 未保存登录凭证，请重新登录")
             key = histories.setdefault(account_key, uuid4().hex) if account_key else uuid4().hex
             folder = profile_path(home, state={"codex_profile": key})
-            folder.mkdir(mode=0o700, exist_ok=True)
+            private_dir(folder)
             src.chmod(0o600)
             state["codex_profile"] = key
             if models:
@@ -103,7 +111,7 @@ def _install(home, version, source=None, *, account_key=None, models=None):
         state["version"] += 1
         # Move only credentials and catalog. Keep histories in place, including
         # on logout. Restore the active account if persisting the switch fails.
-        with tempfile.TemporaryDirectory(prefix=".swap-", dir=home) as tmp:
+        with private_stage(home, ".swap-") as tmp:
             backups, installed = [], []
             try:
                 paths = [prior / "auth.json"]
@@ -115,7 +123,7 @@ def _install(home, version, source=None, *, account_key=None, models=None):
                     if path.is_symlink():
                         raise RunError("Codex 登录文件不可用")
                     if path.is_file():
-                        backup = Path(tmp) / str(len(backups))
+                        backup = tmp / str(len(backups))
                         os.replace(path, backup)
                         backups.append((backup, path))
                 if source:
@@ -161,23 +169,33 @@ class ModelList(dict):
 
 
 def _models(client):
-    """Get picker metadata once at login. An unavailable list cannot invalidate OAuth."""
+    """Only publish a complete catalog. A failed lookup cannot invalidate OAuth."""
     from .role_models import CODEX_EFFORTS, _name
 
     client._deadline = min(client._deadline, time.monotonic() + 4)
     try:
-        rows = []
+        rows, seen = [], set()
         params = dict(limit=100, includeHidden=False)
         for _ in range(8):
             page = client._rpc("model/list", params)
-            rows.extend(page.get("data") or [])
-            if not page.get("nextCursor") or page["nextCursor"] == params.get("cursor"):
+            if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+                return {}
+            rows.extend(page["data"])
+            cursor = page.get("nextCursor")
+            if cursor is None or cursor == "":
                 break
-            params["cursor"] = page["nextCursor"]
+            if not isinstance(cursor, str) or cursor in seen:
+                return {}
+            seen.add(cursor)
+            params["cursor"] = cursor
+        else:
+            return {}
     except (CodexError, OSError, ValueError):
         return {}
     models = ModelList()
-    for row in rows[:800]:
+    if len(rows) > 800:
+        return {}
+    for row in rows:
         if not isinstance(row, dict) or row.get("hidden") or not _name(row.get("model")):
             continue
         if row.get("isDefault") is True:
@@ -192,11 +210,60 @@ def _models(client):
     return models
 
 
+def refresh_models(home, *, version=None, tool=None, background=False):
+    """Refresh the selected Codex profile without modifying model assignments."""
+    from .startup import codex_path
+
+    state = _read(home) if version is None else _check(home, version)
+    if background and is_api(state["defaults"].get("model")):
+        return
+    try:
+        profile = checked_profile(home, state=state)
+        if not (profile / "auth.json").is_file():
+            raise RunError("请先登录 Codex")
+    except CodexError:
+        raise RunError("请先登录 Codex") from None
+    expected = {k for k, v in state.get("codex_histories", {}).items() if v == profile.name}
+    failure = "未能刷新 Codex 模型，已保留原列表"
+    try:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            Codex(Path(tmp), executable=tool or codex_path(None), timeout=10, home=home) as client,
+        ):
+            client._connect()
+            if not _account_key(client, expected=expected):
+                raise RunError(failure)
+            models = _models(client)
+    except (CodexError, RunError, OSError, ValueError, TypeError, AttributeError):
+        raise RunError(failure) from None
+    if not models:
+        raise RunError(failure)
+    # Never hold the writer lock across an RPC. A concurrent login or save wins.
+    with (home / ".connections.lock").open("ab") as fd:
+        file_lock(fd)
+        current = _check(home, state["version"])
+        if current.get("codex_profile") != state.get("codex_profile"):
+            raise RunError("模型设置已更新，请重新打开设置")
+        recommended = getattr(models, "recommended", None)
+        if current.get("codex_models") == models and current.get("codex_recommended") == recommended:
+            return
+        # A late lookup must not replace a newer result. Metadata alone does
+        # not invalidate a draft confirmed against explicit model settings.
+        if current != state:
+            raise RunError("模型设置已更新，请重新打开设置")
+        current.update(codex_models=models, codex_recommended=recommended)
+        if not current["defaults"].get("model"):
+            current["version"] += 1
+        try:
+            write(home / "connections.json", current)
+        except OSError:
+            raise RunError(failure) from None
+
+
 def _login(home, session, method, version, executable):
     outcome = dict(status="failed", error="授权未完成，请重试或换用另一种登录方式")
     try:
-        with tempfile.TemporaryDirectory(prefix=".login-", dir=home / "codex") as directory:
-            folder = Path(directory)
+        with private_stage(home / "codex", ".login-") as folder:
             with Codex(folder, executable=executable, timeout=300, login_profile=folder) as client:
                 client._connect(session["cancel"])
                 early = []
@@ -259,7 +326,7 @@ def account(home, data):
                     folder = profile_path(home).parent
                 except CodexError:
                     raise RunError("登录目录不可用") from None
-                folder.mkdir(mode=0o700, exist_ok=True)
+                private_dir(folder)
             session = dict(ticket=uuid4().hex, cancel=threading.Event(), view=dict(status="starting"))
             _pending[home] = session
             threading.Thread(

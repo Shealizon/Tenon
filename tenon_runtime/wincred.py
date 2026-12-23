@@ -6,9 +6,11 @@ from functools import lru_cache
 from .codex import CredentialError
 from .state import RunError
 
+_last_error = getattr(c, "get_last_error", None)
 _GENERIC = 1
 _LOCAL_MACHINE = 2  # Same user, same computer, no roaming.
 _NOT_FOUND = 1168
+_NO_SUCH_LOGON_SESSION = 1312
 _MAX_BLOB = 5 * 512
 
 
@@ -41,6 +43,21 @@ def _api():
     return api
 
 
+def _failed(op):
+    error = _last_error()
+    if error == _NO_SUCH_LOGON_SESSION:
+        raise RunError(CredentialError.WINDOWS_SESSION)
+    if op == "set":
+        raise RunError("无法保存 API 密钥，请检查 Windows 凭据管理器")
+    if op == "delete":
+        if error == _NOT_FOUND:
+            return
+        raise RunError("无法删除旧密钥，请检查 Windows 凭据管理器")
+    if error == _NOT_FOUND:
+        raise RunError(CredentialError.MESSAGES[1])
+    raise RunError("无法访问 Windows 凭据管理器，请检查当前登录会话")
+
+
 def access(target, op, key):
     """Never cache the blob. A rotation or revocation applies at the next acquisition."""
     api = _api()
@@ -58,18 +75,16 @@ def access(target, op, key):
         )
         try:
             if not api.CredWriteW(c.byref(item), 0):
-                raise RunError("无法保存 API 密钥，请检查 Windows 凭据管理器")
+                _failed(op)
         finally:
             c.memset(buf, 0, c.sizeof(buf))
     elif op == "delete":
-        if not api.CredDeleteW(target, _GENERIC, 0) and c.get_last_error() != _NOT_FOUND:
-            raise RunError("无法删除旧密钥，请检查 Windows 凭据管理器")
+        if not api.CredDeleteW(target, _GENERIC, 0):
+            _failed(op)
     else:
         result = c.POINTER(_Credential)()
         if not api.CredReadW(target, _GENERIC, 0, c.byref(result)):
-            if c.get_last_error() == _NOT_FOUND:
-                raise RunError(CredentialError.MESSAGES[1])
-            raise RunError("无法访问 Windows 凭据管理器，请检查当前登录会话")
+            _failed(op)
         try:
             item = result.contents
             size = item.CredentialBlobSize

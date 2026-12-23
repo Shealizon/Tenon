@@ -15,6 +15,8 @@ import subprocess
 import tempfile
 import time
 
+from tenon.portable import private_dir
+
 if os.name == "nt":
     from tenon._win32 import pipe_ready, stop_tree
 
@@ -100,6 +102,7 @@ class CredentialError(CodexError):
     """Local API key access failed before the provider received the request."""
 
     rejected = credential_error = True
+    WINDOWS_SESSION = "当前会话无法访问 Windows 凭据管理器，请在 Windows 桌面登录后重试"
     MESSAGES = (
         "钥匙串未授权，请在模型连接中重新授权",
         "未找到 API 密钥，请重新保存",
@@ -112,6 +115,7 @@ class CredentialError(CodexError):
 
         safe = (
             MISSING,
+            self.WINDOWS_SESSION,
             "无法访问 Windows 凭据管理器，请检查当前登录会话",
             "未安装 secret-tool，请安装 libsecret-tools 或改用仅本次使用",
             "无法访问 Secret Service，请解锁密钥环或改用仅本次使用",
@@ -592,8 +596,7 @@ class Codex:
     def _start(self):
         profile = self.login_profile or checked_profile(self.home)
         if not self.login_profile:
-            profile.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            profile.mkdir(mode=0o700, exist_ok=True)
+            private_dir(profile, parents=True)
         env = client_environment(profile)
         args = [
             self.executable,
@@ -619,6 +622,7 @@ class Codex:
             stderr=subprocess.DEVNULL,
             bufsize=0,
             start_new_session=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if os.name != "nt":
             os.set_blocking(self._process.stdin.fileno(), False)
@@ -659,10 +663,14 @@ class Codex:
             # Check provenance before resuming, so even a mistaken id cannot
             # activate another run's context or change its thread settings.
             prior = self._rpc("thread/read", {"threadId": thread_id, "includeTurns": False})["thread"]
+            if "originator" not in prior:
+                raise CodexError("Codex cannot report thread ownership", "unsupported_protocol")
             if prior.get("originator") != self._client or prior["id"] != thread_id:
                 raise CodexError("Thread belongs to another session")
             result = self._rpc("thread/resume", dict(params, threadId=thread_id, excludeTurns=True))
         thread = result["thread"]
+        if "originator" not in thread:
+            raise CodexError("Codex cannot report thread ownership", "unsupported_protocol")
         actual = thread["id"]
         if not isinstance(actual, str) or not actual or (thread_id is not None and actual != thread_id):
             raise CodexError("Codex returned an unexpected thread")
@@ -864,14 +872,15 @@ class Codex:
             raise CodexError("Invalid or inherited thread id")
         self._thread, self._turn = thread_id, None
         try:
-            self._connect(cancel)
-            if thread_id not in self._loaded:
-                try:
+            try:
+                self._connect(cancel)
+                if thread_id not in self._loaded:
                     self._open_thread(thread_id)
-                except CodexError as exc:
-                    if thread_id and exc.category == "thread_missing":
-                        self._event("request_rejected", category="thread_missing", local=True)
-                    raise
+            except CodexError as exc:
+                # After turn/start the same error can no longer establish that no request was sent.
+                if exc.category == "unsupported_protocol" or (thread_id and exc.category == "thread_missing"):
+                    self._event("request_rejected", category=exc.category, local=True)
+                raise
             return self._run_turn(prompt, schema, steer, effort, on_message, images)
         except (ConnectionError, TimeoutError):
             self._abort()

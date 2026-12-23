@@ -6,7 +6,7 @@ from pathlib import Path
 import time
 from uuid import uuid4
 
-from tenon.portable import file_lock, open_local, owned
+from tenon.portable import file_lock, open_local, owned, private_dir
 from .state import FINISHED, LIVE, UNPREPARED, RunError, record
 
 MAX_SLOTS = 8
@@ -97,7 +97,7 @@ def _reserved(folder, priority, limit):
 def model_slot(home, role, *, limit=4, cancelled=None):
     """A callable limit can resize the waiting ticket without losing its place."""
     root = Path(home) / ".model-slots"
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_dir(root, parents=True)
     if root.is_symlink() or not owned(root):
         raise RunError("模型队列不可用")
 
@@ -120,7 +120,7 @@ def model_slot(home, role, *, limit=4, cancelled=None):
                 if cancelled and cancelled():
                     raise RunError("已取消模型请求")
                 for index in range(_reserved(root, name, current), current):
-                    with (root / str(index)).open("ab") as slot:
+                    with os.fdopen(open_local(root / str(index), os.O_CREAT | os.O_RDWR), "r+b") as slot:
                         if _acquire(slot):
                             path.unlink(missing_ok=True)
                             path = None

@@ -7,9 +7,8 @@ from functools import lru_cache
 from pathlib import Path
 import re
 import sqlite3
-import stat
 
-from tenon.portable import owned, relative_path
+from tenon.portable import relative_path
 from . import (
     collections,
     connections,
@@ -18,7 +17,7 @@ from . import (
     monitor_library,
     monitor_report,
 )
-from .state import RUN_ID, RunError, encode, run_ids
+from .state import RUN_ID, RunError, check_database, encode, run_ids
 
 
 SECTIONS = (
@@ -107,16 +106,8 @@ def _owner(home, run):
 @contextmanager
 def _database(path):
     """Reading history or papers must never create files, migrate, seed or reindex."""
-    for suffix in ("", "-journal", "-wal", "-shm"):
-        p = Path(str(path) + suffix)
-        try:
-            info = p.lstat()
-        except FileNotFoundError:
-            if suffix:
-                continue
-            raise RunError("记录不可用") from None
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not owned(p, info) or p.resolve() != p:
-            raise RunError("记录不可用")
+    if path.resolve() != path or not check_database(path, "记录不可用", create=False):
+        raise RunError("记录不可用")
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.3)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")

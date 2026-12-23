@@ -18,7 +18,7 @@ import tempfile
 import threading
 from time import monotonic, sleep
 
-from tenon.portable import directory_fd, file_lock, private
+from tenon.portable import directory_fd, file_lock, private, private_stage
 from .proof import (
     ProofError,
     ProofProject,
@@ -292,8 +292,7 @@ def warm(home, *, progress=None, background=False):
                 progress(stage, **fields)
 
         timer = Startup(home, update)
-        with tempfile.TemporaryDirectory(dir=slot.parent, prefix=".standby-") as tmp:
-            root = Path(tmp)
+        with private_stage(slot.parent, ".standby-") as root:
             marker = root / ".tenon-standby"
             marker.touch()
             main = root / "main"

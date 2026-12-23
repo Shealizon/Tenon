@@ -8,7 +8,7 @@ import stat
 import struct
 import zlib
 
-from tenon.portable import owned
+from tenon.portable import open_local, owned, private_dir
 from .state import RunError
 
 
@@ -79,7 +79,7 @@ def _file(home, key):
     if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key):
         raise RunError("图片编号无效")
     folder = home / "pilot" / "images"
-    folder.mkdir(mode=0o700, exist_ok=True)
+    private_dir(folder)
     if folder.is_symlink() or not owned(folder):
         raise RunError("图片目录不可用")
     return folder / (key + ".png")
@@ -123,9 +123,7 @@ def attach(home, data, previous=()):
         key = sha256(image).hexdigest()
         path = _file(home, key)
         try:
-            with path.open("xb") as out:
-                if os.name != "nt":
-                    os.fchmod(out.fileno(), 0o600)
+            with os.fdopen(open_local(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "wb") as out:
                 out.write(image)
         except FileExistsError:
             read(home, key)

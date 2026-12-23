@@ -19,7 +19,15 @@ import sys
 import tempfile
 import time
 
-from tenon.portable import handoff, kill_tree, lease_fd, mount_directory, relative_path
+from tenon.portable import (
+    handoff,
+    kill_tree,
+    lease_fd,
+    mount_directory,
+    private_dir,
+    private_output,
+    relative_path,
+)
 from tenon.kernel_gate import memory_pressure as _memory_pressure, resource_failure
 from tenon.models import Node, Workspace
 from tenon.plan import Plan, unique_keys
@@ -107,7 +115,7 @@ class _Acceptance:
         self.memory_retry = False
 
     def start(self):
-        self.folder.mkdir(mode=0o700, exist_ok=True)
+        private_dir(self.folder)
         if self.folder.is_symlink() or not self.folder.is_dir():
             raise ProofError("核验暂存路径异常")
         (self.folder / "progress.json").unlink(missing_ok=True)
@@ -247,9 +255,8 @@ def read(path):
 
 def write(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", newline="\n", dir=path.parent, delete=False, encoding="utf-8") as f:
+    with private_output(path, text=True) as f:
         f.write(text)
-    Path(f.name).replace(path)
 
 
 @contextmanager

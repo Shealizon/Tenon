@@ -2,7 +2,7 @@
 
 import sqlite3
 
-from tenon.portable import owned
+from tenon.portable import owned, private_dir
 from . import references as refs
 from .pilot import _project
 from .state import RunError, encode, now, run_ids, run_path
@@ -10,7 +10,7 @@ from .state import RunError, encode, now, run_ids, run_path
 
 def _area(home):
     path = home / "library"
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_dir(path, parents=True)
     if path.is_symlink() or not owned(path):
         raise RunError("文献库目录不可用")
     return path

@@ -7,6 +7,7 @@ The publication token binds the checked proposal to an immutable base version.
 """
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import contextmanager
 from hashlib import sha256
 import json
@@ -15,7 +16,6 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
-import stat
 import subprocess
 import tempfile
 import time
@@ -23,7 +23,7 @@ from types import SimpleNamespace
 import unicodedata
 
 from tenon import kernel_gate
-from tenon.portable import directory_fd, file_lock, kill_tree, mount_directory, owned
+from tenon.portable import directory_fd, file_lock, kill_tree, mount_directory, owned, private_dir
 from . import monitor_report as report
 from .declarations import MODULE, _masked, file_key, module_imports, module_name
 from .lean_index import parse_module, resolve_refs
@@ -46,7 +46,7 @@ from .protocol import (
     mathlib_config,
     mathlib_environment,
 )
-from .state import RunError, encode, home_path, now, run_ids
+from .state import RunError, check_database, encode, home_path, now, run_ids
 
 _ID = re.compile(r"[a-f0-9]{24}")
 _FIELDS = {
@@ -89,11 +89,56 @@ def _systems(home):
     try:
         mathlib_environment(home, DEFAULT_TOOLCHAIN, revision=MATHLIB_REVISION)
     except RunError:
-        lib.update(ready=False, stage=_preparing.get(home, ""))
+        lib.update(ready=False, stage="")
+        active = _preparing.get(home)
+        if active:
+            started, label, row = active
+            lib.update(stage=label, progress=dict(row, elapsed=int(time.monotonic() - started)))
     return [lib, _system("basic")]
 
 
-def _lake(folder, *args, data=None):
+def _cache_progress(stream, progress):
+    """Interpret only counters from Lake and the pinned Mathlib cache client."""
+    tail, last, total, downloaded = b"", None, 0, 0
+    for chunk in iter(lambda: stream.read1(16384), b""):
+        # Cache prints a leading CR and flushes without a trailing newline.
+        # Process complete counters immediately, retaining a bounded partial line.
+        lines = (tail + chunk).replace(b"\r", b"\n").split(b"\n")
+        tail = lines[-1][-512:]
+        for line in lines:
+            transfer = re.match(rb"Downloaded: (\d{1,9}) file\(s\) \[attempted (\d{1,9})/(\d{1,9}) =", line)
+            start = re.match(rb"Attempting to download (\d{1,9}) file\(s\)", line)
+            if transfer or start:
+                if transfer:
+                    success, attempted, size = map(int, transfer.groups())
+                    if not success <= attempted <= size:
+                        continue
+                else:
+                    success, size = 0, int(start[1])
+                # Further cache locations receive only the previous misses.
+                total = total or size
+                done = total - size + success
+                if not 0 < size <= total or done < downloaded:
+                    continue
+                downloaded = done
+                item = dict(stage="download", done=done, total=total)
+            elif line.startswith(
+                (b"No files to download", b"Decompressed ", b"Decompressing ", b"Still decompressing ")
+            ):
+                item = dict(stage="unpack")
+            elif not total and (job := re.search(rb"\[(\d{1,9})/(\d{1,9})\] (Built|Ran|Replayed) ", line)):
+                done, count = int(job[1]), int(job[2])
+                if not 0 < done <= count:
+                    continue
+                item = dict(stage="index") if done == count else dict(stage="build", done=done, total=count)
+            else:
+                continue
+            if item != last:
+                progress(item)
+                last = item
+
+
+def _lake(folder, *args, data=None, progress=None):
     env = {
         k: v
         for k, v in os.environ.items()
@@ -106,31 +151,68 @@ def _lake(folder, *args, data=None):
         GIT_CONFIG_NOSYSTEM="1",
         MATHLIB_NO_CACHE_ON_UPDATE="1",
     )
-    with subprocess.Popen(
-        ["lake", *args],
-        cwd=folder,
-        env=env,
-        start_new_session=True,
-        text=True,
-        encoding="utf-8",
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    ) as proc:
+    watch = progress is not None and args == ("exe", "cache", "get")
+    with (
+        subprocess.Popen(
+            ["lake", *args],
+            cwd=folder,
+            env=env,
+            start_new_session=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE if watch else subprocess.DEVNULL,
+            stderr=subprocess.STDOUT,
+        ) as proc,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
         try:
-            proc.communicate(data, timeout=1800)
-        except subprocess.TimeoutExpired:
+            if watch:
+                deadline = time.monotonic() + 1800
+                pool.submit(_cache_progress, proc.stdout, progress).result(timeout=1800)
+                proc.wait(timeout=max(0, deadline - time.monotonic()))
+            else:
+                proc.communicate(data.encode("utf-8") if data is not None else None, timeout=1800)
+        except BaseException as exc:
+            # A closed observer must not leave Lake blocked writing to a full pipe.
             try:
                 kill_tree(proc)
             except ProcessLookupError:
                 pass
-            raise RunError("准备 Mathlib 超时，请检查网络并重试") from None
+            if isinstance(exc, (subprocess.TimeoutExpired, FutureTimeout)):
+                raise RunError("准备 Mathlib 超时，请检查网络并重试") from None
+            raise
         if proc.returncode:
             raise RunError("准备 Mathlib 失败，请检查 Lean、网络及可用空间后重试")
 
 
-def _install_mathlib(home):
+def _install_mathlib(home, progress=None):
     """One explicit download. Publish only a complete, importable dependency set."""
+
+    started = time.monotonic()
+
+    def report(row):
+        # Same progress for first-use callers (systems) and the desktop subprocess.
+        label = {
+            "deps": "获取锁定依赖",
+            "verify": "检查导入",
+            "publish": "核对依赖",
+        }.get(row["stage"], "下载编译缓存")
+        _preparing[home] = (started, label, row)
+        if progress is not None:
+            progress(row)
+
+    @contextmanager
+    def staging(parent):
+        with tempfile.TemporaryDirectory(dir=parent) as folder:
+            try:
+                yield Path(folder)
+            except Exception:
+                # A failed cache extraction can leave thousands of files to remove.
+                # Keep the failing phase for diagnostics, but drop the obsolete counts.
+                if home in _preparing:
+                    report(dict(stage=_preparing[home][2]["stage"], cleaning=True))
+                raise
+
     root = mathlib_cache_path(home, DEFAULT_TOOLCHAIN)
     parent = inside(home, root.parent.relative_to(home))
     parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -149,12 +231,11 @@ def _install_mathlib(home):
             root.parent.mkdir(mode=0o700, exist_ok=True)
         if root.exists():
             raise RunError("已安装的系统预设不完整，请改用本机目录或检查缓存")
-        with tempfile.TemporaryDirectory(dir=parent) as folder:
-            stage = Path(folder)
+        with staging(parent) as stage:
             basic_workspace(stage, DEFAULT_TOOLCHAIN)
             main = stage / "main"
             mathlib_config(main, MATHLIB_REVISION)
-            _preparing[home] = "获取锁定依赖"
+            report(dict(stage="deps"))
             _lake(main, "update")
             lock = (main / "lake-manifest.json").read_bytes()
             deps = json.loads(lock)
@@ -164,12 +245,13 @@ def _install_mathlib(home):
                 or git_packages(main)[1]["mathlib"]["rev"] != MATHLIB_REVISION
             ):
                 raise RunError("Mathlib 版本不匹配")
-            _preparing[home] = "下载编译缓存"
-            _lake(main, "exe", "cache", "get")
-            _preparing[home] = "检查导入"
+            report(dict(stage="build"))
+            _lake(main, "exe", "cache", "get", progress=report)
+            report(dict(stage="verify"))
             _lake(main, "env", "lean", "--stdin", data="import Mathlib\n")
             if (main / "lake-manifest.json").read_bytes() != lock:
                 raise RunError("Mathlib 锁定版本发生变化")
+            report(dict(stage="publish"))
             list(_package_inputs(main, {}))
             main.rename(root)
             try:
@@ -202,19 +284,11 @@ def _version(n):
 @contextmanager
 def _db(home):
     root = inside(home, "presets")
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_dir(root, parents=True)
     path = inside(root, "catalog.sqlite3")
     if not owned(root):
         raise RunError("预设目录异常")
-    for suffix in ("", "-journal", "-wal", "-shm"):
-        file = Path(str(path) + suffix)
-        try:
-            info = file.lstat()
-        except FileNotFoundError:
-            # Concurrent audit and status calls can close the SQLite journal.
-            continue
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not owned(file, info):
-            raise RunError("预设目录异常")
+    check_database(path, "预设目录异常")
     db = sqlite3.connect(path, timeout=5)
     db.row_factory = sqlite3.Row
     try:
@@ -1116,7 +1190,7 @@ def _restore(home, data):
         return _commit(db, item)
 
 
-def dispatch(home, data):
+def dispatch(home, data, *, progress=None):
     if (
         not isinstance(data, dict)
         or not isinstance(data.get("action"), str)
@@ -1133,7 +1207,7 @@ def dispatch(home, data):
             return preset_audit.dispatch(home, data)
         if action in ("systems", "install_mathlib"):
             if action == "install_mathlib":
-                _install_mathlib(home)
+                _install_mathlib(home, progress)
             return dict(systems=_systems(home))
         if action == "list":
             return _list(home, data)

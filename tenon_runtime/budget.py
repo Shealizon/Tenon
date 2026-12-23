@@ -367,8 +367,12 @@ def settle(db, name, success):
 
 
 def local_denial(data):
-    """A local credential or thread lookup failed before sending to the provider."""
-    return data.get("local") is True and data.get("category") in ("authentication", "thread_missing")
+    """An explicit local rejection before sending a model request."""
+    return data.get("local") is True and data.get("category") in (
+        "authentication",
+        "thread_missing",
+        "unsupported_protocol",
+    )
 
 
 def observe(db, name, kind, data):
@@ -401,7 +405,7 @@ def observe(db, name, kind, data):
         and active.get(name) == "requested"
         and name not in meter.get("api_pending", {})
     ):
-        # The private profile could not open an old thread. No turn was sent.
+        # Codex preflight failed before turn/start.
         active.pop(name)
         config["charged_turns"] -= 1
     elif kind == "request_rejected" and name in meter.get("api_pending", {}):

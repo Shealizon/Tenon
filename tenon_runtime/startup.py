@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 from typing import Optional
 
+from tenon.portable import open_local, private_dir
 from . import budget, connections, slots
 from .codex import DEFAULT_MODEL
 from .proof import NoWorkspace, ProofProject
@@ -51,10 +52,39 @@ STRATEGIES = ("auto", "solo", "grouped", "hierarchical")
 
 def codex_path(value):
     path = value or os.environ.get("TENON_CODEX")
+    if not path and os.name == "nt":
+        # Command-line workers can use the same private installation as the desktop.
+        tools = Path(os.getenv("TENON_TOOLS_HOME") or Path.home() / ".local/share/tenon/desktop")
+        local = tools / "bin/codex.exe"
+        if local.is_file():
+            path = str(local)
     resolved = shutil.which(path) if path else shutil.which("codex") or shutil.which(APP_CODEX)
     if not resolved:
         raise RunError("找不到 Codex CLI，请指定 --codex 路径")
     return str(Path(resolved).absolute())
+
+
+def bind_codex(journal, config):
+    """Resolve automatic bindings in the launcher, before worker env filtering."""
+    if connections.api_only(config.get("model"), config.get("role_models") or {}):
+        return None
+    saved = config.get("codex")
+    automatic = config.get("codex_auto")
+    if automatic is None:
+        # Older runs recorded only an absolute path. Only infer defaults for
+        # known creation routes without --codex, never from the filename.
+        automatic = saved == "codex" or (config.get("request_id") and config.get("request_hash"))
+        if not automatic and saved:
+            from . import collections
+
+            try:
+                examples = collections.example_links(collections.read(journal.home))["ids"]
+            except RunError:
+                return saved
+            automatic = any(i in examples for i in (journal.id, *config.get("restored_ancestors", [])))
+    if automatic:
+        config.update(codex=codex_path(None), codex_auto=True)
+    return config.get("codex")
 
 
 def _limits(args):
@@ -190,6 +220,7 @@ def start(args, *, title="", uploads=(), journal=None, intake=None, progress=Non
             management="layered",
             context_scope="branch",
             codex=executable,
+            codex_auto=not args.codex,
             plan=project.plan.relative_to(project.root).as_posix(),
             owner=owner,
             inventory=fresh and owner == "llm",
@@ -205,9 +236,15 @@ def start(args, *, title="", uploads=(), journal=None, intake=None, progress=Non
             # Keep user documents out of every Lake root, including when a
             # submitted document happens to be called lakefile.lean.
             folder = journal.path / "input" / ".uploads"
-            folder.mkdir(mode=0o700)
+            private_dir(folder, exist_ok=False)
             for path in uploads:
-                shutil.copyfile(path, folder / path.name)
+                with (
+                    path.open("rb") as src,
+                    os.fdopen(
+                        open_local(folder / path.name, os.O_CREAT | os.O_EXCL | os.O_WRONLY), "wb"
+                    ) as out,
+                ):
+                    shutil.copyfileobj(src, out)
             config["files"] = [path.name for path in uploads]
             origin = folder / uploads[0].name if len(uploads) == 1 else journal.path / "input/paper.tex"
         if intake:

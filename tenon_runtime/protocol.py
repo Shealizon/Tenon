@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 
+from tenon.portable import write_private
 from .codex import _matches
 from . import model_view
 from .source import paper_context as paper_context
@@ -829,7 +830,7 @@ def new_input(folder: Path, problem, paper, goal, toolchain, *, inventory=False,
         text = paper.read_text(encoding="utf-8")
         if not text.strip():
             raise RunError("论文内容为空")
-        (folder / "paper.tex").write_text(text, encoding="utf-8")
+        write_private(folder / "paper.tex", text.encode("utf-8"))
     key = goal or ("paper" if paper else "problem")
     task = {
         "statement": problem or f"完成论文 {paper.name} 的主要结果和必要支撑引理",

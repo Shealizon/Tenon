@@ -168,10 +168,10 @@ def save(db, config, current, changes, *, home=None, efforts=None, adopt=None):
         connections.require_active(home, defaults["model"], updated["role_models"])
         previous = config.get("model")
         config.update(**updated, models_version=current["version"] + 1)
-        if not connections.is_api(defaults["model"]):
+        if not connections.is_api(defaults["model"]) and config.get("codex_auto") is not False:
             from .startup import codex_path
 
-            config["codex"] = codex_path(None)
+            config.update(codex=codex_path(None), codex_auto=True)
         db.execute("UPDATE run SET config=?,updated=?", (encode(config), now()))
         record(
             db,

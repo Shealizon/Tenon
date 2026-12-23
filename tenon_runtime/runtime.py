@@ -23,7 +23,7 @@ from tenon.kernel_gate import (
     lean_errors,
 )
 from tenon.plan import Plan
-from tenon.portable import handoff, received
+from tenon.portable import BACKGROUND_FLAGS, handoff, private_dir, received
 
 from . import budget
 from .acquisition import Acquisitions
@@ -268,6 +268,8 @@ class Agents:
         if self.outage:
             if self.credential_issue:
                 raise CredentialError(self.credential_issue)
+            if self.outage == "unsupported_protocol":
+                raise CodexError("本机 Codex CLI 不支持会话归属校验，请更新运行环境后继续", self.outage)
             raise CodexError("模型服务异常，已停止新请求。恢复后可用 resume 续跑", self.outage)
 
     def _success(self):
@@ -479,7 +481,7 @@ class Agents:
         if client and (client.cwd != directory or client.model != model):
             self.clients.pop(name).close()
         if name not in self.clients:
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            private_dir(directory, parents=True)
 
             def on_event(kind, data):
                 if not isolated and kind in ("thread_started", "thread_resumed"):
@@ -949,9 +951,13 @@ def message_of(result):
 
 
 class Supervisor:
-    def __init__(self, journal):
+    def __init__(self, journal, *, launched=False):
         self.db = journal
         self.config = journal.info()["config"]
+        if not launched:
+            from .startup import bind_codex
+
+            bind_codex(journal, self.config)
         self.control = Control(journal)
         self.agents = Agents(journal, self.control, self.config)
         self.paper = journal.path / "input" / "paper.tex"
@@ -5683,8 +5689,7 @@ def launch(db, extra_turns=0, *, fresh=False, fresh_task=None, plan_task=None, r
                     cwd=Path(__file__).resolve().parents[1],
                     env=env,
                     stdin=source,
-                    creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                    | getattr(subprocess, "DETACHED_PROCESS", 0),
+                    creationflags=BACKGROUND_FLAGS,
                     stdout=log,
                     stderr=log,
                     start_new_session=True,
@@ -5702,7 +5707,7 @@ def supervise(path, fd, home=None):
     journal = Journal(path, home=home)
     stop_sampling = None
     try:
-        supervisor = Supervisor(journal)
+        supervisor = Supervisor(journal, launched=True)
         if supervisor.config.get("evaluate_on_completion"):
             try:
                 from .assessment import start_sampling

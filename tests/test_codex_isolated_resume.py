@@ -7,6 +7,9 @@ import sys
 import unittest
 from unittest.mock import patch
 
+from tenon_runtime.recovery import inspect_run
+from tenon_runtime.report import model_stats
+
 if __package__:
     from . import test_budget, test_runtime as runtime
 else:
@@ -82,6 +85,32 @@ class IsolatedResume(unittest.TestCase):
         self.assertEqual(history.read_text(), before)
         self.assertEqual(list(self.personal.iterdir()), [])
 
+    def test_legacy_client_failure_preserves_request_for_resume(self):
+        db = self.start("--max-turns", "2", "--max-agents", "1")
+        compatible = self.peer.read_text()
+        self.peer.write_text(compatible.replace('"originator": origin, ', ""))
+        result = self.cli("resume", "--wait", code=1)
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(result["config"]["charged_turns"], 0)
+        self.assertFalse(list((db.path / "sessions").rglob("inputs")))
+        self.assertEqual(list(self.personal.iterdir()), [])
+        audit = inspect_run(db)
+        self.assertTrue(audit["ok"], audit)
+        self.assertEqual(audit["requests"], 0)
+        with db.connect() as conn:
+            stats = model_stats(conn, result["state"], 1)
+        self.assertEqual(stats["calls"], 1)
+        self.assertEqual(stats["performance"]["usage"]["tokens"], 0)
+        self.assertFalse(stats["performance"]["usage"]["partial"])
+        self.peer.write_text(compatible)
+        retry = self.cli("resume", "--wait")
+        self.assertEqual(retry["state"], "completed")
+        self.assertEqual(retry["config"]["charged_turns"], 2)
+        self.assertEqual(self.cli("review")["counts"], {"rejected": 1, "accepted": 1})
+        audit = inspect_run(db)
+        self.assertTrue(audit["ok"], audit)
+        self.assertEqual(audit["requests"], 2)
+
     def test_rebuild_missing_thread_from_checkpoint(self):
         db, history = self.checkpoint()
         # Simulate a pre-isolation checkpoint whose rollout exists only in the desktop profile.
@@ -102,13 +131,21 @@ class ThreadLookupBudget(unittest.TestCase):
     setUp = test_budget.BudgetTests.setUp
 
     def test_only_unstarted_lookup_can_refund_once(self):
-        for local, started, charge in ((True, False, 0), (True, True, 1), (False, False, 1)):
-            with self.subTest(local=local, started=started):
+        for category, local, started, charge in (
+            ("thread_missing", True, False, 0),
+            ("thread_missing", True, True, 1),
+            ("thread_missing", False, False, 1),
+            ("unsupported_protocol", True, False, 0),
+            ("unsupported_protocol", True, True, 1),
+            ("unsupported_protocol", False, False, 1),
+            ("transport", True, False, 1),
+        ):
+            with self.subTest(category=category, local=local, started=started):
                 before = self.db.info()["config"].get("charged_turns", 0)
                 self.db.begin_turn("manager", "plan")
                 if started:
                     self.db.event("turn_started", "manager")
                 for _ in range(2):
-                    self.db.event("request_rejected", "manager", category="thread_missing", local=local)
+                    self.db.event("request_rejected", "manager", category=category, local=local)
                 self.db.end_turn("manager", 1, False)
                 self.assertEqual(self.db.info()["config"]["charged_turns"], before + charge)

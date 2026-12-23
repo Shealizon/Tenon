@@ -5,20 +5,19 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-import stat
 import re
 import threading
 import time
 import uuid
 
-from tenon.portable import alive, owned, unlinked
+from tenon.portable import alive, owned, private_dir, unlinked
 from . import budget, connections, model_language, role_models, pilot_drafts as drafts, pilot_images
 from .background import lease, preview, publish, spawn
 from .codex import Codex, CodexCancelled, CodexError, CodexTimeout, CredentialError, DEFAULT_MODEL
 from .commission import validate_documents
 from .monitor_data import _local_owner, _read, _visible
 from .slots import SlotsChanged, model_slot
-from .state import FINISHED, LIVE, RunError, encode, now, record
+from .state import FINISHED, LIVE, RunError, check_database, encode, now, record
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS threads (
@@ -144,7 +143,7 @@ def _project(home, run):
 
 def _area(home):
     folder = home / "pilot"
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_dir(folder, parents=True)
     if folder.is_symlink() or not owned(folder):
         raise RunError("对话目录不可用")
     return folder
@@ -153,15 +152,7 @@ def _area(home):
 @contextmanager
 def _store(home):
     path = _area(home) / "history.sqlite3"
-    for suffix in ("", "-journal", "-wal", "-shm"):
-        file = Path(str(path) + suffix)
-        try:
-            info = file.lstat()
-        except FileNotFoundError:
-            # Another request can close a transient SQLite journal at any time.
-            continue
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not owned(file, info):
-            raise RunError("对话记录不可用")
+    check_database(path, "对话记录不可用")
     with closing(sqlite3.connect(path, timeout=5)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA trusted_schema=OFF")
@@ -1643,7 +1634,17 @@ class _Request:
                     "invalid_request": "API 拒绝请求，请检查模型与连接设置",
                 }.get("timeout" if isinstance(exc, CodexTimeout) else exc.category, "API 暂时不可用，请重试")
             else:
-                error = budget._QUOTA_PERMANENT.get(exc.category, "助手暂时不可用，请重试")
+                error = {
+                    "unsupported_protocol": "Codex CLI 不兼容，请在环境设置中更新",
+                    "model_unavailable": "当前 Codex 模型不可用，请在设置中切换模型",
+                    "invalid_request": "Codex 拒绝了请求，请检查模型和 CLI 版本",
+                    "transport": "Codex 连接中断，请重试",
+                    "timeout": "Codex 响应超时，请重试",
+                    "api_connection": "无法连接模型服务，请检查网络",
+                }.get(
+                    "timeout" if isinstance(exc, CodexTimeout) else exc.category,
+                    budget._QUOTA_PERMANENT.get(exc.category, "助手暂时不可用，请重试"),
+                )
         except RunError as exc:
             error = str(exc)
         except Exception:
@@ -1694,8 +1695,8 @@ class _Request:
 
         def event(kind, data):
             nonlocal request
-            # API preflight can reject an unsupported capability or stale
-            # session without issuing a request. Never bill those as calls.
+            # Both clients emit turn_started after preflight. A failed CLI
+            # handshake or rejected session must not inflate request counts.
             if request is None and kind in ("turn_started", "token_usage"):
                 with _store(self.home) as db:
                     request = db.execute(
@@ -1753,8 +1754,6 @@ class _Request:
                 self._phase("searching", "web_search")
             else:
                 self._phase("thinking", "thinking")
-            if not api:
-                event("turn_started", {})
             client.on_event = event
             # Keep external content invisible until citations match the search events.
             try:
@@ -1768,7 +1767,7 @@ class _Request:
                     effort=effort,
                 )
             except CodexError as exc:
-                if api and request is not None:
+                if request is not None:
                     # Only schema-owned paths and fixed categories. Never log payloads or errors.
                     diagnostic = (
                         getattr(exc, "diagnostic", "")
@@ -1871,7 +1870,7 @@ class _Request:
             )
         # The model cannot choose the cwd, executable, tools or previous thread.
         cwd = _area(self.home) / self.key
-        cwd.mkdir(mode=0o700, exist_ok=True)
+        private_dir(cwd)
         if cwd.is_symlink() or not owned(cwd):
             raise RunError("助手会话目录不可用")
         with _client(self.home, cwd, model) as client:

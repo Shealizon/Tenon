@@ -108,13 +108,13 @@ def project_operation(home, run, verb, params):
             report = inspect_run(journal, live=state in LIVE)
             return {k: [visible(i["message"]) for i in report[k]] for k in ("issues", "warnings")}
         if verb == "quota" and not params:
-            from .startup import codex_path
+            from .startup import bind_codex
 
             if state in FINISHED or state in LIVE:
                 raise RunError("请在暂停后重新读取")
-            model = journal.info()["config"].get("model")
-            connections.require_active(home, model)
-            budget.refresh(journal, None if connections.is_api(model) else codex_path(None), manual=True)
+            config = journal.info()["config"]
+            connections.require_active(home, config.get("model"))
+            budget.refresh(journal, bind_codex(journal, config), manual=True)
             return {"ok": True}
         raise InvalidAction("请检查项目参数")
     finally:

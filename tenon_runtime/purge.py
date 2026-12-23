@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -11,7 +12,7 @@ import threading
 import time
 
 from . import feedback, pilot, pilot_images
-from .monitor_data import _alive, _local_owner, _read, _visible
+from .monitor_data import _alive, _local_owner, _read, _read_folder, _visible
 from .project_actions import _action_locks
 from .purge_queue import Cleanup, identity as _identity
 from .state import Journal, LIVE, RUN_ID, RunError, encode, run_ids
@@ -66,55 +67,74 @@ def _chat_scope(home, run):
         return _identity(folder), _identity(folder / "runtime.sqlite3")
 
 
+def _project_target(home, db, key, folder, journal, row):
+    config = json.loads(row["config"])
+    if not _local_owner(folder, journal):
+        raise RunError("仅项目所有者可操作")
+    external = folder.parent != home / "runs"
+    path = home / "runs" / (key + ".location") if external else folder
+    threads = _threads(db, key)
+    item = dict(
+        id=key,
+        title=_visible(config.get("title") or row["goal"] or key, 80, boundary=None),
+        chats=len(threads),
+        messages=sum(t["messages"] for t in threads.values()),
+        external=external,
+    )
+    # Display snapshots may label a disconnected worker as interrupted.
+    # Never let a missing heartbeat authorize deleting a running journal.
+    state = journal.execute("SELECT state FROM run WHERE id=?", (key,)).fetchone()[0]
+    if state in LIVE + ("preparing",) or _alive(folder):
+        item["blocked"] = "running"
+    elif any(t["pending"] for t in threads.values()):
+        item["blocked"] = "busy"
+    identity = _identity(path)
+    version = _stamp(
+        (
+            identity,
+            _identity(folder),
+            _identity(folder / "runtime.sqlite3"),
+            row["updated"],
+            row["config"],
+            state,
+            threads,
+            journal.execute("SELECT MAX(id) FROM events").fetchone()[0],
+        )
+    )
+    return _Target(item, tuple(threads), version), path, identity
+
+
 def _project(home, db, key, *, archived, remove=None):
     """Read under the local journal mutex. The action lock also guards the rename."""
     with _read(home, key) as (folder, journal, row):
-        config = json.loads(row["config"])
-        if archived and config.get("archived") is not True:
+        if archived and json.loads(row["config"]).get("archived") is not True:
             return None
-        if not _local_owner(folder, journal):
-            raise RunError("仅项目所有者可操作")
-        external = folder.parent != home / "runs"
-        path = home / "runs" / (key + ".location") if external else folder
-        threads = _threads(db, key)
-        item = dict(
-            id=key,
-            title=_visible(config.get("title") or row["goal"] or key, 80, boundary=None),
-            chats=len(threads),
-            messages=sum(t["messages"] for t in threads.values()),
-            external=external,
-        )
-        # Display snapshots may label a disconnected worker as interrupted.
-        # Never let a missing heartbeat authorize deleting a running journal.
-        state = journal.execute("SELECT state FROM run WHERE id=?", (key,)).fetchone()[0]
-        if state in LIVE + ("preparing",) or _alive(folder):
-            item["blocked"] = "running"
-        elif any(t["pending"] for t in threads.values()):
-            item["blocked"] = "busy"
-        identity = _identity(path)
-        version = _stamp(
-            (
-                identity,
-                _identity(folder),
-                _identity(folder / "runtime.sqlite3"),
-                row["updated"],
-                row["config"],
-                state,
-                threads,
-                journal.execute("SELECT MAX(id) FROM events").fetchone()[0],
-            )
-        )
-        target = _Target(item, tuple(threads), version)
-        if remove is not None:
-            expected, moves = remove
-            if target != expected or "blocked" in item:
-                raise RunError(_CHANGED)
+        target, path, identity = _project_target(home, db, key, folder, journal, row)
+        if remove is None:
+            return target
+        expected, moves = remove
+        if target != expected or "blocked" in target.item:
+            raise RunError(_CHANGED)
+        if target.item["external"]:
             # Only the registration file belongs to us at a custom location.
-            if external:
+            moves.stage(path, identity)
+            return target
+        with Journal(folder, home=home).lock():
+            if os.name != "nt":
                 moves.stage(path, identity)
-            else:
-                with Journal(folder, home=home).lock():
-                    moves.stage(path, identity)
+                return target
+        # Windows refuses to rename a directory containing any open file,
+        # including our own lease and SQLite reader. Keep the local mutex.
+        journal.close()
+        try:
+            hidden = moves.stage(path, identity)
+        except PermissionError as exc:
+            raise RunError("项目文件被占用或权限不足，请关闭相关程序后重试") from exc
+        # Recheck at the detached path before committing. A writer that won
+        # the gap either prevented the rename or changed the snapshot.
+        with _read_folder(hidden, key) as data:
+            if _project_target(home, db, key, *data)[0] != expected:
+                raise RunError(_CHANGED)
         return target
 
 

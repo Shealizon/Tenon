@@ -30,12 +30,8 @@ class ModelResilienceTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         folder = self.root = Path(tmp.name).resolve()
         (folder / "mode").write_text("")
-        server = _SERVER.replace(
-            'error={"code": -1, "message": "TEST_SECRET"}',
-            'error={"code": -32600, "message": "no rollout found for thread id TEST_SECRET"}',
-        )
         peer = folder / "peer"
-        peer.write_text(f"#!{sys.executable}\n" + server)
+        peer.write_text(f"#!{sys.executable}\n" + _SERVER)
         peer.chmod(0o700)
         db = self.db = Journal.new(folder)
         source = new_input(db.path / "input", "root", None, None, "leanprover/lean4:v4.35.0", inventory=True)
@@ -115,6 +111,7 @@ class ModelResilienceTests(unittest.TestCase):
         second = self.agents.clients["prover:b"]._thread
         self.agents.close()
         (self.root / first).rename(self.root / "Tremoved")
+        (self.root / "mode").write_text("missing_rollout")
         self.assertEqual(self.ask("a"), {"reply": "hello"})
         self.assertEqual(self.events("model_retry")[0]["category"], "thread_missing")
         self.assertNotEqual(self.agents.clients["prover:a"]._thread, first)

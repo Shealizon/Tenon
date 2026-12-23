@@ -4,13 +4,23 @@ from contextlib import contextmanager
 import ntpath
 import os
 from pathlib import Path, PureWindowsPath
+import secrets
+import shutil
 import signal
 import subprocess
+import tempfile
 
 if os.name == "nt":
     from . import _win32
 else:
     import fcntl
+
+
+# A detached venv redirector can give the real python.exe a fresh console.
+# Keep a separate process group with an invisible console that children inherit.
+BACKGROUND_FLAGS = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
+    subprocess, "CREATE_NO_WINDOW", 0
+)
 
 
 def relative_path(name):
@@ -34,6 +44,67 @@ def open_local(path, flags, mode=0o600):
     if os.name == "nt":
         return _win32.open_file(path, flags)
     return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, mode)
+
+
+def private_dir(path, *, parents=False, exist_ok=True):
+    """Create Tenon storage without changing permissions on existing objects."""
+    try:
+        if os.name == "nt":
+            _win32.mkdir(path)
+        else:
+            # Path.mkdir(parents=True) only applies mode to the last component.
+            path.mkdir(mode=0o700, exist_ok=exist_ok)
+    except FileNotFoundError:
+        if not parents or path.parent == path:
+            raise
+        private_dir(path.parent, parents=True)
+        private_dir(path, exist_ok=exist_ok)
+    except FileExistsError:
+        if os.name != "nt" or not exist_ok or not path.is_dir() or path.lstat().st_file_attributes & 0x400:
+            raise
+
+
+@contextmanager
+def private_stage(parent, prefix):
+    """An isolated staging directory, optionally renamed into place by its caller."""
+    folder = parent / (prefix + secrets.token_hex(10))
+    private_dir(folder, exist_ok=False)
+    try:
+        yield folder
+    finally:
+        if folder.exists():
+            shutil.rmtree(folder)
+
+
+def private_tempfile():
+    """Anonymous worker input, removed on last close even after process handoff."""
+    if os.name != "nt":
+        return tempfile.TemporaryFile()
+    path = Path(tempfile.gettempdir()) / ("tenon-" + secrets.token_hex(16))
+    fd = _win32.open_file(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, temporary=True)
+    return os.fdopen(fd, "w+b")
+
+
+@contextmanager
+def private_output(path, *, text=False):
+    """Atomically publish a new private file in the same directory."""
+    tmp = path.with_name(".tenon-" + secrets.token_hex(16))
+    fd = open_local(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    try:
+        with os.fdopen(
+            fd, "w" if text else "wb", encoding="utf-8" if text else None, newline="\n" if text else None
+        ) as out:
+            if not private(fd):
+                raise PermissionError("Private storage required")
+            yield out
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def write_private(path, data):
+    with private_output(path) as out:
+        out.write(data)
 
 
 def unlinked(fd):
@@ -153,3 +224,16 @@ def mount_directory(source, destination):
         _winapi.CreateJunction(str(source), str(destination))
     else:
         destination.symlink_to(source, target_is_directory=True)
+
+
+def local_file_stat(path):
+    """Get fresh, non-following file metadata comparable with an open reader."""
+    if os.name != "nt":
+        return path.lstat()
+    # On Windows path.stat() and fstat() can report different ctimes. Open
+    # the path again so a replacement still has a distinct file identity.
+    fd = open_local(path, os.O_RDONLY)
+    try:
+        return os.fstat(fd)
+    finally:
+        os.close(fd)

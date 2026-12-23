@@ -56,10 +56,11 @@ def validated(value):
 
 def save(home, value):
     """Persist only validated defaults. Does not modify any existing project."""
+    from tenon.portable import private_dir
     from tenon.store import write
 
     prefs = validated(value)
     home = Path(home)
-    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_dir(home, parents=True)
     write(home / "preferences.json", prefs)
     return prefs

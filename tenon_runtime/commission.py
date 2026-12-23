@@ -11,7 +11,7 @@ import sqlite3
 import tempfile
 import unicodedata
 
-from tenon.portable import directory_fd, file_lock, mount_directory, relative_path
+from tenon.portable import directory_fd, file_lock, mount_directory, private_dir, relative_path
 from . import background, budget, role_models, connections
 from .startup import STRATEGIES, StartOptions, start
 from .proof import LAKE_FILES, ProofError, inside, lake_root, workspace_names
@@ -287,7 +287,7 @@ def _submission(home, data):
         raise RunError("提交编号无效")
     digest = hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     folder = home / "runs"
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_dir(folder, parents=True)
     fd = directory_fd(folder)
     try:
         file_lock(fd)
@@ -441,7 +441,7 @@ def _prepare(args, data, title, intake, location, *, reserved=None):
 
         if current:
             stage = Journal(tmp / current.id, home=home)
-            stage.path.mkdir(mode=0o700)
+            private_dir(stage.path, exist_ok=False)
         else:
             stage = reserved or Journal.new(home, location=location)
         try:
@@ -512,7 +512,7 @@ def _reserve(args, data, title, intake, location, publish):
     with stage.lock() as fd:
         try:
             docs = stage.path / ".submitted"
-            docs.mkdir(mode=0o700)
+            private_dir(docs, exist_ok=False)
             uploads = _documents(data.get("files", []), docs)
             config = dict(
                 intake,

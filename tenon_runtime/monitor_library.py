@@ -17,7 +17,7 @@ import re
 import stat
 from threading import Lock
 
-from tenon.portable import open_local
+from tenon.portable import local_file_stat, open_local
 from .declarations import MODULE, ProofError, conditional_source, extend_target, outputs, render
 from .proof import LAKE_FILES, condition_imports, draft_base, preview_imports
 from .lean_index import parse_module, resolve_refs
@@ -47,7 +47,7 @@ def _identity(info):
 def _stamp(path, limit=16 * _MB):
     """Fingerprint an ordinary file. Refuse links even beneath hidden build directories."""
     try:
-        attrs = path.lstat()
+        attrs = local_file_stat(path)
         if (
             stat.S_ISREG(attrs.st_mode)
             and attrs.st_nlink == 1
@@ -65,7 +65,8 @@ def _checked_file(path, stamp):
     with os.fdopen(open_local(path, os.O_RDONLY), "rb") as stream:
         if _identity(os.fstat(stream.fileno())) == stamp:
             yield stream
-            if _identity(os.fstat(stream.fileno())) == stamp:
+            # A writer may have replaced the path while we held the old handle.
+            if _stamp(path, limit=None) == stamp:
                 return
     raise RunError("文件正在更新")
 

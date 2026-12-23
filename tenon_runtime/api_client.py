@@ -9,13 +9,12 @@ import queue
 import re
 import socket
 import stat
-import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
 import uuid
 
-from tenon.portable import open_local, private
+from tenon.portable import open_local, private, write_private
 
 from . import connections, credentials, flash
 from .codex import (
@@ -569,17 +568,7 @@ def owns_thread(cwd, home, model, thread_id, expected_total=None):
 def _store(cwd, thread, state):
     # Atomic replacement, 0600, no reuse of a caller-supplied descriptor or path.
     try:
-        with tempfile.NamedTemporaryFile(dir=cwd, delete=False) as tmp:
-            try:
-                if not private(tmp.fileno()):
-                    raise OSError("private storage required")
-                tmp.write(_encode(state).encode())
-                tmp.close()
-                os.replace(tmp.name, cwd / (thread + ".json"))
-            except BaseException:
-                tmp.close()
-                os.unlink(tmp.name)
-                raise
+        write_private(cwd / (thread + ".json"), _encode(state).encode())
     except OSError:
         raise CodexError("API 会话写入失败", "client_unavailable") from None
 

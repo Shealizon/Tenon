@@ -81,6 +81,7 @@ with (home / name).open("xb") as out:
 | `revision.info`、`revision.revise` | 已启动的用户委托等 `can_edit` 后传最新 `version`、`state`、新 `problem` 和 `keep=[原目标ID]`。`keep=[]` 请求重新形式化。`revision.view` 按历史版本查原委托 |
 | `project.control`、`project.update` | 前者按快照的 `actions` 选择 `request`，传 `expected_state` 防止过期操作。后者一次改一项，如 `favorite=True`。`project.budget`、`project.mode`、`project.models` 用各自的 `version` 与 `changes` |
 | `connection.authorize` | 使用 `connection.list` 返回的连接 `id` 和当前 `version` 显式请求授权。macOS 复查新进程的访问权限后返回公开的连接列表。拒绝时由用户决定何时重试，禁止轮询此操作 |
+| `connection.discover`、`connection.codex_refresh` | 前者只读探测。后者传 `connection.list` 的 `version`，检测当前 Codex 账号并更新模型与思考强度列表。返回格式与 `connection.list` 一致。失败保留上次结果，不自动切换已选模型 |
 | `settings.show`、`connection.list`、`collection.list` | 分别查新项目默认值、模型连接和项目分组。连接及分组写操作传最新 `version`。永久清理先 `purge.preview`，经明确确认后在同一个 `Workspace` 实例用返回的 `token` 调 `purge.confirm` |
 | `pilot.send`、`pilot.read` | `message` 为问题。续聊传 `thread`，提供稳定的 `request_id` 支持重试。主页省略 `run`，项目对话每次传原 `run`。`pilot.search` 用 `query` 搜索命题。确认委托用 `pilot.confirm_draft` 加 `thread` 与最新卡片的 `proposal`，默认暂停 |
 | `reference.list`、`reference.batch` | 省略 `run` 使用全局库。项目批次需显式指定运行。`reference.identify` 用 `text` 拆分题录。`reference.copy` 用 `id` 和 `**{"from": "@library"}` 复制到项目。见 [批次动作和重试](CLI.md#资料批次) |

@@ -7,10 +7,9 @@ import subprocess
 import sys
 from dataclasses import asdict
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from time import monotonic
 
-from .portable import relative_path
+from .portable import private_output, relative_path
 from .models import Node, OperationLog, Workspace
 
 
@@ -34,10 +33,9 @@ def caller_output(text):
 
 
 def write(path, obj):
-    with NamedTemporaryFile("w", newline="\n", dir=path.parent, encoding="utf-8", delete=False) as f:
+    with private_output(path, text=True) as f:
         json.dump(obj, f, ensure_ascii=False, indent=2)
         f.write("\n")
-    Path(f.name).replace(path)
 
 
 def sparse(record):

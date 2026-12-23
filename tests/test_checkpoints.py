@@ -49,6 +49,21 @@ class CheckpointTests(unittest.TestCase):
         with db.lock():
             return checkpoint(db, automatic=automatic)["checkpoint"]
 
+    def test_restore_keeps_legacy_cli_policy_without_replaying_submission(self):
+        config = self.db.info()["config"]
+        config.update(request_id="original", request_hash="digest")
+        with self.db.connect(write=True) as conn:
+            conn.execute("UPDATE run SET config=?", (json.dumps(config),))
+        result = restore(self.home, self.db.id, self.capture())
+        copy = Journal(self.home / "runs" / result["id"])
+        recovered = copy.info()["config"]
+        self.assertNotIn("request_id", recovered)
+        self.assertNotIn("request_hash", recovered)
+        self.assertIs(recovered["codex_auto"], True)
+        with patch("tenon_runtime.startup.codex_path", return_value="managed"):
+            copy.start()
+        self.assertEqual(copy.info()["config"]["codex"], "managed")
+
     def test_loss_of_source_recovers_draft_and_budget_but_not_credentials(self):
         db = self.db
         roles = Roles(db)

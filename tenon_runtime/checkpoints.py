@@ -265,6 +265,9 @@ def _rebind(db, dest, data, checkpoint_id):
         ):
             raise RunError("检查点来源与运行历史不符")
         config.update(restored_from=old, restored_ancestors=history + [old])
+        # Preserve the old commission's CLI policy before dropping its submission identity.
+        if config.get("request_id") and config.get("request_hash"):
+            config.setdefault("codex_auto", True)
         # A restored copy can never satisfy a retry of the original upload.
         config.pop("request_id", None)
         config.pop("request_hash", None)

@@ -17,14 +17,13 @@ import socket
 import ssl
 import stat
 import tarfile
-import tempfile
 import threading
 import time
 from urllib.parse import urlencode, urljoin, urlsplit
 from xml.etree import ElementTree as ET
 import zlib
 
-from tenon.portable import open_local, owned
+from tenon.portable import open_local, owned, private_dir, write_private
 from . import documents as docs
 from .pilot_web import _url, validate
 from .state import RunError
@@ -209,7 +208,7 @@ def _public_pdf(url):
 def _storage(home):
     folder = Path(home) / "pilot" / "papers"
     for parent in (folder.parent, folder):
-        parent.mkdir(mode=0o700, exist_ok=True)
+        private_dir(parent)
         if parent.is_symlink() or not owned(parent):
             raise RunError("原件目录不可用")
     return folder
@@ -218,13 +217,7 @@ def _storage(home):
 def _save(home, raw, name, content, url, **details):
     digest = sha256(raw).hexdigest()
     folder = _storage(home)
-    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
-        try:
-            tmp.write(raw)
-            tmp.close()
-            os.replace(tmp.name, folder / digest)
-        finally:
-            Path(tmp.name).unlink(missing_ok=True)
+    write_private(folder / digest, raw)
     return dict(id=digest, name=name, content=content, url=url, **details)
 
 

@@ -24,6 +24,11 @@ def _api(lib, name, result, *args):
 
 
 _create = _api(_kernel, "CreateFileW", HANDLE, LPCWSTR, DWORD, DWORD, P, DWORD, DWORD, HANDLE)
+_mkdir = _api(_kernel, "CreateDirectoryW", BOOL, LPCWSTR, P)
+_sid_text = _api(_security, "ConvertSidToStringSidW", BOOL, P, OUT)
+_descriptor = _api(
+    _security, "ConvertStringSecurityDescriptorToSecurityDescriptorW", BOOL, LPCWSTR, DWORD, OUT, P
+)
 _close = _api(_kernel, "CloseHandle", BOOL, HANDLE)
 _info = _api(_kernel, "GetFileInformationByHandleEx", BOOL, HANDLE, DWORD, P, DWORD)
 _lock = _api(_kernel, "LockFileEx", BOOL, HANDLE, DWORD, DWORD, DWORD, DWORD, P)
@@ -55,12 +60,48 @@ def file_lock(fd, shared, blocking):
         raise c.WinError(code)
 
 
-def _open(path, access, creation, *, reserve=False, directory=False):
+class _SecurityAttributes(c.Structure):
+    _fields_ = [("length", DWORD), ("descriptor", P), ("inherit", BOOL)]
+
+
+@lru_cache(maxsize=1)
+def _private_attributes():
+    # Elevated SSH tokens can default to a group owner. Set the actual user
+    # and a protected DACL at creation, without changing the token or parent.
+    text, descriptor, size = P(), P(), DWORD()
+    if not _sid_text(_sid(), c.byref(text)):
+        raise c.WinError(c.get_last_error())
+    try:
+        user = c.wstring_at(text)
+    finally:
+        _free(text)
+    sddl = f"O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+    if not _descriptor(sddl, 1, c.byref(descriptor), c.byref(size)):
+        raise c.WinError(c.get_last_error())
+    try:
+        # Keep the self-relative descriptor alive with the cached attributes.
+        data = c.create_string_buffer(c.string_at(descriptor, size.value))
+        return _SecurityAttributes(c.sizeof(_SecurityAttributes), c.cast(data, P), False)
+    finally:
+        _free(descriptor)
+
+
+def mkdir(path):
+    if not _mkdir(os.fspath(path), c.byref(_private_attributes())):
+        raise c.WinError(c.get_last_error())
+
+
+def _open(path, access, creation, *, reserve=False, directory=False, temporary=False, pin=False):
     # OPEN_REPARSE_POINT prevents following a final symlink. Allow deletion for
     # atomic replace and unlinked Pilot tickets. A reservation denies new writers.
-    share = 5 if reserve else 7
+    share = 1 if pin else 5 if reserve else 7
     flags = 0x00200000 | (0x02000000 if directory else 0)
-    handle = _create(os.fspath(path), access, share, None, creation, flags, None)
+    if temporary:
+        flags |= 0x04000000  # FILE_FLAG_DELETE_ON_CLOSE
+        access |= 0x10000  # DELETE
+    # OPEN_EXISTING needs no attributes. OPEN_ALWAYS ignores them for existing files.
+    attrs = None if creation == 3 else c.byref(_private_attributes())
+    handle = _create(os.fspath(path), access, share, attrs, creation, flags, None)
     if handle == P(-1).value:
         code = c.get_last_error()
         if reserve and code == 32:  # ERROR_SHARING_VIOLATION
@@ -78,14 +119,26 @@ def _open(path, access, creation, *, reserve=False, directory=False):
         raise
 
 
-def open_file(path, flags, reserve=False):
+@contextmanager
+def pinned_directory(path):
+    """Prevent replacement or conversion to a junction while traversing a real directory."""
+    handle = _open(path, 0x81, 3, directory=True, pin=True)  # LIST_DIRECTORY | READ_ATTRIBUTES
+    try:
+        yield
+    finally:
+        _close(handle)
+
+
+def open_file(path, flags, reserve=False, *, temporary=False):
     if flags & ~(os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_BINARY):
         raise ValueError("Unsupported open flags")
     creation = (1 if flags & os.O_EXCL else 4) if flags & os.O_CREAT else 3
     access = 0x80000000
     if flags & (os.O_RDWR | os.O_WRONLY):
         access |= 0x40000000
-    handle = _open(path, access, creation, reserve=reserve)
+    if temporary and creation != 1:
+        raise ValueError("Temporary files must be created exclusively")
+    handle = _open(path, access, creation, reserve=reserve, temporary=temporary)
     try:
         return msvcrt.open_osfhandle(handle, flags & (os.O_RDWR | os.O_WRONLY) | os.O_BINARY | os.O_NOINHERIT)
     except BaseException:

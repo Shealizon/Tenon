@@ -74,6 +74,8 @@ tenon pilot search '加零' --run "$id" --json
 
 面板、CLI、Pilot 和证明角色使用当前 Tenon 工作区的独立 Codex 目录。新工作区运行 `tenon connection login codex`，在浏览器完成设备授权。旧版「跟随本机」用户也需独立登录一次。已在 Tenon 内登录的用户可继续使用原目录。个人 Codex App 的登录、模型缓存与会话不会被导入。用 `tenon connection list --json` 检查 `codex_login`。退出可用 `tenon connection codex_logout --version "$version"`，版本号取列表中的 `version`。
 
+桌面启动和检测到 Codex CLI 升级时，Tenon 会在后台刷新当前 Codex 连接的模型列表。独立运行时用 `tenon connection refresh --json` 手动刷新。检测失败会沿用上次成功的列表。刷新保留已设置的默认模型、角色模型、项目及对话选择。原模型未列出时，可在设置中另选模型。只读查询可用 `tenon connection discover --json`。
+
 同一身份重新授权时保留历史。优先按账号及工作区 ID 识别，旧版协议缺少 ID 时使用邮箱和工作区名的摘要。无法识别身份时使用新目录。旧检查点能找到原工作线程时直接复用，找不到时根据任务、草稿和核验反馈重建。旧线程查询失败不会消耗模型请求预算。原始聊天记录留在原处。
 
 ```sh
@@ -227,6 +229,8 @@ tenon status --run "$id" --json
 
 在首次启动模型前核对问题、允许的假设、模型连接与预算。`start` 去掉 `--paused` 或执行 `resume` 会启动后台调度，可能消耗模型额度。
 
+未指定 `--codex` 时，项目在启动和续跑时按当前环境查找 Codex CLI，优先使用 `TENON_CODEX`。Windows 会先查找 Tenon 安装的工具，再查找 PATH。显式指定的 CLI 路径保持固定。老版本导入的示例、其恢复副本和有创建请求记录的委托也会跟随当前环境，无法判断来源的旧路径保持原样。切换 CLI 保留项目模型和会话归属检查。
+
 ```sh
 tenon budget --run "$id" --json
 tenon concurrency --run "$id" --json
@@ -249,7 +253,7 @@ tenon resume --run "$id" --json
 
 | 参数 | 计量 |
 | --- | --- |
-| `--max-turns N` | 自动请求总次数，含重试，默认 60 |
+| `--max-turns N` | 自动请求总次数，含重试，默认 60。发送前明确因本地协议不兼容而拒绝的请求不计次，已发送或发送情况不明的请求仍计次 |
 | `--max-responses N` | 成功返回结构化响应的次数 |
 | `--max-tokens N` | 本轮累计 Token，已有在途请求仍会结算 |
 | `--max-api-cents N` | 按本机价格配置估计的自动 API 请求费用，单位为人民币分 |

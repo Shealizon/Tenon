@@ -14,7 +14,7 @@ import tempfile
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from tenon.portable import file_lock
+from tenon.portable import file_lock, private_dir
 from tenon.store import write
 from . import credentials, session_keys
 from .codex import DEFAULT_MODEL as DEFAULT_MODEL, CodexError, CredentialError
@@ -82,7 +82,7 @@ def route_guard(home, *, switching=False):
     projects launched by an older supervisor that only owns owner.lock.
     """
     home = Path(home)
-    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_dir(home, parents=True)
     with (home / ".model-route.lock").open("ab") as fd:
         if switching:
             from .monitor_data import _alive
@@ -538,6 +538,11 @@ def dispatch(home, data, *, observed_codex=None):
     action = data.get("action")
     if action == "list":
         return public(home)
+    if action == "codex_refresh":
+        from .codex_login import refresh_models
+
+        refresh_models(home, version=data.get("version"))
+        return public(home)
     if action in ("codex_login", "codex_status", "codex_cancel", "codex_logout"):
         from .codex_login import account
 
@@ -552,7 +557,7 @@ def dispatch(home, data, *, observed_codex=None):
             if getattr(exc, "category", None) == "authentication":
                 raise RunError("鉴权失败，请检查 API Key") from None
             raise RunError("模型测试失败，请检查地址、密钥和模型设置") from None
-    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_dir(home, parents=True)
     with (home / ".connections.lock").open("ab") as fd:
         try:
             file_lock(fd, blocking=action != "authorize")
@@ -836,6 +841,7 @@ def discover(home, tool):
                 subprocess.run(
                     [tool, *flags, "login", "status"],
                     env=client_environment(profile),
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,

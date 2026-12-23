@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -15,6 +16,7 @@ from time import monotonic
 from typing import Dict, List, NamedTuple, Optional
 
 from .models import VerificationRecord
+from .portable import local_file_stat, open_local
 from .store import digest, validate, write
 
 STANDARD = {"propext", "Classical.choice", "Quot.sound"}
@@ -458,8 +460,10 @@ _history_lock = Lock()
 def _latest_verifications(store):
     """Keep the last kernel record and the last review independently per node."""
     path = store.state / "verifications.jsonl"
-    with path.open("rb") as stream:
+    with os.fdopen(open_local(path, os.O_RDONLY), "rb") as stream:
         before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("核验记录必须是普通文件")
         with _history_lock:
             sizes = sorted({n for n, _ in _histories if n <= before.st_size})
         checksum = hashlib.sha256()
@@ -491,7 +495,7 @@ def _latest_verifications(store):
                     records[row["node_id"]] = row
                 elif row["verifier"] == "consistency_check":
                     reviews[row["node_id"]] = row
-        after = path.stat()
+        after = local_file_stat(path)
         if (
             stream.tell() != before.st_size
             or not os.path.samestat(before, after)

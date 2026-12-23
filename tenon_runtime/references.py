@@ -3,18 +3,15 @@
 from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
-import os
 from pathlib import Path
 import re
 import sqlite3
-import stat
-import tempfile
 from uuid import uuid4
 
-from tenon.portable import owned
+from tenon.portable import owned, write_private
 from . import documents, papers, reference_index, reference_import
 from .source import source_lookup
-from .state import RunError, encode, now
+from .state import RunError, check_database, encode, now
 
 
 def _hash(text):
@@ -28,7 +25,7 @@ def receipt(home, file, paper=None):
     if paper:
         meta.update({k: paper[k] for k in ("title", "authors", "arxiv", "url", "summary") if paper.get(k)})
     meta["digest"] = _hash(file["content"])
-    (papers._storage(home) / (key + ".origin")).write_text(encode(meta), encoding="utf-8")
+    write_private(papers._storage(home) / (key + ".origin"), encode(meta).encode())
     return key
 
 
@@ -67,23 +64,14 @@ def tex_companion(home, data):
     tex = documents.arxiv_tex(dict(arxiv=data["arxiv"]))
     token = uuid4().hex
     meta = dict(format="tex", arxiv=data["arxiv"], digest=_hash(tex["content"]), pdf=pdf)
-    (papers._storage(home) / (token + ".origin")).write_text(encode(meta), encoding="utf-8")
+    write_private(papers._storage(home) / (token + ".origin"), encode(meta).encode())
     return dict(tex, origin=token)
 
 
 @contextmanager
 def _store(folder):
     path = folder / "references.sqlite3"
-    for suffix in ("", "-journal", "-wal", "-shm"):
-        f = Path(str(path) + suffix)
-        # The SQLite rollback journal can disappear at any commit, so inspect
-        # its identity once and never follow symlinks.
-        try:
-            info = f.lstat()
-        except FileNotFoundError:
-            continue
-        if not stat.S_ISREG(info.st_mode) or not owned(f, info) or info.st_nlink != 1:
-            raise RunError("资料索引不可用")
+    check_database(path, "资料索引不可用")
     with closing(sqlite3.connect(path, timeout=12)) as db, db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA trusted_schema=OFF")
@@ -165,13 +153,7 @@ def _public_index(home, digest, fmt, text):
         pass
     body = reference_index.parse(text, fmt)
     try:
-        with tempfile.NamedTemporaryFile(dir=cache.parent, delete=False) as tmp:
-            try:
-                tmp.write(encode(dict(digest=digest, body=body)).encode())
-                tmp.close()
-                os.replace(tmp.name, cache)
-            finally:
-                Path(tmp.name).unlink(missing_ok=True)
+        write_private(cache, encode(dict(digest=digest, body=body)).encode())
     except OSError:
         pass
     return body

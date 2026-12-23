@@ -19,6 +19,8 @@ Tenon Core 在本机管理模型连接。CLI 和面板使用同一套连接操�
 
 **Windows**　系统保存使用当前登录用户的 [Windows 凭据管理器](https://learn.microsoft.com/zh-cn/windows/win32/api/wincred/ns-wincred-credentialw)。每个条目以 `Tenon/API/` 开头，绑定连接、提供商和服务地址。凭据仅保存在本机，不随账户漫游。单条 API Key 上限为 2,560 字节。每次请求前读取当前凭据。服务账户和交互登录的用户可能无法共享凭据。使用不同 Windows 账户运行 Tenon 时需要单独配置。
 
+通过 SSH 登录 Windows 时，网络登录会话可能[没有可用的凭据集](https://learn.microsoft.com/zh-cn/windows/win32/api/wincred/nf-wincred-credwritew)。遇到错误 1312 时，请在 Windows 桌面登录后重新打开 Tenon 并重试。需要继续使用 SSH 时，可主动选择「仅本次使用」。请勿把密钥写进脚本或命令行参数。
+
 **Linux**　需要可用的 Secret Service 会话和 `secret-tool`。Debian 系统可安装 `libsecret-tools`。后台读取使用 [search](https://manpages.debian.org/bookworm/libsecret-tools/secret-tool.1.en.html) 查询已解锁的条目。旧版未绑定地址的密钥需要先核对服务地址并主动执行「重新授权」。没有桌面密钥环时可以改用临时模式。
 
 Windows 和 Linux 上的系统保存用于保护静态凭据。调用模型时，密钥会短暂进入 Tenon 工作进程。请使用受信任的本机账户和服务地址。

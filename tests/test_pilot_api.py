@@ -100,6 +100,22 @@ class GatewayTests(unittest.TestCase):
             time.sleep(0.01)
         self.fail("Pilot timed out")
 
+    def test_unsupported_codex_preflight_is_not_a_billable_request(self):
+        self.configure(model=DEFAULT_MODEL)
+        with (
+            patch("tenon_runtime.startup.codex_path", return_value="unused"),
+            patch.object(pilot.Codex, "turn", side_effect=CodexError("private", "unsupported_protocol")),
+        ):
+            result = self.ask("send", message="test")
+            for _ in range(200):
+                result = self.ask("read", thread=result["thread"]["id"])
+                if result["status"] == "error":
+                    break
+                time.sleep(0.01)
+        self.assertEqual(result["error"], "Codex CLI 不兼容，请在环境设置中更新")
+        self.assertEqual(result["settings"]["calls"], 0)
+        self.assertEqual([msg["role"] for msg in result["messages"]], ["user"])
+
     def test_old_project_without_a_model_is_not_sent_to_new_provider(self):
         from tenon_runtime import role_models
 

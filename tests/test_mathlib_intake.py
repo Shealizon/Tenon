@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
+import sys
 import threading
 from tempfile import TemporaryDirectory
 import unittest
@@ -99,6 +101,84 @@ class MathlibIntakeTests(unittest.TestCase):
         )
         with self.assertRaises(RunError):
             presets.dispatch(self.home, dict(action="install_mathlib", revision="other"))
+        with self.assertRaises(RunError):
+            presets.dispatch(self.home, dict(action="install_mathlib", progress=True))
+
+    def test_mathlib_cache_progress_does_not_count_failed_transfers_twice(self):
+        chunks = iter(
+            [
+                b"\xe2\x9c\x94 [7/23] Built Cache.IO\n[23/23] Built cache:exe\nAttempting to download 42 file(s) from private-url\n",
+                b"\rDownloaded: 10 file(s) [attempted 12/4",
+                b"2 = 28%, 512 KB/s]\x1b[K",
+                b"\rDownloaded: 40 file(s) [attempted 42/42 = 100%]\n",
+                b"Attempting to download 2 file(s) from private-url\n",
+                b"\rDownloaded: 2 file(s) [attempted 2/2 = 100%]\n",
+                b"Decompressed 42 file(s)\n",
+                b"\rDownloaded: 3 file(s) [attempted 2/2 = 100%]\n",
+            ]
+        )
+        events = []
+
+        class Stream:
+            def read1(self, size):
+                return next(chunks, b"")
+
+        presets._cache_progress(Stream(), events.append)
+        self.assertEqual(
+            events,
+            [
+                dict(stage="build", done=7, total=23),
+                dict(stage="index"),
+                dict(stage="download", done=0, total=42),
+                dict(stage="download", done=10, total=42),
+                dict(stage="download", done=40, total=42),
+                dict(stage="download", done=42, total=42),
+                dict(stage="unpack"),
+            ],
+        )
+
+    def test_mathlib_cache_streams_stderr_before_exit_and_preserves_failure(self):
+        # A real local pipe, no Lake, network or model. The child cannot finish
+        # until the callback has observed a carriage-return-only status.
+        child = """
+from pathlib import Path
+import sys, time
+print('Attempting to download 5 file(s) from private-url', flush=True)
+print('\\rDownloaded: 3 file(s) [attempted 4/5 = 80%]', end='', file=sys.stderr, flush=True)
+for _ in range(200):
+    if Path('ack').exists():
+        Path('seen').touch()
+        break
+    time.sleep(.01)
+sys.exit(1)
+"""
+        events = []
+        spawn = subprocess.Popen
+
+        def local(argv, **kwargs):
+            self.assertEqual(argv, ["lake", "exe", "cache", "get"])
+            return spawn([sys.executable, "-I", "-c", child], **kwargs)
+
+        def progress(item):
+            events.append(item)
+            if item.get("done") == 3:
+                (self.home / "ack").touch()
+
+        with patch.object(presets.subprocess, "Popen", side_effect=local):
+            with self.assertRaisesRegex(RunError, "准备 Mathlib 失败"):
+                presets._lake(self.home, "exe", "cache", "get", progress=progress)
+        self.assertTrue((self.home / "seen").exists())
+        self.assertEqual(events[-1], dict(stage="download", done=3, total=5))
+
+    def test_mathlib_cache_timeout_stops_lake(self):
+        with (
+            patch.object(presets.subprocess, "Popen") as popen,
+            patch.object(presets, "_cache_progress", side_effect=presets.FutureTimeout),
+            patch.object(presets, "kill_tree") as stop,
+        ):
+            with self.assertRaisesRegex(RunError, "超时"):
+                presets._lake(self.home, "exe", "cache", "get", progress=lambda item: None)
+            stop.assert_called_once_with(popen.return_value.__enter__.return_value)
 
     def test_system_mathlib_is_pinned_and_import_checked_before_intake(self):
         package = self.register()
@@ -138,23 +218,41 @@ class MathlibIntakeTests(unittest.TestCase):
         source = self.base.rename(self.home / "source")
         calls = []
 
-        def lake(folder, *args, data=None):
+        def lake(folder, *args, data=None, progress=None):
             calls.append((args, data))
             self.assertFalse(self.base.exists())
             if args == ("update",):
                 shutil.copytree(source / ".lake", folder / ".lake")
                 shutil.copyfile(source / "lake-manifest.json", folder / "lake-manifest.json")
+            if args[0] == "exe" and progress:
+                progress(dict(stage="download", done=3, total=3))
+                system = presets.dispatch(self.home, dict(action="systems"))["systems"][0]
+                self.assertFalse(system["ready"])
+                current = system["progress"]
+                self.assertGreaterEqual(current.pop("elapsed"), 0)
+                self.assertEqual(current, dict(stage="download", done=3, total=3))
             if len(calls) == 2:
                 raise RunError("cannot fetch")
+            if len(calls) == 5:
+                raise RunError("cannot import")
 
+        events = []
         with patch.object(presets, "MATHLIB_REVISION", revision), patch.object(presets, "_lake", lake):
             with self.assertRaisesRegex(RunError, "cannot fetch"):
                 presets.dispatch(self.home, dict(action="install_mathlib"))
             self.assertFalse(self.base.exists())
-            result = presets.dispatch(self.home, dict(action="install_mathlib"))
+            with self.assertRaisesRegex(RunError, "cannot import"):
+                presets.dispatch(self.home, dict(action="install_mathlib"), progress=events.append)
+            self.assertFalse(self.base.exists())
+            self.assertEqual(events.pop(), dict(stage="verify", cleaning=True))
+            self.assertEqual([e["stage"] for e in events], ["deps", "build", "download", "verify"])
+            self.assertNotIn(self.home, presets._preparing)
+            events.clear()
+            result = presets.dispatch(self.home, dict(action="install_mathlib"), progress=events.append)
+            self.assertEqual([e["stage"] for e in events], ["deps", "build", "download", "verify", "publish"])
             self.assertTrue(result["systems"][0]["ready"])
             presets.dispatch(self.home, dict(action="install_mathlib"))
-        self.assertEqual(len(calls), 5)
+        self.assertEqual(len(calls), 8)
         self.assertEqual(calls[-1], (("env", "lean", "--stdin"), "import Mathlib\n"))
 
     def test_system_preset_detects_incomplete_cache_and_unexpected_packages(self):

@@ -64,7 +64,7 @@ def add_commands(add, tools, base):
         (
             "connection",
             "模型连接与授权，密钥从标准输入读取",
-            "list discover login codex_logout save delete revoke defaults test probe authorize",
+            "list discover refresh login codex_logout save delete revoke defaults test probe authorize",
         ),
         (
             "pilot",
@@ -245,6 +245,8 @@ def command(home, args, output):
     if group == "connection":
         if verb == "login":
             return output(_login(ws, data))
+        if verb == "refresh":
+            verb = "codex_refresh"
         if (
             verb in ("save", "test", "probe")
             and args.input != "-"

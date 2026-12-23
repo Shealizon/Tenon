@@ -14,8 +14,9 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import stat
 import time
-from tenon.portable import lease_fd, owned
+from tenon.portable import lease_fd, open_local, owned, private_dir
 
 
 LIVE = ("starting", "running", "pausing", "stopping")
@@ -155,6 +156,40 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def check_database(path, error, *, create=True):
+    """Check the database and any live SQLite sidecars before opening."""
+    if create and not path.exists():
+        try:
+            os.close(open_local(path, os.O_CREAT | os.O_EXCL | os.O_RDWR))
+        except FileExistsError:
+            pass  # Validate the concurrent creator's file below.
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        file = Path(str(path) + suffix)
+        try:
+            # SQLite creates rollback journals itself. An elevated Windows
+            # session can give them a group owner. Wait briefly for removal
+            # before opening the DB, never trust that owner or replay writes.
+            delays = (0, 0.01, 0.04, 0.1) if os.name == "nt" and suffix == "-journal" else (0,)
+            for delay in delays:
+                if delay:
+                    time.sleep(delay)
+                info = file.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise RunError(error)
+                if owned(file, info):
+                    break
+            else:
+                raise RunError(error)
+        except FileNotFoundError:
+            if suffix:
+                # A rollback journal can disappear at any commit.
+                continue
+            if create:
+                raise RunError(error) from None
+            return False
+    return True
+
+
 def home_path(value=None):
     default = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "tenon"
     return Path(value or os.environ.get("TENON_HOME") or default).expanduser().resolve()
@@ -292,12 +327,12 @@ class Journal:
     @classmethod
     def new(cls, home, *, location=None):
         base = home / "runs"
-        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        private_dir(base, parents=True)
         if base.is_symlink():
             raise RunError("运行目录异常，请检查本机设置")
         name = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(5)
         directory = (location or base) / name
-        directory.mkdir(mode=0o700)
+        private_dir(directory, exist_ok=False)
         return cls(directory, home=home)
 
     def register_location(self):
@@ -307,7 +342,7 @@ class Journal:
         meta = self.path.stat()
         if not owned(self.path, meta) or self.path.resolve() != self.path:
             raise RunError("项目保存位置不可用，请检查目录权限")
-        with entry.open("x", encoding="utf-8") as f:
+        with os.fdopen(open_local(entry, os.O_EXCL | os.O_CREAT | os.O_WRONLY), "w", encoding="utf-8") as f:
             f.write(encode(dict(parent=str(self.path.parent), identity=[meta.st_dev, meta.st_ino])))
 
     @classmethod
@@ -343,6 +378,7 @@ class Journal:
             return
         stamp = now()
         temp = self.path / "initializing.sqlite3"
+        os.close(open_local(temp, os.O_EXCL | os.O_CREAT | os.O_RDWR))
         with sqlite3.connect(temp) as db:
             db.executescript(SCHEMA)
             db.execute(
@@ -476,7 +512,10 @@ class Journal:
             from . import budget
             from .scheduling import effective_mode
             from .slots import validate_slots
+            from .startup import bind_codex
 
+            if not recheck:
+                bind_codex(self, config)
             config["mode"] = effective_mode(config.get("mode"))
             validate_slots("max_agents", config.get("max_agents", 4))
             validate_slots("lean_slots", config.setdefault("lean_slots", 0))

@@ -11,7 +11,10 @@ from unittest.mock import patch
 
 from tenon.kernel_gate import attest, evidence, revision
 from tenon.models import Node, VerificationRecord, Workspace
+from tenon.portable import local_file_stat
 from tenon.store import Store
+from tenon_runtime.monitor_library import _checked_file, _ledger, _stamp
+from tenon_runtime.state import RunError
 
 
 class EvidenceHistoryTests(unittest.TestCase):
@@ -77,6 +80,39 @@ class EvidenceHistoryTests(unittest.TestCase):
         self.assertEqual(self.log.stat().st_size, size)
         self.assertEqual(self.state().status, "需重新核验")
 
+    def test_kernel_and_library_agree_after_stable_appends(self):
+        # Windows 3.12 can report different path and handle ctimes after a write.
+        for i in range(50):
+            passed = bool(i % 2)
+            self.audit(str(i), passed)
+            self.assertEqual(self.state().status == "fully_verified", passed)
+            self.assertIs(_ledger(self.log)[0]["t"]["passed"], passed)
+
+    def replace_open_log(self, other):
+        # MoveFileEx cannot overwrite an open target on Windows. Rename the
+        # old file first, keeping its handle live during the identity check.
+        if os.name == "nt":
+            self.log.rename(self.log.with_suffix(".old"))
+        other.replace(self.log)
+
+    def test_library_rejects_replaced_path_while_reader_is_open(self):
+        other = self.log.with_suffix(".new")
+        other.write_bytes(self.log.read_bytes())
+        with self.assertRaises(RunError), _checked_file(self.log, _stamp(self.log)) as reader:
+            self.replace_open_log(other)
+            reader.read()
+
+    def test_append_during_cached_read_rejects_snapshot(self):
+        self.assertEqual(self.state().status, "fully_verified")
+
+        def append(path):
+            self.audit(passed=False)
+            return local_file_stat(path)
+
+        with patch("tenon.kernel_gate.local_file_stat", append), self.assertRaises(ValueError):
+            self.state()
+        self.assertEqual(self.state().status, "需重新核验")
+
     def test_corrupt_old_record_is_not_hidden_by_valid_tail(self):
         self.audit()
         self.assertEqual(self.state().status, "fully_verified")
@@ -120,7 +156,7 @@ class EvidenceHistoryTests(unittest.TestCase):
 
         def replace(line):
             if isinstance(line, bytes):
-                replacement.replace(self.log)
+                self.replace_open_log(replacement)
             return decode(line)
 
         with patch("tenon.kernel_gate.json.loads", side_effect=replace), self.assertRaises(ValueError):
@@ -133,3 +169,7 @@ class EvidenceHistoryTests(unittest.TestCase):
         rows = self.store.records("verifications")
         for start, stop in [(-1, None), (-2, None), (-7, None), (-2, -1), (0, 2), (1, None)]:
             self.assertEqual(self.store.records("verifications", start, stop), rows[start:stop])
+
+
+if __name__ == "__main__":
+    unittest.main()
