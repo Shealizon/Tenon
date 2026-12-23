@@ -528,6 +528,22 @@ proof 只填 := by 后的策略正文，instruction 简述失败时的重试路�
 """
     if not continuation:
         prompt += PROGRESS_GUIDE
+        if any(
+            "draft_review" in i.get("incident", {})
+            for c in contexts.values()
+            for i in (c.get("manager") or {}).get("issues", ())
+        ):
+            prompt += (
+                "draft_review 是未通过核验的草稿片段。定位可复用步骤和剩余目标，"
+                "优先拆出可独立核验的引理；只差局部修正时给出具体修法。\n"
+            )
+        if any(c.get("lookup_handoff") for c in contexts.values()):
+            prompt += (
+                "lookup_handoff 表示连续查阅未产生新草稿。按缺口拆一层，不要原样重派。"
+                "候选仅供定位，先用 task.context(view=interfaces) 核对声明、假设和边界；"
+                "匹配时用 route.reuse 共享已有目标，未验收项仅作条件前提。"
+                "表示不同时单列必要的转换引理，保留原目标。\n"
+            )
         if available or scoped:
             prompt += SCHEDULING_GUIDE
     if native:
@@ -733,10 +749,10 @@ def mathlib_environment(home, toolchain, request=None, *, revision=None):
             root.resolve(strict=True) != root
             or {p.name for p in root.iterdir()} != files | {".lake"}
             or any(p.is_symlink() for p in root.iterdir())
-            or (root / "lean-toolchain").read_text().strip() != toolchain
+            or (root / "lean-toolchain").read_text(encoding="utf-8").strip() != toolchain
         ):
             raise ValueError
-        lock = json.loads((root / "lake-manifest.json").read_text())
+        lock = json.loads((root / "lake-manifest.json").read_text(encoding="utf-8"))
         packages = lock["packages"]
         if (
             lock.get("packagesDir", ".lake/packages") != ".lake/packages"
@@ -761,13 +777,15 @@ def mathlib_environment(home, toolchain, request=None, *, revision=None):
             if not (package / ".lake/build/lib/lean/Mathlib.olean").is_file():
                 raise ValueError
             manifest = package / "lake-manifest.json"
-            inherited = json.loads(manifest.read_text())["packages"] if manifest.exists() else []
+            inherited = (
+                json.loads(manifest.read_text(encoding="utf-8"))["packages"] if manifest.exists() else []
+            )
             expected = {(p["name"], p["url"], p["rev"]) for p in [lib, *inherited]}
             if len(expected) != len(packages) or expected != {
                 (p["name"], p["url"], p["rev"]) for p in packages
             }:
                 raise ValueError
-        config = re.sub(r"\s+", "", (root / "lakefile.toml").read_text())
+        config = re.sub(r"\s+", "", (root / "lakefile.toml").read_text(encoding="utf-8"))
         if (
             lib["url"].removesuffix(".git") != MATHLIB_URL
             or (revision and lib["rev"] != revision)
@@ -790,7 +808,10 @@ def mathlib_config(folder, revision):
     """Always seed from the app's basic workspace, never a downloaded Lake file."""
     cfg = folder / "lakefile.toml"
     requirement = f'[[require]]\nname = "mathlib"\ngit = "{MATHLIB_URL}"\nrev = "{revision}"\n\n'
-    cfg.write_text(cfg.read_text().replace("[[lean_lib]]", requirement + "[[lean_lib]]"))
+    cfg.write_text(
+        cfg.read_text(encoding="utf-8").replace("[[lean_lib]]", requirement + "[[lean_lib]]"),
+        encoding="utf-8",
+    )
 
 
 def basic_workspace(folder, toolchain):

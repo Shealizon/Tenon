@@ -11,6 +11,22 @@ from tenon_runtime.state import BudgetExhausted, RunError
 
 
 class FlashPolicyTests(unittest.TestCase):
+    def test_review_is_scoped_to_a_failed_preview_and_model(self):
+        draft = dict(base="a")
+        for compact in (True, False):
+            reads = flash.ProofReads(compact=compact)
+            for digest in ("A", "B", "A"):
+                reads.observe("proof.edit", "a", False, digest)
+            self.assertEqual(bool(reads.review(draft, False)), compact)
+            reads.observe("proof.edit", "a", True, "C")
+            self.assertFalse(reads.review(draft, False))
+            for n in range(12):
+                reads.observe("proof.edit", "a", False, str(n))
+            self.assertEqual(bool(reads.review(draft, True)), compact)
+            self.assertFalse(reads.review(draft, False))
+            self.assertFalse(reads.review(dict(base="b"), True))
+            self.assertEqual(reads.trials, 0)
+
     def test_failed_lake_trace_is_elided_only_with_located_errors(self):
         warning = "warning: Main/A.lean: imports Mathlib\n"
         trace = "trace: .> LEAN_PATH=/tmp/test/ /bin/lean Main/A.lean --json\n"
@@ -64,6 +80,28 @@ class FlashPolicyTests(unittest.TestCase):
         ):
             self.assertEqual(unused(invalid), [])
 
+    def test_profile_follows_the_exact_model_family_across_api_routes(self):
+        for provider in ("deepseek", "opencode-go", "openai"):
+            for name in (
+                "deepseek-flash",
+                "deepseek-v4-flash",
+                "deepseek-v4.1-flash",
+                "deepseek/DeepSeek-V4.1-Flash",
+            ):
+                with self.subTest(provider=provider, model=name):
+                    cfg = dict(provider=provider, model=name, format="json")
+                    with patch.object(flash.connections, "resolve", return_value=cfg):
+                        self.assertTrue(flash.selected(None, "api:0123456789abcdef:" + name))
+        for name in (
+            "gpt-5",
+            "deepseek-v4.1-pro",
+            "other-deepseek-flash",
+            "deepseek-v4.1-flash-preview",
+            None,
+        ):
+            self.assertFalse(flash.enabled(dict(provider="opencode-go", model=name)))
+        self.assertFalse(flash.selected(None, "deepseek-flash"))
+
     def test_profile_is_opt_in_by_route_and_role_override_wins(self):
         model = "api:0123456789abcdef:deepseek-flash"
         cfg = dict(model=model, input="problem")
@@ -81,14 +119,14 @@ class FlashPolicyTests(unittest.TestCase):
         db.execute.return_value.fetchone.return_value = [4]
         self.assertEqual(choose("prover", "x"), (model, "max"))
         for other in (
-            dict(provider="openai"),
             dict(model="other"),
             dict(format="schema"),
+            dict(format="text"),
             dict(efforts=["low"]),
         ):
             self.assertEqual(choose("manager", "plan", dict(api, **other)), (model, None))
         cfg["role_efforts"] = {"manager": "low"}
-        self.assertEqual(choose("manager", "plan"), (model, "low"))
+        self.assertEqual(choose("manager", "plan", dict(api, provider="opencode-go")), (model, "low"))
 
     def test_scope_only_serializes_explicitly_shared_interfaces(self):
         scope = dict(items=[{}, {}], request="四个结论共用同一定义")
@@ -291,7 +329,10 @@ class FlashPolicyTests(unittest.TestCase):
         search = flash.ProofReads()
         terms = [f"M.term{i}" for i in range(13)]
         args = dict(library="mathlib", view="declarations", module="", queries=terms)
-        result = search.lookup(read, args)
+        session = Mock()
+        session._model_call.side_effect = session.call.side_effect = read
+        result = search.lookup(session, args)
+        self.assertEqual((session._model_call.call_count, session.call.call_count), (1, 1))
         self.assertEqual(calls, [terms[:12], terms[12:]])
         self.assertEqual([r["query"] for r in result["results"]], terms)
         self.assertEqual(list(search.hits), terms[1:])
@@ -300,7 +341,7 @@ class FlashPolicyTests(unittest.TestCase):
         calls.clear()
         for bad in (terms[:12] + [""], terms * 2):
             with self.assertRaises(RunError):
-                search.lookup(read, dict(args, queries=bad))
+                search.lookup(session, dict(args, queries=bad))
         self.assertFalse(calls)
 
     def test_proof_snapshot_uses_only_matching_direct_definitions(self):
@@ -698,6 +739,7 @@ class FlashPolicyTests(unittest.TestCase):
 
         s = Supervisor.__new__(Supervisor)
         s.strategy, s.fixed, s.individual, s.grouped = "auto", set(), set(), set()
+        s._pending_reads = {}
         s.config, s.db, s.policy = {"model": "gpt"}, Mock(), Mock(auto=True)
         s.policy.grouping.return_value = ("grouped", 4)
         s.project = SimpleNamespace(targets={k: dict(workspace="main", header="h" * 1550) for k in "ab"})

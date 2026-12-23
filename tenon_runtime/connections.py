@@ -3,7 +3,7 @@
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
-import fcntl
+from datetime import datetime
 import ipaddress
 import json
 from pathlib import Path
@@ -14,8 +14,9 @@ import tempfile
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from tenon.portable import file_lock
 from tenon.store import write
-from . import credentials
+from . import credentials, session_keys
 from .codex import DEFAULT_MODEL as DEFAULT_MODEL, CodexError, CredentialError
 from .slots import model_slot, validate_slots
 from .state import RunError, run_ids, run_path
@@ -58,6 +59,12 @@ def require_active(home, model, roles=None, *, ready=False):
     active = connection_id(state["defaults"].get("model")) if state else "codex"
     if not compatible(active, model, roles):
         raise RunError("项目或会话使用了其他模型连接。请切回原连接，或在项目设置确认切换后再继续。")
+    if ready and active != "codex":
+        row = next((c for c in state["connections"] if c["id"] == active), {})
+        if row.get("revoked"):
+            raise CredentialError(CredentialError.MESSAGES[1])
+        if row.get("storage") == "session" and not session_keys.available(home, row):
+            raise CredentialError(session_keys.MISSING)
     if ready and active == "codex":
         from .codex import checked_profile
 
@@ -81,13 +88,13 @@ def route_guard(home, *, switching=False):
             from .monitor_data import _alive
 
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                file_lock(fd, blocking=False)
             except BlockingIOError:
                 raise RunError("模型正在使用中，请稍后切换连接") from None
             if any(_alive(run_path(home, key)) for key in run_ids(home)):
                 raise RunError("有项目正在运行，请暂停后再切换连接或账号")
         else:
-            fcntl.flock(fd, fcntl.LOCK_SH)
+            file_lock(fd, shared=True)
         yield
 
 
@@ -119,26 +126,17 @@ def validate_url(url):
 
 def _vault(ref, op, key=None, *, config, home):
     """No secrets in argv, inherited environments, project files or events."""
-    if not re.fullmatch("[0-9a-f]{32}", ref):
+    if not isinstance(ref, str) or not re.fullmatch("[0-9a-f]{32}", ref):
         raise RunError("凭据引用无效")
-    if sys.platform == "darwin":
+    if config.get("storage") != "session":
         return credentials.access(ref, op, key, config, home)
-    try:
-        cmd = ["secret-tool", {"set": "store", "get": "lookup", "authorize": "lookup", "delete": "clear"}[op]]
-        if op == "set":
-            cmd.append("--label=Tenon API")
-        result = subprocess.run(
-            cmd + ["application", "tenon", "connection", ref],
-            input=key,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=True,
-        )
-        if op == "get":
-            return result.stdout.strip()
-    except (OSError, ValueError, subprocess.SubprocessError):
-        raise RunError("无法访问系统钥匙串，请解锁后重试") from None
+    if op == "set":
+        return session_keys.put(home, config, key)
+    if op == "delete":
+        return session_keys.forget(home, config)
+    if op == "get":
+        return session_keys.get(home, config)
+    raise RunError("临时密钥无需系统授权，请重新输入密钥")
 
 
 def _read(home):
@@ -148,7 +146,7 @@ def _read(home):
     if not path.exists():
         return dict(version=0, connections=[], defaults={})
     try:
-        state = json.loads(path.read_text())
+        state = json.loads(path.read_text(encoding="utf-8"))
         if (
             not isinstance(state.get("connections"), list)
             or type(state.get("version")) is not int
@@ -159,11 +157,22 @@ def _read(home):
                     or not re.fullmatch("[0-9a-f]{32}|signed-out", state["codex_profile"])
                 )
             )
+            or not isinstance(state.get("codex_histories", {}), dict)
+            or any(
+                not re.fullmatch("[0-9a-f]{64}", key)
+                or not isinstance(profile, str)
+                or not re.fullmatch("[0-9a-f]{32}", profile)
+                for key, profile in state.get("codex_histories", {}).items()
+            )
             or not isinstance(state.get("defaults"), dict)
             or any(not isinstance(state["defaults"].get(k, {}), dict) for k in ("roles", "efforts"))
             or any(
                 not isinstance(c, dict)
+                or "key" in c
                 or not {"id", "name", "models", "provider", "base_url", "limit"} <= c.keys()
+                or c.get("storage", "system") not in ("system", "session")
+                or c.get("storage") == "session"
+                and "key_id" not in c
                 or not isinstance(c["models"], list)
                 or any(not isinstance(m, dict) or not isinstance(m.get("model"), str) for m in c["models"])
                 for c in state["connections"]
@@ -222,8 +231,60 @@ def resolve(home, model):
     raise RunError("所选模型连接不可用，请检查设置或重新选择模型")
 
 
+@contextmanager
+def session_key(home, read_key):
+    """One command, its explicitly selected API destination and its trusted children."""
+    state = _read(home)
+    active = connection_id(state["defaults"].get("model"))
+    row = next((c for c in state["connections"] if c["id"] == active), None)
+    if not row or row.get("storage") != "session" or not row.get("key_id"):
+        raise RunError("请先选择使用临时密钥的模型连接")
+    key = read_key(validate_url(row["base_url"]))
+    if not isinstance(key, str) or not re.fullmatch(r"[!-~]{1,4096}", key):
+        raise RunError("API Key 格式无效")
+    session_keys.put(home, row, key)
+    try:
+        yield
+    finally:
+        session_keys.forget(home, row)
+
+
 def secret(home, config):
+    if config.get("revoked"):
+        raise RunError(CredentialError.MESSAGES[1])
+    if config.get("storage") == "session" and not config.get("key_id"):
+        raise RunError(session_keys.MISSING)
     return _vault(config["key_id"], "get", config=config, home=home) if config.get("key_id") else ""
+
+
+def go_windows(home, connection):
+    """Go reports used percentages, with all three limits shared across its models."""
+    from .api_client import get_json
+
+    if connection["provider"] != "opencode-go" or connection["base_url"] != GO_URL:
+        raise RunError("OpenCode Go 仅支持官方订阅地址")
+    token = secret(home, connection)
+    usage = get_json(dict(connection, base_url=GO_CATALOG), token, "/usage", timeout=8).get("usage")
+    windows = []
+    for name, minutes in (("rolling", 300), ("weekly", 10080), ("monthly", None)):
+        item = usage.get(name) if isinstance(usage, dict) else None
+        if not isinstance(item, dict) or item.get("status") not in ("ok", "rate-limited"):
+            return []
+        used, reset = item.get("percent"), item.get("resetsAt")
+        if type(used) is not int or not 0 <= used <= 100 or not isinstance(reset, str):
+            return []
+        try:
+            end = datetime.fromisoformat(reset[:-1] + "+00:00" if reset.endswith("Z") else reset)
+            if end.tzinfo is None:
+                return []
+            stamp = int(end.timestamp())
+            if stamp <= 0:
+                return []
+        except (ValueError, OverflowError, OSError):
+            return []
+        left = 0 if item["status"] == "rate-limited" else 100 - used
+        windows.append(dict(name=name, remaining=left, minutes=minutes, resets_at=stamp))
+    return windows
 
 
 def client(cwd, *, home, model, **kwargs):
@@ -354,14 +415,26 @@ def _connection(data, rows):
         limit=validate_slots("max_agents", data.get("limit", 4)),
         stream=data.get("stream", True) is not False,
         key_id=prior.get("key_id"),
+        storage=data.get("storage", prior.get("storage", "system")),
     )
+    if c["storage"] not in ("session", "system"):
+        raise RunError("密钥保存方式无效")
     key = data.get("key") or ""
+    if not key and prior.get("key_id") and c["storage"] != prior.get("storage", "system"):
+        raise RunError("切换保存方式需重新输入密钥")
+    if prior.get("revoked") and not key:
+        c["revoked"] = True
     if not isinstance(key, str) or (key and not re.fullmatch("[!-~]{1,4096}", key)):
         raise RunError("API Key 格式无效")
     for field in [name, url, *(m["model"] for m in items)]:
         if (len(key) >= 6 and key in field) or re.search(r"(?i)\b(?:sk-|bearer )[-a-z0-9_]{6,}", field):
             raise RunError("请仅在 API Key 字段填写凭据")
-    if not key and not c["key_id"] and urlsplit(url).hostname not in ("localhost", "127.0.0.1", "::1"):
+    if (
+        not key
+        and not c["key_id"]
+        and c["storage"] == "system"
+        and urlsplit(url).hostname not in ("localhost", "127.0.0.1", "::1")
+    ):
         raise RunError("请填写 API Key")
     return c, key
 
@@ -373,7 +446,7 @@ def public(home):
     state = _read(home)
     active = connection_id(state["defaults"].get("model"))
     try:
-        login = "managed" if checked_profile(home, state=state) else "local"
+        login = "managed" if (checked_profile(home, state=state) / "auth.json").is_file() else "signed-out"
     except CodexError:
         login = "signed-out"
     native, levels = codex_options(home, state)
@@ -382,12 +455,18 @@ def public(home):
         version=state["version"],
         active=active,
         codex_login=login,
+        key_store={"darwin": "keychain", "win32": "wincred"}.get(sys.platform, "secret-service"),
         codex_efforts=levels,
         choices=choices,
         codex_choices=native,
         defaults=defaults(home, state=state),
         connections=[
-            dict({k: v for k, v in c.items() if k != "key_id"}, has_key=bool(c.get("key_id")))
+            dict(
+                {k: v for k, v in c.items() if k != "key_id"},
+                has_key=session_keys.available(home, c)
+                if c.get("storage") == "session"
+                else bool(c.get("key_id")),
+            )
             for c in state["connections"]
         ],
     )
@@ -459,7 +538,7 @@ def dispatch(home, data, *, observed_codex=None):
     action = data.get("action")
     if action == "list":
         return public(home)
-    if action in ("codex_login", "codex_status", "codex_cancel", "codex_logout", "codex_local"):
+    if action in ("codex_login", "codex_status", "codex_cancel", "codex_logout"):
         from .codex_login import account
 
         return account(home, data)
@@ -476,7 +555,7 @@ def dispatch(home, data, *, observed_codex=None):
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (home / ".connections.lock").open("ab") as fd:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if action == "authorize" else 0))
+            file_lock(fd, blocking=action != "authorize")
         except BlockingIOError:
             raise RunError("模型连接正在更新，请稍后重试") from None
         state = _read(home)
@@ -503,6 +582,7 @@ def dispatch(home, data, *, observed_codex=None):
             return public(home)
         original = deepcopy(state)
         retire = added = None
+        removed = True
         switching = False
         if action == "defaults":
             value = data.get("defaults")
@@ -544,7 +624,7 @@ def dispatch(home, data, *, observed_codex=None):
                     if v and v != "auto"
                 },
             )
-        elif action in ("save", "delete"):
+        elif action in ("save", "delete", "revoke"):
             if action == "save":
                 c, key = _connection(data.get("connection"), rows)
                 if not c["models"]:
@@ -553,8 +633,13 @@ def dispatch(home, data, *, observed_codex=None):
             else:
                 ident = data.get("id")
             prior = next((x for x in rows if x["id"] == ident), None)
-            if prior is None and action == "delete":
+            if prior is None and action != "save":
                 raise RunError("连接不存在")
+            if action == "revoke":
+                retire = prior.get("key_id")
+                if not retire:
+                    raise RunError("当前连接没有可撤销的密钥")
+                c = dict(prior, key_id=None, revoked=True, storage=prior.get("storage", "system"))
             default = defaults(home, state=state)
             for route in [default["model"], *default["roles"].values()]:
                 if route.startswith(f"api:{ident}:") and (
@@ -571,10 +656,13 @@ def dispatch(home, data, *, observed_codex=None):
                 retire = prior.get("key_id")
                 rows.remove(prior)
             else:
-                if key:
+                if action == "save" and key:
                     retire = c["key_id"]
                     added = c["key_id"] = uuid4().hex
                     _vault(added, "set", key, config=c, home=home)
+                elif c["storage"] == "session" and not c.get("revoked") and not c["key_id"]:
+                    # A CLI can configure a session connection before ever reading a key.
+                    c["key_id"] = uuid4().hex
                 if prior:
                     rows[rows.index(prior)] = c
                 else:
@@ -588,9 +676,14 @@ def dispatch(home, data, *, observed_codex=None):
                 if retire:
                     try:
                         _vault(retire, "delete", config=prior, home=home)
-                    except Exception:
-                        write(home / "connections.json", original)
-                        raise
+                    except Exception as exc:
+                        # Losing system access must not prevent explicit local revocation.
+                        # Replacement and deletion retain the original rollback semantics.
+                        if action == "revoke" and isinstance(exc, RunError):
+                            removed = False
+                        else:
+                            write(home / "connections.json", original)
+                            raise
                     finally:
                         credentials.invalidate(retire)
         except Exception:
@@ -598,7 +691,10 @@ def dispatch(home, data, *, observed_codex=None):
                 _vault(added, "delete", config=c, home=home)
                 credentials.invalidate(added)
             raise
-    return public(home)
+    result = public(home)
+    if not removed:
+        result["remove_failed"] = True
+    return result
 
 
 def domains(home, model, roles):
@@ -735,7 +831,7 @@ def discover(home, tool):
     if tool:
         try:
             profile = checked_profile(home, state=data)
-            flags = ["-c", 'cli_auth_credentials_store="file"'] if profile else []
+            flags = ["-c", 'cli_auth_credentials_store="file"']
             logged = (
                 subprocess.run(
                     [tool, *flags, "login", "status"],

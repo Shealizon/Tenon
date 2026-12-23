@@ -4,7 +4,7 @@ import os
 import threading
 
 
-def spawn(entry, payload, *, pass_fds):
+def spawn(entry, payload, *, pass_fds, key_home=None):
     (fd,) = pass_fds
     threading.Thread(target=entry, args=(dict(payload, fd=os.dup(fd)),), daemon=True).start()
     return os.getpid()

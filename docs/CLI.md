@@ -70,6 +70,34 @@ tenon pilot search '加零' --run "$id" --json
 
 `connection discover` 主动探测本机可用的模型。常规轮询只需 `connection list`。`project events --before N` 按事件编号向前翻页，`project activity` 查询 Owner 的活动，`project index` 读取命题索引，`project doctor` 检查项目。暂停时用 `project quota` 刷新订阅额度。以上项目操作均带 `--run "$id"`。读取已验收的 Lean 证明用 `library accepted --run "$id" --goal 目标ID`。
 
+### Codex 会话隔离
+
+面板、CLI、Pilot 和证明角色使用当前 Tenon 工作区的独立 Codex 目录。新工作区运行 `tenon connection login codex`，在浏览器完成设备授权。旧版「跟随本机」用户也需独立登录一次。已在 Tenon 内登录的用户可继续使用原目录。个人 Codex App 的登录、模型缓存与会话不会被导入。用 `tenon connection list --json` 检查 `codex_login`。退出可用 `tenon connection codex_logout --version "$version"`，版本号取列表中的 `version`。
+
+同一身份重新授权时保留历史。优先按账号及工作区 ID 识别，旧版协议缺少 ID 时使用邮箱和工作区名的摘要。无法识别身份时使用新目录。旧检查点能找到原工作线程时直接复用，找不到时根据任务、草稿和核验反馈重建。旧线程查询失败不会消耗模型请求预算。原始聊天记录留在原处。
+
+```sh
+tenon codex-history --json
+tenon codex-history --personal --json
+tenon codex-history --personal --apply --limit 100 --json
+tenon codex-history --personal --undo "$batch" --json
+```
+
+默认仅预览 Tenon 自己的历史。显式指定 `--personal` 才会整理个人 `~/.codex` 下旧版 Tenon 创建的对话。仅匹配客户端标识与工作目录相符的独立线程，跳过最近一小时更新、仍在运行、已置顶、命名、分组、手动参与或有父子关联的对话。已结束的项目与失效临时任务可归档。个人目录中仍可用的 Pilot、暂停或状态不明的任务移到「Tenon」，缺少原始文件的历史任务移到「Tenon · 历史」以保留分页记录。
+
+索引只读，变更通过 Codex 服务执行。每批操作返回批次号 `batch`，回执保存在工作区的 `codex-history`，只含目录摘要、分组编号和操作标识。撤销时使用同一目录和同一批次号，跳过用户已重新归类的条目。若服务不支持当前索引版本或无法恢复原始文件，请保留回执和历史目录。
+
+### 系统保存与仅本次使用
+
+[凭据说明](Credentials.md) 列出了各平台的存储方式。常规连接默认使用 `storage=system`。需要临时使用时，在 `connection save` 的 `connection` 对象里指定 `"storage":"session"`。新建时可省略 `key`，选为默认连接后，用以下方式向当前命令输入临时密钥。
+
+```text
+tenon --session-key resume --run RUN_ID --wait
+tenon connection revoke --id CONNECTION_ID --version VERSION --json
+```
+
+交互终端会隐藏输入。自动化调用可用父进程的匿名管道传入首行。不要把密钥写入参数、脚本、环境变量或重定向文件。临时密钥可供此命令启动的模型任务使用。再次启动 CLI、重启面板或从另一进程发起任务时需重新输入。撤销操作立即停用本地授权并保留连接设置。若返回 `remove_failed`，还需在系统凭据服务中清除残留项。要再次使用已撤销的连接，编辑连接并保存新密钥。
+
 ### macOS 钥匙串
 
 桌面包内置 `Tenon Credentials`。单独安装核心时，首次使用已保存的 API 密钥会用 Xcode Command Line Tools 在本机编译并签名同一程序。Codex 登录和无密钥的本地连接不需要这个组件。
@@ -228,6 +256,8 @@ tenon resume --run "$id" --json
 | `--min-remaining-percent N` | 任一订阅窗口的剩余百分比达到或低于该值时暂停，范围 1–100 |
 
 任一限制触发即暂停新请求。除 `--max-turns` 外，各项可用 `off` 关闭。程序读取 `budget --json` 的 `turns`、`responses`、`tokens`、`api_cents`、`in_flight`、`hit` 与 `reason`。若 `token_complete=false` 或 `api_incomplete=true`，对应计量缺失，保留未知状态。
+
+Codex 和 [OpenCode Go](https://opencode.ai/docs/console/go#usage) 支持订阅保留。Go 共用 5 小时、每周、每月三个窗口，按最低剩余比例控制派工。查看 `budget --json` 的 `quota_provider`、`quota_fresh` 和 `windows`，过期记录仅供参考。正常运行中查询结果最多复用 30 秒，已发出的请求仍会结算。设置下限后，无法取得完整有效的额度就暂停新请求。其他 API 连接保留配置但不执行订阅下限，可单独设置请求或费用上限。
 
 ## 控制运行
 

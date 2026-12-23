@@ -1,7 +1,6 @@
 """Intake for the local Owner. Web clients provide documents, never CLI arguments."""
 
 from contextlib import ExitStack, contextmanager
-import fcntl
 import hashlib
 import json
 import os
@@ -12,6 +11,7 @@ import sqlite3
 import tempfile
 import unicodedata
 
+from tenon.portable import directory_fd, file_lock, mount_directory, relative_path
 from . import background, budget, role_models, connections
 from .startup import STRATEGIES, StartOptions, start
 from .proof import LAKE_FILES, ProofError, inside, lake_root, workspace_names
@@ -49,6 +49,7 @@ def validate_documents(files, *, chat=False):
             or not name.isprintable()
             or name.startswith(".")
             or any(c in name for c in "/\\:")
+            or not relative_path(name)
             or len(name.encode()) > 255
         ):
             raise RunError("请使用不含路径的有效文件名")
@@ -197,7 +198,7 @@ def _verified_environment(home, row, stage=None):
     # copy_pinned_packages in prepare() validates and copies tracked files
     # from this temporary mount. No .lake symlink survives in the new run.
     if (path / ".lake").is_dir():
-        (root / ".lake").symlink_to(path / ".lake", target_is_directory=True)
+        mount_directory(path / ".lake", root / ".lake")
     return root
 
 
@@ -287,9 +288,9 @@ def _submission(home, data):
     digest = hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     folder = home / "runs"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    fd = directory_fd(folder)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        file_lock(fd)
         for key in run_ids(home):
             try:
                 with _read(home, key) as (path, db, row):
@@ -545,7 +546,7 @@ def _reserve(args, data, title, intake, location, publish):
         options = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
         request = dict(fd=fd, id=stage.id, data=data, title=title, intake=intake, options=options)
         try:
-            background.spawn(_prepare_and_start, request, pass_fds=(fd,))
+            background.spawn(_prepare_and_start, request, pass_fds=(fd,), key_home=args.home)
         except (OSError, RuntimeError, ValueError) as exc:
             # The receipt was committed. A retry must show the failed project, never auto-launch it.
             _setup_failed(stage, exc)

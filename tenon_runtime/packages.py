@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import shutil
 import subprocess
@@ -29,7 +30,12 @@ def git(folder, *args):
         GIT_NO_LAZY_FETCH="1",
     )
     proc = subprocess.run(
-        ["git", "-C", str(folder), *args], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL
+        ["git", "-C", str(folder), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        stdin=subprocess.DEVNULL,
     )
     if proc.returncode:
         raise ValueError(f"{folder.name} 的本地 Git 依赖不可用。{proc.stderr.strip()}")
@@ -65,7 +71,7 @@ def copy_artifacts(source, target):
             shutil.copytree(src, dest, symlinks=True)
         for directory, folders, files in os.walk(dest):
             base = Path(directory)
-            prefix = str(base.relative_to(dest))
+            prefix = base.relative_to(dest).as_posix()
             for folder in folders:
                 if (base / folder).is_symlink():
                     raise ValueError(f"依赖构建目录含链接 {folder}")
@@ -119,7 +125,7 @@ def _background_inputs(roots, config, request):
                     continue
                 path = base / file
                 rel = path.relative_to(root)
-                inputs.append((name, str(rel), hashlib.sha256(path.read_bytes()).hexdigest()))
+                inputs.append((name, rel.as_posix(), hashlib.sha256(path.read_bytes()).hexdigest()))
                 if file in config:
                     continue
                 for folder, extensions in _ARTIFACTS:
@@ -127,7 +133,7 @@ def _background_inputs(roots, config, request):
                         for suffix in ("", ".hash"):
                             part = Path(folder) / rel.with_suffix("." + ext + suffix)
                             outputs[name + "/" + str(part)] = (root, part)
-    key = [sys.platform, os.uname().machine, request, sorted(inputs)]
+    key = [sys.platform, platform.machine(), request, sorted(inputs)]
     return hashlib.sha256(json.dumps(key).encode()).hexdigest(), outputs
 
 

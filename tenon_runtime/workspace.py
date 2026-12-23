@@ -6,9 +6,10 @@ import re
 from pathlib import Path
 from typing import NamedTuple
 
+from tenon.portable import owned
 from tenon.plan import ID
 
-from . import budget, role_models
+from . import budget, connections, role_models
 from .monitor_data import (
     _actions,
     _can_edit_settings,
@@ -111,7 +112,9 @@ def project_operation(home, run, verb, params):
 
             if state in FINISHED or state in LIVE:
                 raise RunError("请在暂停后重新读取")
-            budget.refresh(journal, codex_path(None))
+            model = journal.info()["config"].get("model")
+            connections.require_active(home, model)
+            budget.refresh(journal, None if connections.is_api(model) else codex_path(None), manual=True)
             return {"ok": True}
         raise InvalidAction("请检查项目参数")
     finally:
@@ -280,7 +283,7 @@ class Workspace:
         if os.getenv("TENON_TOKEN_FILE"):
             raise RunError("参与者请使用 Session 或 tenon call")
         self.home = home_path(home)
-        if self.home.exists() and (not self.home.is_dir() or self.home.stat().st_uid != os.getuid()):
+        if self.home.exists() and (not self.home.is_dir() or not owned(self.home)):
             raise RunError("请使用本机用户自己的工作区")
         self._library = self._purge = None
 

@@ -7,6 +7,7 @@ import re
 import sqlite3
 from uuid import uuid4
 
+from tenon.portable import alive
 from . import background, references as refs
 from .codex import CredentialError
 from .state import RunError, encode, now
@@ -27,21 +28,11 @@ def _folder(home, run):
     return _project(home, run)[0]
 
 
-def _alive(pid):
-    if isinstance(pid, int) and pid > 0:
-        try:
-            os.kill(pid, 0)
-            return True
-        except (OSError, OverflowError):
-            pass
-    return False
-
-
 def _active(db):
     return [
         (op, key)
         for op, key, pid in db.execute("SELECT op,doc,pid FROM batches WHERE pid IS NOT NULL AND op!='links'")
-        if _alive(pid)
+        if alive(pid)
     ]
 
 
@@ -68,7 +59,7 @@ def _status(db, job):
     items, state = [], "completed"
     for r in rows:
         if state == "completed" and r["state"] in ("pending", "running"):
-            state = "running" if _alive(r["pid"]) else "interrupted"
+            state = "running" if alive(r["pid"]) else "interrupted"
         items.append(
             dict(
                 index=r["pos"],
@@ -137,7 +128,7 @@ def dispatch(home, data, language):
                         state="completed"
                         if r["done"] + r["failed"] == r["total"]
                         else "running"
-                        if _alive(r["pid"])
+                        if alive(r["pid"])
                         else "interrupted",
                     )
                     for r in rows
@@ -193,7 +184,19 @@ def _start(db, home, run, job, language):
             if key in busy:
                 raise RunError("资料正在解析，请勿重复提交")
             busy.add(key)
-    pid = background.spawn(_work, dict(home=str(home), run=run, job=job, language=language))
+    needs_model = (
+        job != ":links"
+        and db.execute(
+            """SELECT 1 FROM batches WHERE job=? AND state!='done'
+           AND (op='deep' OR (op='import' AND json_extract(payload,'$.analyze')=1)) LIMIT 1""",
+            (job,),
+        ).fetchone()
+    )
+    pid = background.spawn(
+        _work,
+        dict(home=str(home), run=run, job=job, language=language),
+        key_home=home if needs_model else None,
+    )
     db.execute(
         """UPDATE batches SET pid=?, state='pending', error=''
            WHERE job=? AND state!='done'""",
@@ -265,7 +268,7 @@ def _work(payload):
 
 def resolving(db, key):
     row = db.execute("SELECT pid FROM batches WHERE job=':links' AND doc=?", (key,)).fetchone()
-    return bool(row and _alive(row[0]))
+    return bool(row and alive(row[0]))
 
 
 def schedule_links(home, folder, key):
@@ -285,7 +288,7 @@ def schedule_links(home, folder, key):
                 "INSERT INTO batches(job,pos,op,doc,pid,created) VALUES(':links',?,'links',?,?,?)",
                 ((old[1] or 0) + 1, key, old[0], now()),
             )
-            if not _alive(old[0]):
+            if not alive(old[0]):
                 _start(db, home, run, ":links", None)
         return True
     except _ERRORS:

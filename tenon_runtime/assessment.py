@@ -41,8 +41,11 @@ def subtree(snapshot, root):
     return selected
 
 
-def process_sample(root, cpu, *, timeout=1):
-    """Count each process's cumulative CPU only once. Never read its command line."""
+def _process_tree(root, timeout):
+    if os.name == "nt":
+        from tenon._win32 import process_tree
+
+        return process_tree(root)
     command = ["ps", "-axo", "pid=,ppid=,rss=,time="]
     with subprocess.Popen(
         command,
@@ -60,6 +63,12 @@ def process_sample(root, cpu, *, timeout=1):
             raise subprocess.CalledProcessError(ps.returncode, command)
     tree = subtree(table, root)
     tree.pop(ps.pid, None)  # The in-process sampler is itself a descendant.
+    return tree
+
+
+def process_sample(root, cpu, *, timeout=1):
+    """Count each process's cumulative CPU only once. Never read its command line."""
+    tree = _process_tree(root, timeout)
     if not tree:
         return None
     for pid, (_, used) in tree.items():

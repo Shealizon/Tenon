@@ -58,7 +58,7 @@ def _records(root, run):
         if not library._safe_name(path) or library._digest(library._bytes(root / path)) != digest:
             raise RunError(STALE)
         sources[path] = digest
-    if any(str(p.relative_to(root)) not in sources for p in library._files(root)):
+    if any(p.relative_to(root).as_posix() not in sources for p in library._files(root)):
         raise RunError(STALE)
     raw = library._bytes(root / ".tenon/nodes.json")
     if library._digest(raw) != manifest[".tenon/nodes.json"]:

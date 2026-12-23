@@ -1,6 +1,7 @@
 """Post-run checks on isolated journal fixtures. No model or Lean process."""
 
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -83,6 +84,7 @@ class AssessmentTests(unittest.TestCase):
         path.write_text("not json")
         self.assertIsNone(self.results()[0]["cpu_s"])
 
+    @unittest.skipIf(os.name == "nt", "POSIX ps snapshots")
     def test_process_sample_excludes_observer_and_tracks_exited_children(self):
         with patch("tenon_runtime.assessment.subprocess.Popen") as popen:
             ps = popen.return_value.__enter__.return_value

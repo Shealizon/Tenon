@@ -1,10 +1,11 @@
 """Run-local admission and metering. Debits share the journal writer transaction."""
 
+from hashlib import sha256
 import json
 import math
 
+from tenon.portable import user_id
 from . import connections
-import os
 import time
 from time import monotonic
 
@@ -23,11 +24,15 @@ _QUOTA_ERRORS = {
     "rate_limit": "查询频率受限",
     "server_busy": "服务繁忙",
     "empty": "未返回有效的主订阅窗口",
+    "incomplete": "OpenCode Go 额度窗口不完整",
     "expired": "额度窗口已过期",
     "unknown": "查询未成功",
 }
 _QUOTA_PERMANENT = {
     "authentication": "账号验证失败，请检查 Codex 登录状态",
+    "go_auth": "请检查 OpenCode Go 密钥和订阅状态",
+    "go_access": "无法访问 OpenCode Go 凭据，请检查模型连接授权",
+    "go_protocol": "无法查询 OpenCode Go 额度，请检查 Tenon 版本和模型连接",
     "client_unavailable": "无法启动 Codex，请检查可执行文件",
     "unsupported_protocol": "Codex 不支持额度查询，请检查版本",
     "invalid_request": "Codex 拒绝了查询参数，请检查版本",
@@ -115,7 +120,11 @@ def check(config):
         or any(type(m.get(k)) is not int or m[k] < 0 for k in ("tokens", "responses"))
         or m["responses"] + len(m["active"]) > config.get("charged_turns", 0)
         or not {"observed_at", "checked"} <= set(m)
-        or any(m[k] is not None and type(m[k]) not in (float, int) for k in ("observed_at", "checked"))
+        or any(
+            m.get(k) is not None and (type(m[k]) not in (float, int) or not 0 <= m[k] < math.inf)
+            for k in ("observed_at", "checked")
+        )
+        or type(m.get("quota_retry", 0)) not in (float, int)
     ):
         raise RunError("预算计数损坏，请检查运行数据")
     amount = m.get("api_cents", 0)
@@ -133,16 +142,19 @@ def check(config):
         )
     ):
         raise RunError("API 费用记录损坏，请检查运行数据")
+    go = m.get("quota_source") is not None
     for w in m["windows"]:
         if (
             not isinstance(w, dict)
-            or w.get("name") not in ("primary", "secondary")
+            or w.get("name") not in (("rolling", "weekly", "monthly") if go else ("primary", "secondary"))
             or type(w.get("remaining")) is not int
             or not 0 <= w["remaining"] <= 100
             or w.keys() - {"name", "remaining", "minutes", "resets_at"}
             or any(w.get(k) is not None and type(w[k]) is not int for k in ("minutes", "resets_at"))
         ):
             raise RunError("订阅额度记录异常，请检查运行数据")
+    if go and {w["name"] for w in m["windows"] if w.get("resets_at")} != {"rolling", "weekly", "monthly"}:
+        raise RunError("OpenCode Go 额度窗口不完整，请检查运行数据")
 
 
 def _fresh(meter):
@@ -155,14 +167,38 @@ def _fresh(meter):
     )
 
 
-def snapshot(db, config=None):
+def _go_connection(home, model):
+    if home and connections.is_api(model):
+        connection = connections.resolve(home, model)
+        if connection["provider"] == "opencode-go":
+            return connection
+    return None
+
+
+def _source(go):
+    # Bind cached limits to the account. Never persist a keychain reference.
+    if go:
+        return sha256(f"{go['id']}:{go.get('key_id')}".encode()).hexdigest()
+    return None  # Original Codex journals have no source field.
+
+
+def snapshot(db, config=None, *, home=None, pricing=None):
     config = _read(db) if config is None else config
     check(config)
     m = _meter(db, config)
     turns = config["charged_turns"]
     base, overrides = config.get("model"), config.get("role_models", {})
     api_only = connections.api_only(base, overrides)
-    floor = None if api_only else config.get("min_remaining_percent")
+    go = pricing if pricing and pricing.get("provider") == "opencode-go" else None
+    if api_only and home and pricing is None:
+        try:
+            go = _go_connection(home, base)
+        except RunError:
+            pass  # A deleted connection must not make a project unreadable.
+    provider = "opencode-go" if go else None if api_only or pricing is not None else "codex"
+    current = bool(provider) and m.get("quota_source") == _source(go)
+    fresh = current and _fresh(m)
+    floor = config.get("min_remaining_percent") if provider else None
     tokens = m["tokens"]
     hits = {}
     has_api = any(connections.is_api(x) for x in [base, *overrides.values()]) or "api_cents" in m
@@ -183,7 +219,7 @@ def snapshot(db, config=None):
     cap = config.get("max_turns")
     if cap and turns >= cap:
         hits["max_turns"] = f"本轮已用完 {cap} 次模型调用。可用 resume --extra-turns N 追加"
-    if floor and _fresh(m):
+    if floor and fresh:
         left = min(w["remaining"] for w in m["windows"])
         if left <= floor:
             hits["min_remaining_percent"] = f"订阅剩余 {left:g}%，已触及保留下限 {floor}%。"
@@ -199,9 +235,10 @@ def snapshot(db, config=None):
         tokens=tokens if tokens or not m["incomplete"] else None,
         token_complete=not m["incomplete"],
         in_flight=len(m["active"]),
-        windows=[] if api_only else m["windows"],
-        observed_at=None if api_only else m["observed_at"],
-        quota_fresh=not api_only and _fresh(m),
+        quota_provider=provider,
+        windows=m["windows"] if current else [],
+        observed_at=m["observed_at"] if current else None,
+        quota_fresh=fresh,
         hit=list(hits),
         reason=next(iter(hits.values()), None),
     )
@@ -220,7 +257,7 @@ def update(journal, changes, *, expected_version=None, channel="cli", guard=None
                 """SELECT 1 FROM role_actors a JOIN role_grants g ON a.name=g.name
                                WHERE a.name='local' AND a.kind='human' AND a.owner_uid=?
                                AND g.role='owner' AND g.task='' AND g.workspace=''""",
-                (os.getuid(),),
+                (user_id(),),
             ).fetchone():
                 raise RunError("仅本机 Owner 能调整预算")
         config = json.loads(row["config"])
@@ -230,7 +267,7 @@ def update(journal, changes, *, expected_version=None, channel="cli", guard=None
         ):
             raise BudgetConflict("预算已由其他页面修改，请重新载入")
         if guard:
-            guard(row, config, snapshot(db, config))
+            guard(row, config, snapshot(db, config, home=journal.home))
         previous = {k: config.get(k) for k in changes}
         if previous != changes:
             config.update(changes, budget_version=version + 1)
@@ -247,7 +284,7 @@ def update(journal, changes, *, expected_version=None, channel="cli", guard=None
                 changes=changes,
                 version=version + 1,
             )
-        return snapshot(db, config)
+        return snapshot(db, config, home=journal.home)
 
 
 def reset(config):
@@ -260,20 +297,22 @@ def reset(config):
             meter["api_incomplete"] = True
         meter["active"].clear()
         meter["checked"] = None
+        meter.pop("quota_retry", None)
 
 
 def admit(db, name, *, pricing=None):
     config = _read(db)
-    _meter(db, config)
-    # Never clear the saved subscription floor when another provider is admitted.
-    view = snapshot(db, dict(config, min_remaining_percent=None) if pricing is not None else config)
-    if view["api_only"]:
-        view["min_remaining_percent"] = None
+    meter = _meter(db, config)
+    # Keep the saved reserve even when the project uses a metered API.
+    view = snapshot(db, config, pricing=pricing)
+    floor = view["min_remaining_percent"] if view["quota_provider"] else None
     if view["reason"]:
         raise BudgetExhausted(view["reason"])
     if view["max_responses"] and view["responses"] + view["in_flight"] >= view["max_responses"]:
         raise AwaitResponse()
-    if view["min_remaining_percent"] and not view["quota_fresh"]:
+    if not view["quota_fresh"] and (
+        floor or view["quota_provider"] == "opencode-go" and meter.get("quota_retry", 0) <= time.time()
+    ):
         raise RefreshQuota()
     # Do not spend the last estimated turn several times concurrently.
     # Unknown RPC size is never debited. Allow one request to make progress.
@@ -283,13 +322,9 @@ def admit(db, name, *, pricing=None):
             remaining = view["max_tokens"] - (view["tokens"] or 0)
             if remaining < (view["in_flight"] + 1) * max(1, average):
                 raise AwaitResponse()
-        if (
-            view["min_remaining_percent"]
-            and min(w["remaining"] for w in view["windows"]) <= view["min_remaining_percent"] + 1
-        ):
+        if floor and min(w["remaining"] for w in view["windows"]) <= floor + 1:
             raise AwaitResponse()
     if pricing is not None:
-        meter = config["meter"]
         meter.setdefault("api_cents", 0)
         pending = meter.setdefault("api_pending", {})
         terms = {key: pricing[key] for key in connections.PRICES if key in pricing}
@@ -318,6 +353,10 @@ def settle(db, name, success):
     if not meter or name not in meter["active"]:
         return  # Manual chat has no automatic reservation.
     status = meter["active"].pop(name)
+    floor = config.get("min_remaining_percent")
+    if meter.get("quota_source") and floor and any(w["remaining"] <= floor + 1 for w in meter["windows"]):
+        # Go sends no live notifications. Check again after this final serial request.
+        meter["checked"] = None
     terms = meter.get("api_pending", {}).pop(name, None)
     if terms is not None and (success or status == "started"):
         meter["api_incomplete"] = True
@@ -328,8 +367,8 @@ def settle(db, name, success):
 
 
 def local_denial(data):
-    """Only a rejected local authorization can release the request debit."""
-    return data.get("local") is True and data.get("category") == "authentication"
+    """A local credential or thread lookup failed before sending to the provider."""
+    return data.get("local") is True and data.get("category") in ("authentication", "thread_missing")
 
 
 def observe(db, name, kind, data):
@@ -337,6 +376,8 @@ def observe(db, name, kind, data):
     meter = _meter(db, config)
     active = meter["active"]
     if kind == "rate_limits":
+        if meter.pop("quota_source", None):
+            meter.update(windows=[], checked=None)
         # Notifications can update just one of several account windows.
         windows = {w["name"]: w for w in meter["windows"]}
         for w in data["windows"]:
@@ -354,6 +395,15 @@ def observe(db, name, kind, data):
             observed_at=int(time.time()),
             revision=meter.get("revision", 0) + 1,
         )
+    elif (
+        kind == "request_rejected"
+        and local_denial(data)
+        and active.get(name) == "requested"
+        and name not in meter.get("api_pending", {})
+    ):
+        # The private profile could not open an old thread. No turn was sent.
+        active.pop(name)
+        config["charged_turns"] -= 1
     elif kind == "request_rejected" and name in meter.get("api_pending", {}):
         # An HTTP rejection counts as an attempt. A local key denial never reached the provider.
         meter["api_pending"].pop(name)
@@ -391,40 +441,65 @@ def observe(db, name, kind, data):
     _save(db, config)
 
 
-def _query_quota(executable, *, home=None):
+def _query_quota(executable, *, home=None, go=None):
     from .codex import CodexError, CodexTimeout, read_rate_limits
 
     try:
-        windows = read_rate_limits(executable, home=home)
+        windows = connections.go_windows(home, go) if go else read_rate_limits(executable, home=home)
+        if go and not windows:
+            return [], "incomplete"
+    except RunError:
+        if go:
+            return [], "go_access"
+        raise
     except CodexTimeout:
         return [], "timeout"
     except CodexError as exc:
         code = exc.category
+        if go:
+            if getattr(exc, "credential_error", False):
+                return [], "go_access"
+            if code == "transport":
+                return [], "api_connection"
+            if code == "authentication":
+                return [], "go_auth"
+            if code in ("model_unavailable", "invalid_request"):
+                return [], "go_protocol"
         return [], code if code in _QUOTA_ERRORS or code in _QUOTA_PERMANENT else "unknown"
     return windows, None if windows else "empty"
 
 
-def refresh(journal, executable, *, wait=time.sleep):
+def refresh(journal, executable, *, wait=time.sleep, manual=False):
     """One serialized refresh per wave. Never hold a transaction across RPCs or backoff."""
     for attempt, delay in enumerate((*QUOTA_RETRY_DELAYS, None), 1):
         with journal.connect() as db:
             config = _read(db)
             before = _meter(db, config)
-            if not config.get("min_remaining_percent") or _fresh(before):
+            go = _go_connection(journal.home, config.get("model"))
+            if connections.is_api(config.get("model")) and not go:
+                raise RunError("该模型连接不支持订阅额度查询")
+            required = manual or config.get("min_remaining_percent")
+            if not go and not required:
+                return
+            source = _source(go)
+            if before.get("quota_source") == source and _fresh(before):
+                return
+            if not required and before.get("quota_retry", 0) > time.time():
                 return
             if attempt == 1:
                 # Include notifications received during earlier failed attempts.
                 revision = before.get("revision")
         start = monotonic()
-        windows, error = _query_quota(executable, home=journal.home)
+        windows, error = _query_quota(executable, home=journal.home, go=go)
         elapsed = round((monotonic() - start) * 1000)
         with journal.connect(write=True) as db:
             config = _read(db)
-            if not config.get("min_remaining_percent"):
+            required = manual or config.get("min_remaining_percent")
+            if not go and not required:
                 return
             meter = _meter(db, config)
             stamp = time.time()
-            if windows and meter.get("revision") != revision:
+            if windows and not go and meter.get("quota_source") is None and meter.get("revision") != revision:
                 # In-flight turns can lower the balance during a refresh.
                 current = {w["name"]: w for w in windows}
                 for w in meter["windows"]:
@@ -435,12 +510,18 @@ def refresh(journal, executable, *, wait=time.sleep):
                         current[w["name"]] = {**(prior or {}), **w}
                 windows = list(current.values())
             if windows and _fresh(dict(windows=windows, checked=stamp)):
-                meter.update(windows=windows, observed_at=int(stamp), checked=stamp)
+                meter.update(windows=windows, observed_at=int(stamp), checked=stamp, quota_source=source)
+                meter.pop("quota_retry", None)
                 _save(db, config)
                 record(db, "rate_limits", windows=windows, source="account", duration_ms=elapsed)
                 return
             error = error or "expired"
-            if error in _QUOTA_PERMANENT:
+            if not required:
+                # Optional telemetry: a missing reading must not consume project
+                # requests or continually stall a project with no reserve.
+                meter["quota_retry"] = stamp + QUOTA_TTL
+                _save(db, config)
+            if not required or error in _QUOTA_PERMANENT:
                 delay = None
             record(
                 db,
@@ -454,6 +535,8 @@ def refresh(journal, executable, *, wait=time.sleep):
                 delay_ms=(delay or 0) * 1000,
             )
         # Commit the diagnostic even when this is the final attempt.
+        if not required:
+            return
         if delay is None:
             reason = _QUOTA_PERMANENT.get(error) or f"已尝试 {attempt} 次，{_QUOTA_ERRORS[error]}"
             raise BudgetExhausted(f"无法读取有效的订阅剩余额度（{reason}）。已保留进度，恢复时将重新查询。")

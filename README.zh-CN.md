@@ -85,6 +85,8 @@ uvx --offline --no-index --find-links ./wheels tenon-panel@0.22.0
 
 在浏览器里检查 Lean 环境、选择模型并保存新项目的运行偏好。长期使用可参考[面板的 uv 与 Homebrew 安装说明](https://github.com/Shealizon/Tenon-Panel/blob/main/README.zh-CN.md#安装)。在同一环境装好核心与面板后，运行 `tenon` 就能打开工作区。`tenon desktop --status` 可以找回面板地址。
 
+**Windows 10/11 x64。** 使用 Python 3.12 或更新版本。桌面包解压后双击 `Start.cmd`，用 `Check.cmd` 做独立检查。仅使用核心时，在 PowerShell 中运行 `py -3 -m pip install .`，然后执行 `tenon project list --json`。安装 Lean 工具链后可核验证明。Mathlib 还需要 Git。Windows 凭据管理器和临时密钥均由[核心管理](docs/Credentials.md)。原生 Windows 尚待真机验收。
+
 **只使用核心。** 后面的示例需要源码仓库里的脚本。在 macOS 或 Linux 上准备 Git、Python 3.9 及以上版本和 [Elan](https://github.com/leanprover/elan)。运行以下命令，保持这个终端的虚拟环境处于激活状态。
 
 ```sh
@@ -122,7 +124,7 @@ theorem Demo.result (a b : Nat) : (a + b) + 1 = (b + a) + 1 :=
 
 ## 尝试自动证明
 
-这一次只给题目，让 Agent 自己写证明。你可以使用已登录的 Codex CLI，通过 `tenon connection` 设置默认连接，或在[交互面板](https://github.com/Shealizon/Tenon-Panel/blob/main/README.zh-CN.md#配置模型)里设置默认 API 连接。
+这一次只给题目，让 Agent 自己写证明。用 `tenon connection login codex` 为当前 Tenon 工作区独立登录 Codex。也可以通过 `tenon connection` 或在[交互面板](https://github.com/Shealizon/Tenon-Panel/blob/main/README.zh-CN.md#配置模型)里设置默认 API 连接。
 
 **第一步，保存题目。** 在 `Tenon` 目录新建 `problem.txt`，写入下面这句话并保存。
 
@@ -192,7 +194,7 @@ ruff format --check .
 python -m unittest discover -s tests
 ```
 
-[pyproject.toml](pyproject.toml) 定义命令行入口和随包分发的 Lean 文件。[MANIFEST.in](MANIFEST.in) 将示例、测试和实验数据加入源码包。核心运行时使用 Python 标准库。提取 PDF 文字时，macOS 使用 PDFKit，Linux 使用 `pdftotext`。
+[pyproject.toml](pyproject.toml) 定义命令行入口和随包分发的 Lean 文件。[MANIFEST.in](MANIFEST.in) 将示例、测试和实验数据加入源码包。核心运行时使用 Python 标准库。提取 PDF 文字时，macOS 使用 PDFKit，Linux 和 Windows 使用 `pdftotext`。
 
 macOS 上的 API 连接使用独立的钥匙串程序。桌面包已经内置，单独安装核心时首次使用会通过 Xcode 命令行工具编译。详见[钥匙串授权](docs/CLI.md#macos-钥匙串)。
 

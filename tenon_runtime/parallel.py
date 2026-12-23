@@ -526,7 +526,7 @@ def source_names(project, workspace):
     names = set()
     for path in _files(root, "project"):
         relative = path.relative_to(root)
-        file = str(relative)
+        file = relative.as_posix()
         names.add(file_key(file))
         for block in parse_module(module_name(file), path.read_text(encoding="utf8"), {}):
             if not block["_private"]:

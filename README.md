@@ -85,6 +85,8 @@ uvx --offline --no-index --find-links ./wheels tenon-panel@0.22.0
 
 The setup page checks Lean, lets you choose a model and saves defaults for new projects. [Tenon Panel](https://github.com/Shealizon/Tenon-Panel#installation) covers installation with uv and Homebrew. If both packages are installed in the same environment, run `tenon` to open the workspace. Run `tenon desktop --status` to retrieve its address.
 
+**Windows 10/11 x64.** Install 64-bit Python 3.12 or newer. In the extracted desktop kit, open `Start.cmd` to launch the panel or `Check.cmd` for isolated checks. For Core alone, run `py -3 -m pip install .` in PowerShell, then `tenon project list --json`. Install Lean for proof checking and Git for Mathlib. Core manages [system and session credentials](docs/Credentials.md). Native Windows validation is pending.
+
 **Core only.** For the example scripts below, use this source checkout on macOS or Linux. You need Git, Python 3.9+ and [Elan](https://github.com/leanprover/elan). Keep the virtual environment active while you work through the examples.
 
 ```sh
@@ -122,7 +124,7 @@ The final summary should show `2/2`. Tenon checked both declarations and verifie
 
 ## Let the agents prove it
 
-This time, give Tenon only the problem. Use a signed-in Codex CLI or set a default API connection with `tenon connection` or in [Tenon Panel](https://github.com/Shealizon/Tenon-Panel#model-setup).
+This time, give Tenon only the problem. Sign in to Codex for this Tenon workspace with `tenon connection login codex`, or set a default API connection with `tenon connection` or in [Tenon Panel](https://github.com/Shealizon/Tenon-Panel#model-setup).
 
 **1. Save the question.** Create `problem.txt` in the `Tenon` directory and save this one line.
 
@@ -192,7 +194,7 @@ ruff format --check .
 python -m unittest discover -s tests
 ```
 
-[pyproject.toml](pyproject.toml) defines the commands and bundled Lean helpers. [MANIFEST.in](MANIFEST.in) includes the examples, test suite and benchmark data in the source distribution. The core uses the Python standard library. PDF extraction uses PDFKit on macOS and `pdftotext` on Linux.
+[pyproject.toml](pyproject.toml) defines the commands and bundled Lean helpers. [MANIFEST.in](MANIFEST.in) includes the examples, test suite and benchmark data in the source distribution. The core uses the Python standard library. PDF extraction uses PDFKit on macOS and `pdftotext` on Linux and Windows.
 
 On macOS, saved API connections use a dedicated Keychain client. The desktop bundle includes it. The standalone core builds it on first use with Xcode Command Line Tools. See [Keychain authorization](docs/CLI.md#macos-钥匙串).
 

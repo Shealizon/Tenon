@@ -118,6 +118,7 @@ class ReferenceJobs(unittest.TestCase):
             with self.assertRaises(RunError):
                 self.call("batch", items=[dict(action="deep", id=key)])
             launch.assert_called_once()
+            self.assertIsNone(launch.call_args.kwargs["key_home"])
             reference_jobs._work(launch.call_args.args[1])
             self.assertFalse(self.call("detail", id=key).get("parsing"))
 
@@ -131,6 +132,7 @@ class ReferenceJobs(unittest.TestCase):
             patch("tenon_runtime.pilot._Request._turn", side_effect=CredentialError()) as turn,
         ):
             job = self.call("batch", items=items)["job"]
+            self.assertEqual(launch.call_args.kwargs["key_home"], self.home)
             reference_jobs._work(launch.call_args.args[1])
             first, local, last = self.wait(job)
             self.assertEqual(first["error"], CredentialError.MESSAGES[0])

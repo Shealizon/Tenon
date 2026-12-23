@@ -2,13 +2,13 @@
 
 from dataclasses import replace
 import json
-import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from tenon.portable import user_id
 from tenon_runtime.roles import Actor, ROLES, TOOLS, Roles
 from tenon_runtime.state import Journal, RunError
 
@@ -66,7 +66,7 @@ class RoleTests(unittest.TestCase):
         with db.connect(write=True) as conn:
             conn.execute("DROP TABLE IF EXISTS role_grants")
             conn.execute("DROP TABLE IF EXISTS role_actors")
-        with patch("tenon_runtime.roles.os.getuid", return_value=os.getuid() + 1):
+        with patch("tenon_runtime.roles.user_id", return_value=user_id() + 1):
             with self.assertRaises(RunError):
                 Roles(db).authenticate()
             with self.assertRaises(RunError):

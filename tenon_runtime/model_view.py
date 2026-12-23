@@ -168,6 +168,29 @@ def search_view(result, hits=None):
     return reduce_row(result)
 
 
+def draft_review(draft, check):
+    """A bounded progress excerpt for the owning Manager, never proof evidence."""
+    proof = draft["proof"]
+    errors = [d for d in check.get("diagnostics", ()) if d.get("severity") == "error"]
+    return dict(
+        revision=draft["revision"],
+        verified=False,
+        excerpt=proof if len(proof) <= 2400 else proof[:1100] + "\n…\n" + proof[-1200:],
+        errors=[dict(line=d["line"], message=d["message"][-350:]) for d in errors[:3]],
+    )
+
+
+def lookup_handoff(job, visible, detail):
+    """Highlight only named, already visible claims. A match never creates a proof edge."""
+    names = set(re.findall(r"[\w']+(?:\.[\w']+)*", job["instruction"] + "\n" + detail))
+    candidates = [
+        {k: item[k] for k in ("id", "state", "statement")}
+        for item in visible
+        if item["kind"] in ("claim", "leaf") and (item["decl"] in names or item["id"] in names)
+    ]
+    return dict(reads=job["reads"], candidates=candidates[:4])
+
+
 def manager_inputs_view(report, contexts, mandate):
     """Drop exact copies of the original request; never remove a qualifier."""
     request = (mandate or {}).get("request")

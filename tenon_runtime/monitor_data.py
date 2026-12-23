@@ -8,7 +8,6 @@ The event window is bounded, but counters and job states cover the full run.
 from collections import defaultdict
 from contextlib import closing, contextmanager
 from datetime import datetime
-import fcntl
 from functools import lru_cache
 from hashlib import sha256
 import json
@@ -19,6 +18,7 @@ import sqlite3
 import stat
 from threading import Lock
 
+from tenon.portable import lease_fd, open_local, owned, relative_path, user_id
 from .declarations import MODULE, source_header
 from .report import RunClock
 from .scheduling import effective_mode
@@ -133,7 +133,7 @@ def _json(text, kind=dict):
 
 
 def _file(folder, name, kind=dict):
-    if not isinstance(name, str) or Path(name).is_absolute() or ".." in Path(name).parts:
+    if not isinstance(name, str) or not relative_path(name) or ".." in Path(name).parts:
         return kind()
     path = folder / name
     try:
@@ -154,11 +154,12 @@ def _alive(folder):
     lock = folder / "owner.lock"
     if lock.is_symlink() or not lock.is_file():
         return False
-    with lock.open("rb") as stream:
-        try:
-            fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
+    try:
+        os.close(lease_fd(lock, probe=True))
+    except BlockingIOError:
+        return True
+    except FileNotFoundError:
+        return False
     return False
 
 
@@ -375,6 +376,9 @@ def _event(row):
                 result["detail"] = _visible(data.get("reason", ""), 180)
     if row["kind"] == "tool_call" and data.get("preflight") in ("error", "open", "unknown"):
         result["preflight"] = data["preflight"]
+    if row["kind"] == "tool_call" and data.get("role") == "prover" and "origin" in data:
+        # Automatic draft reads and interface checks are not Prover lookups.
+        result["model_action"] = data["origin"] == "model"
     if row["kind"] == "doctor_requested" and isinstance(data.get("location"), dict):
         loc = data["location"]
         if isinstance(loc.get("decl"), str) and all(
@@ -421,8 +425,12 @@ def _event(row):
             result["detail"] = _visible(data.get("message", ""))
     if row["kind"] == "model_request" and type(data.get("alternative_job")) is int:
         result["alternative_job"] = data["alternative_job"]
+    if row["kind"] == "model_request" and type(data.get("read_warn")) is int and data["read_warn"] > 0:
+        result["read_warn"] = data["read_warn"]
     if row["kind"] == "delivered" and data.get("proposed_by"):
         result.update(_fields(data, ("proposed_by", "source")))
+    if row["kind"] == "delivered" and type(data.get("read_streak")) is int and data["read_streak"] > 0:
+        result["read_streak"] = data["read_streak"]
     if row["kind"] == "applying" and type(data.get("promoting")) is bool:
         result["promoting"] = data["promoting"]
     if row["kind"] in ("checkpoint_started", "checkpoint_phase", "checkpoint_verified"):
@@ -652,7 +660,7 @@ def _environments(project, meta):
             and "\0" not in name
             and "\\" not in name
             and Path(name).parts
-            and not Path(name).is_absolute()
+            and relative_path(name)
             and ".." not in Path(name).parts
         )
 
@@ -960,9 +968,9 @@ def _local_owner(folder, db):
     try:
         path = folder / "runtime.sqlite3"
         file = path.stat()
-        if file.st_uid != os.getuid() or file.st_nlink != 1 or not os.access(path, os.W_OK):
+        if not owned(path, file) or file.st_nlink != 1 or not os.access(path, os.W_OK):
             return False
-        if folder.stat().st_uid != os.getuid():
+        if not owned(folder):
             return False
         for name in ("owner.lock", "supervisor.log", "sessions", "project"):
             entry = folder / name
@@ -978,7 +986,7 @@ def _local_owner(folder, db):
                 """SELECT 1 FROM role_actors a JOIN role_grants g ON a.name=g.name
                              WHERE a.name='local' AND a.kind='human' AND a.owner_uid=?
                              AND g.role='owner' AND g.task='' AND g.workspace=''""",
-                (os.getuid(),),
+                (user_id(),),
             ).fetchone()
             is not None
         )
@@ -1086,12 +1094,13 @@ def _legacy_failure(folder, row, events):
         # The log is append-only across restarts. The traceback follows the
         # state event and final checkpoint. Ignore earlier or unrelated output.
         when = datetime.fromisoformat(last["time"] if last else row["updated"]).timestamp()
-        fd = os.open(folder / "supervisor.log", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = open_local(folder / "supervisor.log", os.O_RDONLY)
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 <= info.st_mtime - when <= 120:
                 return
-            tail = os.pread(fd, 256, max(0, info.st_size - 256))
+            os.lseek(fd, max(0, info.st_size - 256), os.SEEK_SET)
+            tail = os.read(fd, 256)
         finally:
             os.close(fd)
     except (OSError, TypeError, ValueError, OverflowError):
@@ -1175,7 +1184,7 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
     with _read(Path(home).expanduser().resolve(), run_id) as (folder, db, row):
         config = _json(row.get("config"))
         try:
-            limits = budget_snapshot(db)
+            limits = budget_snapshot(db, config, home=home)
         except (RunError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
             # A damaged meter must not hide the proof or imply zero usage.
             limits = None

@@ -239,7 +239,7 @@ def _sources(home, folder, plan, roots, goals, checkpoint):
             raise RunError("缺少 Lake 工程核验快照")
         if any((root / f).exists() and f not in files for f in LAKE_FILES):
             raise RunError("Lake 配置有变更")
-        if any(str(p.relative_to(root)) not in files for p in _files(root)):
+        if any(p.relative_to(root).as_posix() not in files for p in _files(root)):
             raise RunError("Lean 文件有变更")
         config = {}
         for file, digest in files.items():
@@ -258,7 +258,7 @@ def _sources(home, folder, plan, roots, goals, checkpoint):
                     config[file] = data
             result[name + "/" + file] = (path, digest)
         for relative in _dependencies(config):
-            other = os.path.normpath(Path(name) / relative)
+            other = Path(os.path.normpath(Path(name) / relative)).as_posix()
             if other not in roots or (root / relative).resolve() != roots[other]:
                 raise RunError("缺少已核验的本地依赖")
             todo.append(other)

@@ -23,7 +23,13 @@ class DetachedTests(unittest.TestCase):
         self.peer = self.home / "peer"
         self.peer.write_text(
             f"#!{sys.executable}\n"
-            + _SERVER.replace('msg = p["input"][0]["text"]', 'msg = "owner-stream"')
+            + _SERVER.replace(
+                "def record(obj):",
+                'assert Path(os.environ["CODEX_HOME"]) == base / "codex" / "default"\n'
+                'assert not {"OPENAI_API_KEY", "CODEX_API_KEY", "DEEPSEEK_API_KEY"} & os.environ.keys()\n'
+                "def record(obj):",
+            )
+            .replace('msg = p["input"][0]["text"]', 'msg = "owner-stream"')
             .replace(
                 "time.sleep(.12)",
                 "for _ in range(500):\n"
@@ -49,7 +55,14 @@ class DetachedTests(unittest.TestCase):
                 json.dumps(request),
             ],
             cwd=Path(__file__).resolve().parents[1],
-            env=dict(os.environ, TENON_CODEX=str(self.peer), CODEX_HOME=str(self.home)),
+            env=dict(
+                os.environ,
+                TENON_CODEX=str(self.peer),
+                CODEX_HOME=str(self.home / "personal"),
+                OPENAI_API_KEY="personal",
+                CODEX_API_KEY="personal",
+                DEEPSEEK_API_KEY="protected",
+            ),
             timeout=8,
         )
         return json.loads(output)

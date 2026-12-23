@@ -112,6 +112,11 @@ def _stalled(steps, volume):
     return steps >= 12 or steps >= 6 and volume >= 96000
 
 
+def unfinished_proof(message):
+    # Both diagnostics can point at the theorem keyword, even with a valid signature.
+    return message.lstrip().startswith(("unsolved goals", "declaration uses `sorry`"))
+
+
 def review_errors(diagnostics, first_line):
     """Select errors for routing only. Preserve the original failed check.
 
@@ -182,7 +187,7 @@ class SingleProgress:
         header = (
             line < draft["first_proof_line"]
             and not draft.get("parts")
-            and not first["message"].lstrip().startswith("unsolved goals")
+            and not unfinished_proof(first["message"])
         )
         # Reaching a later error or removing errors at the same position is progress.
         score = (line, -len(errors))

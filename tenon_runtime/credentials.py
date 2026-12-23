@@ -1,11 +1,12 @@
-"""macOS Keychain transport. A handle can make bounded requests, never export a key."""
+"""Permanent API secrets. The connection store contains opaque references only."""
 
 import atexit
-import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import socket
 import select
 import struct
@@ -40,8 +41,10 @@ def _run(*argv):
     )
 
 
-def build(target):
+def build(target, *, identity="-"):
     """Used both by the desktop packager and by standalone CLI installations."""
+    if identity != "-" and not re.fullmatch(r"[A-Fa-f0-9]{40}", identity):
+        raise ValueError("Expected the Developer ID Application certificate fingerprint")
     target = Path(target)
     target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
@@ -65,19 +68,30 @@ def build(target):
             "/usr/bin/codesign",
             "--force",
             "--sign",
-            "-",
+            identity,
             "--options",
             "runtime",
             "--identifier",
             _ID,
-            "--timestamp=none",
+            "--timestamp=none" if identity == "-" else "--timestamp",
             binary,
         )
+        if identity != "-":
+            _run(
+                "/usr/bin/codesign",
+                "--verify",
+                "--strict",
+                "-R",
+                f'=identifier "{_ID}" and anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists',
+                binary,
+            )
         binary.chmod(0o700)
         binary.replace(target)
 
 
 def _binary():
+    import fcntl
+
     runtime = Path(sys.executable).resolve().parent.parent
     if runtime.parts[-3:] == ("Contents", "Resources", "runtime"):
         binary = runtime.parents[1] / "Helpers" / _NAME
@@ -116,7 +130,7 @@ class Handle:
         )
 
     def connect(self, path, timeout, session):
-        if path not in ("/models", "/chat/completions"):
+        if path not in ("/models", "/usage", "/chat/completions"):
             raise ValueError()
         local, remote = socket.socketpair()
         try:
@@ -196,28 +210,32 @@ def _start(req, meta):
                 proc.wait()
 
 
-def access(ref, op, key, config, home):
+def _check_current(meta, ref, config):
+    if not any(
+        row.get("storage", "system") == "system"
+        and not row.get("revoked")
+        and row.get("key_id") == ref
+        and all(row.get(k) == config[k] for k in ("id", "base_url", "provider"))
+        for row in json.load(meta)["connections"]
+    ):
+        raise RunError(_MISSING)
+
+
+def _keychain(ref, op, key, config, home):
     req = dict(ref=ref, op=op, base=config["base_url"], go=config["provider"] == "opencode-go")
     if key:
         req["key"] = key
     try:
         if op != "get":
             return _start(req, None)
-        name = (ref, req["base"], req["go"], Path(home).resolve())
+        name = (ref, config["id"], req["base"], config["provider"], Path(home).resolve())
         with _lock, (Path(home) / "connections.json").open("rb") as meta:
             old = _sessions.get(name)
             if old and old.valid(meta):
                 return old
             if old:
                 _sessions.pop(name).close()
-            if not any(
-                row.get("id") == config["id"]
-                and row.get("key_id") == ref
-                and row.get("base_url") == req["base"]
-                and row.get("provider") == config["provider"]
-                for row in json.load(meta)["connections"]
-            ):
-                raise RunError(_MISSING)
+            _check_current(meta, ref, config)
             # Coalesce a burst of failed acquisitions too. An explicit authorization
             # or a new key bypasses this guard immediately.
             denial = _denials.get(name)
@@ -234,5 +252,92 @@ def access(ref, op, key, config, home):
             return handle
     except (TimeoutError, socket.timeout):
         raise RunError(_TIMEOUT) from None
-    except (OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError):
+    except (OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError, AttributeError):
+        raise RunError(_UNAVAILABLE) from None
+
+
+def _linux(ref, op, key, binding):
+    # search never asks Secret Service to unlock items unless explicitly requested.
+    executable = shutil.which("secret-tool", path="/usr/bin:/bin:/usr/local/bin")
+    if not executable:
+        raise RunError("未安装 secret-tool，请安装 libsecret-tools 或改用仅本次使用")
+    attrs = ["application", "tenon", "connection", ref]
+    prefix = f"Tenon/1 {binding} "
+
+    def run(*args, value=None):
+        return subprocess.run(
+            [executable, *args, *attrs],
+            input=value,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            encoding="utf-8",
+            timeout=30,
+            check=True,
+        ).stdout
+
+    try:
+        if op == "delete":
+            try:
+                run("clear")
+            except subprocess.CalledProcessError as exc:
+                # clear also exits 1 if the user already erased the item. A
+                # locked item still has attributes, so only accept an empty search.
+                if exc.returncode != 1 or run("search", "--all").strip():
+                    raise
+            return
+        if op == "set":
+            run("store", "--label=Tenon API", value=prefix + key)
+            return
+        output = run("search", "--unlock") if op == "authorize" else run("search")
+        if not output.strip():
+            raise RunError(_MISSING)
+        values = re.findall(r"^secret = (.+)$", output, re.M)
+        if len(values) != 1:
+            raise RunError(_DENIED)
+        value = values[0]
+        if value.startswith(prefix):
+            return value[len(prefix) :]
+        # Previously stored keys were a single printable token with no binding.
+        # Bind them only at explicit authorization, never from a background job.
+        if op == "authorize" and re.fullmatch(r"[!-~]{1,4096}", value):
+            run("store", "--label=Tenon API", value=prefix + value)
+            return value
+        raise RunError(_DENIED)
+    except subprocess.CalledProcessError:
+        raise RunError("无法访问 Secret Service，请解锁密钥环或改用仅本次使用") from None
+
+
+def access(ref, op, key, config, home):
+    if not isinstance(ref, str) or not re.fullmatch("[0-9a-f]{32}", ref):
+        raise RunError("凭据请求无效")
+    if op == "set" and (not isinstance(key, str) or not re.fullmatch(r"[!-~]{1,4096}", key)):
+        raise RunError("API Key 格式无效")
+    if op not in {"set", "get", "check", "authorize", "delete"}:
+        raise RunError("凭据请求无效")
+    if sys.platform == "darwin":
+        return _keychain(ref, op, key, config, home)
+    try:
+        # Destination comes from validated config. Never dispatch a saved key to a
+        # new destination just because someone edited the local connection file.
+        if op == "get":
+            with (Path(home) / "connections.json").open("rb") as meta:
+                _check_current(meta, ref, config)
+        destination = [config["id"], config["provider"], config["base_url"]]
+        binding = hashlib.sha256(json.dumps(destination).encode()).hexdigest()
+        if sys.platform == "win32":
+            from . import wincred
+
+            value = wincred.access(f"Tenon/API/{ref}/{binding}", op, key)
+        elif sys.platform.startswith("linux"):
+            value = _linux(ref, op, key, binding)
+        else:
+            raise RunError(_UNAVAILABLE)
+        if op in {"get", "authorize", "check"}:
+            if not isinstance(value, str) or not re.fullmatch(r"[!-~]{1,4096}", value):
+                raise RunError(_MISSING)
+            if op == "get":
+                return value
+    except subprocess.TimeoutExpired:
+        raise RunError(_TIMEOUT) from None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         raise RunError(_UNAVAILABLE) from None

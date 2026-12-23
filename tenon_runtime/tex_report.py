@@ -347,9 +347,15 @@ def _compile(content):
             "resource.setrlimit(resource.RLIMIT_FSIZE,(64<<20,64<<20))\n"
             "os.execv(sys.argv[1],sys.argv[1:])"
         )
+        if sys.platform == "win32":
+            from tenon._win32 import document_command
+
+            command = document_command(args, env, root, 25, 64)
+        else:
+            command = [sys.executable, "-I", "-c", guard, *args]
         try:
             proc = subprocess.run(
-                [sys.executable, "-I", "-c", guard, *args],
+                command,
                 env=env,
                 cwd=root,
                 stdin=subprocess.DEVNULL,
@@ -358,7 +364,7 @@ def _compile(content):
                 timeout=35,
             )
             output = root / "delivery.pdf"
-            if proc.returncode or not output.is_file():
+            if proc.returncode or not output.is_file() or output.stat().st_size > 64 << 20:
                 return None
             pdf = output.read_bytes()
             return pdf if pdf.startswith(b"%PDF-") else None

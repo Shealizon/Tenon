@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import stat
 
+from tenon.portable import owned
 from .state import RUN_ID, RunError, encode, home_path, now
 
 
@@ -39,11 +40,7 @@ def _store(home, *, write=False, table="reports"):
     folder = home_path(home) / "feedback"
     if write:
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if (
-        folder.is_symlink()
-        or folder.exists()
-        and (not folder.is_dir() or folder.stat().st_uid != os.getuid())
-    ):
+    if folder.is_symlink() or folder.exists() and (not folder.is_dir() or not owned(folder)):
         raise RunError("反馈目录不可用")
     path = folder / "history.sqlite3"
     if write:
@@ -57,7 +54,7 @@ def _store(home, *, write=False, table="reports"):
             file = Path(str(path) + suffix).lstat()
         except FileNotFoundError:
             continue
-        if not stat.S_ISREG(file.st_mode) or file.st_nlink != 1 or file.st_uid != os.getuid():
+        if not stat.S_ISREG(file.st_mode) or file.st_nlink != 1 or not owned(Path(str(path) + suffix), file):
             raise RunError("反馈日志不可用")
     if not write and not path.exists():
         yield None

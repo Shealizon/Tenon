@@ -257,7 +257,8 @@ class ProofBatch:
             if not (folder / "lake-manifest.json").exists():
                 h.project._run("lake", "env", "lean", "--version", cwd=folder)
         compact = flash.selected(h.db.home, role_models.selected(h.config, "prover"))
-        self.reads = flash.ProofReads() if compact else None
+        self.compact = compact
+        self.reads = flash.ProofReads(compact=compact)
         previews = {}
         if compact:
             with h.queue.read():
@@ -305,7 +306,7 @@ class ProofBatch:
             overview["refresh_required"] = stale
         feedback = list(dict.fromkeys(j["detail"] for j in self.jobs if j.get("result") and j.get("detail")))
         if feedback:
-            if self.reads:
+            if self.compact:
                 feedback = [flash.verification_feedback(item) for item in feedback]
             overview["feedback"] = "\n".join(feedback)[:6000]
         if self.previous_errors:
@@ -484,7 +485,7 @@ class ProofBatch:
 
             def refresh(*, continuation=False):
                 request = batch_request(None if continuation else self._overview(), self.tools, result)
-                return self.reads.prepare(request, snapshot=not continuation) if self.reads else request
+                return self.reads.prepare(request, snapshot=not continuation)
 
             priority = min(j.get("priority", 3) for j in self.jobs)
             stalled = volume = repeats = 0
@@ -510,16 +511,18 @@ class ProofBatch:
                 h._feedback(self.name, self.key, reply, job=self.lead["id"])
                 act, message = reply["action"], reply["message"].strip()
                 kind = act["kind"]
-                if self.reads:
+                if kind != "proof.batch":
                     self.reads.observe(kind)
                 stalled += 1
                 volume += len(request[0]) + len(encode(act))
                 try:
                     if kind == "proof.batch":
                         edits = act["edits"]
-                        if self.reads:
+                        if self.compact:
                             edits = [dict(e, proof=flash.align_tactics(e["proof"])) for e in edits]
                         self._edit(edits)
+                        if edits:
+                            self.reads.observe(kind)
                         if act["mode"] == "handoff":
                             self._handoff("requested", message)
                             return
@@ -538,7 +541,7 @@ class ProofBatch:
                             ):
                                 self._handoff("diagnostics", "试编译反复出现相同错误", just_checked=True)
                                 return
-                            result = bounded_result(kind, model_view.check_view(check, lazy=bool(self.reads)))
+                            result = bounded_result(kind, model_view.check_view(check, lazy=self.compact))
                         else:
                             result = dict(saved=[k for k, d in self.drafts.items() if d["proof"]])
                         if act["mode"] == "submit" or (
@@ -561,13 +564,13 @@ class ProofBatch:
                         return
                     elif kind in READS:
                         args = {k: v for k, v in act.items() if k != "kind"}
-                        call = self.sessions[self.key]._model_call
+                        session = self.sessions[self.key]
                         value = (
-                            self.reads.lookup(call, args)
-                            if self.reads and kind == "lean.search"
-                            else call(kind, **args)
+                            self.reads.lookup(session, args)
+                            if self.compact and kind == "lean.search"
+                            else session._model_call(kind, **args)
                         )
-                        if not self.reads and kind == "lean.search":
+                        if not self.compact and kind == "lean.search":
                             value = model_view.search_view(value)
                         result = bounded_result(kind, value)
                     else:

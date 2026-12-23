@@ -509,7 +509,7 @@ def _mathlib_base(source, main, toolchain):
     from .proof import copy_pinned_packages
     from .protocol import MATHLIB_URL, basic_workspace, mathlib_config
 
-    lock = _object((source / "lake-manifest.json").read_text())
+    lock = _object((source / "lake-manifest.json").read_text(encoding="utf-8"))
     packages = lock.get("packages", [])
     by_name = {p["name"]: p for p in packages}
     mathlib = by_name.get("mathlib", {})
@@ -531,7 +531,7 @@ def _mathlib_base(source, main, toolchain):
         raise RunError("请选择同一 Lean 版本、仅依赖锁定 Mathlib 的本地 Lake 环境")
     basic_workspace(main.parent, toolchain)
     mathlib_config(main, mathlib["rev"])
-    (main / "lake-manifest.json").write_text(encode(dict(lock, name="Main")) + "\n")
+    (main / "lake-manifest.json").write_text(encode(dict(lock, name="Main")) + "\n", encoding="utf-8")
     copy_pinned_packages(source, main)
 
 
@@ -567,13 +567,13 @@ def repair_mathlib(db, source):
             for f in main.iterdir()
         )
         or (main / "lake-manifest.json").is_file()
-        and _object((main / "lake-manifest.json").read_text()).get("packages")
+        and _object((main / "lake-manifest.json").read_text(encoding="utf-8")).get("packages")
     ):
         raise RunError("仅支持无已发布成果、无自定义依赖的基础工程，请保留原工程")
-    toolchain = (main / "lean-toolchain").read_text().strip()
+    toolchain = (main / "lean-toolchain").read_text(encoding="utf-8").strip()
     cache = mathlib_cache_path(db.home, toolchain)
     source = source.expanduser().resolve(strict=True)
-    if (source / "lean-toolchain").read_text().strip() != toolchain:
+    if (source / "lean-toolchain").read_text(encoding="utf-8").strip() != toolchain:
         raise RunError("请选择同一 Lean 版本的 Mathlib 环境")
     saved = checkpoint(db)
     with tempfile.TemporaryDirectory(dir=db.path, prefix=".repair-") as directory:
@@ -613,8 +613,8 @@ def repair_mathlib(db, source):
             if cache.exists():
                 mathlib_environment(db.home, toolchain, "import Mathlib")
                 if (
-                    _object((cache / "lake-manifest.json").read_text())["packages"]
-                    != _object((source / "lake-manifest.json").read_text())["packages"]
+                    _object((cache / "lake-manifest.json").read_text(encoding="utf-8"))["packages"]
+                    != _object((source / "lake-manifest.json").read_text(encoding="utf-8"))["packages"]
                 ):
                     raise RunError("当前版本已有不同的 Mathlib 环境，保留原配置")
                 seed = cache

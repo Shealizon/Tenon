@@ -11,6 +11,7 @@ import stat
 import tempfile
 from uuid import uuid4
 
+from tenon.portable import owned
 from . import documents, papers, reference_index, reference_import
 from .source import source_lookup
 from .state import RunError, encode, now
@@ -27,7 +28,7 @@ def receipt(home, file, paper=None):
     if paper:
         meta.update({k: paper[k] for k in ("title", "authors", "arxiv", "url", "summary") if paper.get(k)})
     meta["digest"] = _hash(file["content"])
-    (papers._storage(home) / (key + ".origin")).write_text(encode(meta))
+    (papers._storage(home) / (key + ".origin")).write_text(encode(meta), encoding="utf-8")
     return key
 
 
@@ -44,12 +45,7 @@ def _origin(home, key, content):
     if not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{32}", key):
         raise RunError("原件凭据无效")
     path = papers._storage(home) / (key + ".origin")
-    if (
-        path.is_symlink()
-        or not path.is_file()
-        or path.stat().st_uid != os.getuid()
-        or path.stat().st_nlink != 1
-    ):
+    if path.is_symlink() or not path.is_file() or not owned(path) or path.stat().st_nlink != 1:
         raise RunError("找不到上传的原件，请重新选择文件")
     info = json.loads(path.read_bytes())
     if content is not None and info.pop("digest") != _hash(content):
@@ -71,7 +67,7 @@ def tex_companion(home, data):
     tex = documents.arxiv_tex(dict(arxiv=data["arxiv"]))
     token = uuid4().hex
     meta = dict(format="tex", arxiv=data["arxiv"], digest=_hash(tex["content"]), pdf=pdf)
-    (papers._storage(home) / (token + ".origin")).write_text(encode(meta))
+    (papers._storage(home) / (token + ".origin")).write_text(encode(meta), encoding="utf-8")
     return dict(tex, origin=token)
 
 
@@ -86,7 +82,7 @@ def _store(folder):
             info = f.lstat()
         except FileNotFoundError:
             continue
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+        if not stat.S_ISREG(info.st_mode) or not owned(f, info) or info.st_nlink != 1:
             raise RunError("资料索引不可用")
     with closing(sqlite3.connect(path, timeout=12)) as db, db:
         db.row_factory = sqlite3.Row
@@ -439,7 +435,7 @@ def _seed(home, folder, db, config):
         if not path.is_file() or path.resolve() != path:
             continue
         stat = path.stat()
-        if stat.st_uid != os.getuid() or stat.st_nlink != 1 or stat.st_size > documents._TEXT_LIMIT:
+        if not owned(path, stat) or stat.st_nlink != 1 or stat.st_size > documents._TEXT_LIMIT:
             continue
         text = path.read_bytes().decode()
         origin = config.get("origins", {}).get(path.name)

@@ -1,12 +1,12 @@
 """Short-lived model leases shared by interactive tools and proof processes."""
 
 from contextlib import contextmanager
-import fcntl
 import os
 from pathlib import Path
 import time
 from uuid import uuid4
 
+from tenon.portable import file_lock, open_local, owned
 from .state import FINISHED, LIVE, UNPREPARED, RunError, record
 
 MAX_SLOTS = 8
@@ -62,7 +62,7 @@ def configure(db, state, config, changes, *, channel):
 
 def _acquire(file):
     try:
-        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        file_lock(file, blocking=False)
         return True
     except BlockingIOError:
         return False
@@ -75,7 +75,7 @@ def _reserved(folder, priority, limit):
         if ticket.name >= priority:
             break
         try:
-            with ticket.open("rb") as other:
+            with os.fdopen(open_local(ticket, os.O_RDONLY), "rb") as other:
                 if not _acquire(other):
                     # A Pilot tied to a one-slot project gets slot 0 next, but
                     # cannot use higher slots. Do not idle those for other runs.
@@ -98,7 +98,7 @@ def model_slot(home, role, *, limit=4, cancelled=None):
     """A callable limit can resize the waiting ticket without losing its place."""
     root = Path(home) / ".model-slots"
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if root.is_symlink() or root.stat().st_uid != os.getuid():
+    if root.is_symlink() or not owned(root):
         raise RunError("模型队列不可用")
 
     def width():
@@ -110,8 +110,8 @@ def model_slot(home, role, *, limit=4, cancelled=None):
     path = root / name
     # Lock the ticket before advertising it to other waiters.
     pending = path.with_suffix(".pending")
-    with pending.open("xb") as ticket:
-        fcntl.flock(ticket, fcntl.LOCK_EX)
+    with os.fdopen(open_local(pending, os.O_CREAT | os.O_EXCL | os.O_RDWR), "wb") as ticket:
+        file_lock(ticket)
         ticket.write(str(current).encode())
         ticket.flush()
         os.replace(pending, path)
@@ -123,6 +123,7 @@ def model_slot(home, role, *, limit=4, cancelled=None):
                     with (root / str(index)).open("ab") as slot:
                         if _acquire(slot):
                             path.unlink(missing_ok=True)
+                            path = None
                             yield index
                             return
                 time.sleep(0.08)
@@ -133,4 +134,5 @@ def model_slot(home, role, *, limit=4, cancelled=None):
                     ticket.flush()
                     current = updated
         finally:
-            path.unlink(missing_ok=True)
+            if path is not None:
+                path.unlink(missing_ok=True)

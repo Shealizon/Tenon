@@ -91,7 +91,7 @@ class Credentials(unittest.TestCase):
 
         def attempt(_):
             with self.assertRaisesRegex(RunError, "钥匙串未授权"):
-                credentials.access(row["key_id"], "get", None, row, self.home)
+                credentials._keychain(row["key_id"], "get", None, row, self.home)
 
         with patch.object(credentials, "_start", side_effect=RunError(credentials._DENIED)) as start:
             with ThreadPoolExecutor(4) as pool:
@@ -117,7 +117,7 @@ class Credentials(unittest.TestCase):
             return h
 
         def get(_):
-            return credentials.access(row["key_id"], "get", None, row, self.home)
+            return credentials._keychain(row["key_id"], "get", None, row, self.home)
 
         with patch.object(credentials, "_start", side_effect=fake), ThreadPoolExecutor(4) as pool:
             self.assertEqual(len(set(pool.map(get, range(4)))), 1)

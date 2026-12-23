@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from tenon_runtime import api_client as api
 from tenon_runtime import budget, pilot, presets, reference_enrich
-from tenon_runtime.codex import CodexError, CredentialError
+from tenon_runtime.codex import CodexError, CodexTimeout, CredentialError
 from tenon_runtime.protocol import obj
 from tenon_runtime.recovery import inspect_run
 from tenon_runtime.runtime import OutputDeferred
@@ -100,6 +100,44 @@ class OutputRecoveryTests(unittest.TestCase):
         with self.assertRaises(BudgetExhausted):
             self.turn()
         self.assertEqual(len(self.sent), 1)
+
+    def test_repeated_prover_timeout_returns_only_that_proof_to_its_manager(self):
+        (job,) = self.db.assign([self.assignment])
+        with self.sup._session(job["agent"], job) as session:
+            session.call("proof.edit", revision=0, proof="exact missing")
+        with (
+            patch.object(self.sup.agents, "_backoff"),
+            patch.object(api, "_complete", side_effect=CodexTimeout("offline")),
+        ):
+            self.sup._propose(job)
+        self.assertEqual(len(self.events("model_request")), 2)
+        self.assertEqual(len(self.events("model_result")), 2)
+        self.assertFalse(self.events("model_service_paused") or self.events("task_deferred"))
+        self.assertFalse(self.events("accepted") or self.events("conditional"))
+        (job,) = self.db.pending()
+        self.assertEqual(job["result"]["proof"], "")
+        self.assertEqual(job["result"]["outcome"], "stalled")
+        self.assertIn("请求超时", job["detail"])
+        self.sup._conditional(job, ["child"])
+        self.assertEqual([e["goal"] for e in self.events("issue_opened")], ["problem"])
+        self.assertEqual(self.db.rows("SELECT proof FROM drafts"), [dict(proof="exact missing")])
+
+    def test_timeout_across_sleep_breaks_the_consecutive_deadline_streak(self):
+        (job,) = self.db.assign([self.assignment])
+        with (
+            patch.object(self.sup.agents, "_backoff"),
+            patch("tenon_runtime.runtime._suspend_total", side_effect=[0, 0, 0, 30, 30, 30, 30]),
+            patch.object(
+                api,
+                "_complete",
+                side_effect=[CodexTimeout("timeout")] * 3
+                + [dict(message="candidate", proof="exact Main.seed")],
+            ),
+        ):
+            self.sup._propose(job)
+        self.assertEqual([r["category"] for r in self.events("model_retry")], ["timeout", "wake", "timeout"])
+        self.assertEqual(self.db.pending()[0]["result"]["proof"], "exact Main.seed")
+        self.assertFalse(self.events("proposal") or self.events("accepted"))
 
     def test_split_preserves_assignments_and_cannot_grant_proof(self):
         self.answers = ["bad"] * 3

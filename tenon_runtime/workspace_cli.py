@@ -64,7 +64,7 @@ def add_commands(add, tools, base):
         (
             "connection",
             "模型连接与授权，密钥从标准输入读取",
-            "list discover login codex_local codex_logout save delete defaults test probe authorize",
+            "list discover login codex_logout save delete revoke defaults test probe authorize",
         ),
         (
             "pilot",

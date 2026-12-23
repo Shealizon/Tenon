@@ -12,7 +12,11 @@ from tenon_runtime.declarations import (
     conditional_location,
     conditional_source,
     conditional_supported,
+    dynamic_target,
+    generated_caller,
     module_imports,
+    module_name,
+    with_notation_scopes,
 )
 from tenon_runtime.proof import META, ProofProject, preview_imports
 from tenon_runtime.protocol import new_input
@@ -34,6 +38,24 @@ def locate(text, token):
 
 
 class PreviewTests(unittest.TestCase):
+    def test_notation_scopes_keep_the_statement_and_custom_callers(self):
+        signature = "(f : ℝ → ℝ) (h : ContDiff ℝ ∞ f) (x : ℝ≥0∞) : x = x"
+        target = dynamic_target(claim("smooth", signature, "Mathlib"))
+        updated = with_notation_scopes(target)
+        self.assertIn("open scoped ContDiff ENNReal\n", updated["header"])
+        self.assertTrue(updated["header"].endswith("theorem Main.smooth " + signature + " := by"))
+        self.assertTrue(generated_caller(updated))
+        self.assertIs(with_notation_scopes(updated), updated)
+        custom = dict(target, check=target["check"] + "\n#check Main.smooth")
+        self.assertIs(with_notation_scopes(custom), custom)
+
+    def test_admitted_proof_is_not_an_interface_error(self):
+        from tenon_runtime.session import _interface_error
+
+        error = dict(severity="error", message="declaration uses `sorry`", line=2)
+        result = _interface_error(None, "x", {}, [], "", 3, dict(diagnostics=[error]))
+        self.assertIsNone(result)
+
     def test_trace_lean_position_through_multiline_binders_and_quantifiers(self):
         root = claim("result", ": True ∧ False", "Main.one Main.two")
         first = claim("one", "(x : Nat) : x = x")
@@ -94,6 +116,87 @@ class RegistrationTests(unittest.TestCase):
         root = Path(folder.name).resolve()
         source = new_input(root / "input", "parent", None, None, "leanprover/lean4:v4.35.0")
         self.p = ProofProject.prepare(source, root / "project")
+
+    @staticmethod
+    def block(name, imports="Init"):
+        return dict(claim(name, imports=imports), file=block_file("main", "Main." + name))
+
+    def test_generated_library_case_is_repaired_without_rewriting_external_modules(self):
+        p = self.p
+        child = self.block("child")
+        parent = self.block("result", f"Init {module_name(child['file'])} main.External")
+        p.route(
+            "problem",
+            "use child",
+            [dict(id="child", statement="child", target=child)],
+            steps=[],
+            target=parent,
+        )
+        for t in p.targets.values():
+            self.assertEqual(t["file"], block_file("Main", t["decl"]))
+            self.assertTrue(generated_caller(t))
+            for field in ("header", "check"):
+                self.assertNotIn("import main.Block", t[field])
+        self.assertIn("import main.External", p.targets["problem"]["header"])
+        self.assertIn(module_name(p.targets["child"]["file"]), module_imports(p.targets["problem"]["header"]))
+        self.assertFalse(p.repair_interfaces())
+
+    def test_no_case_guess_for_multiple_libraries_or_a_non_generated_file(self):
+        p = self.p
+        p.split("problem", "use lemma", [dict(id="child", kind="leaf", statement="child")])
+        custom = dict(claim("child"), file="main/Block1234567890abcdef.lean")
+        p.declare("child", custom)
+        self.assertEqual(p.targets["child"], dynamic_target(custom))
+        with (p.root / "main/lakefile.toml").open("a") as f:
+            f.write('\n[[lean_lib]]\nname = "main"\n')
+        target = self.block("result")
+        target["header"] = "import main.Block1234567890abcdef\n" + target["header"]
+        p.declare("problem", target)
+        self.assertEqual(p.targets["problem"], dynamic_target(target))
+        self.assertFalse(p.repair_interfaces())
+
+    def test_restart_preserves_detached_interfaces(self):
+        p = self.p
+        p.route("problem", "old", [dict(id="old", statement="old", target=self.block("old"))], steps=[])
+        p.route(
+            "problem",
+            "new",
+            [dict(id="fresh", statement="fresh", target=self.block("fresh"))],
+            steps=[],
+            reason="new approach",
+        )
+        for key in ("old", "fresh"):
+            p.targets[key] = dynamic_target(self.block(key))
+        p._save()
+        self.assertEqual(set(p.repair_interfaces()), {"fresh"})
+        self.assertEqual(p.targets["old"], dynamic_target(self.block("old")))
+
+    @unittest.skipUnless(shutil.which("lean") and shutil.which("lake"), "requires Lean")
+    def test_resume_repairs_unpublished_blocks_before_real_downstream_verification(self):
+        p = self.p
+        p.split("problem", "use lemma", [dict(id="child", kind="leaf", statement="child")])
+        child = self.block("child")
+        p.declare("child", child)
+        self.assertTrue(p.targets["child"]["file"].startswith("Main/"))
+        # Simulate restoring a historical interface without touching existing proofs.
+        p.targets["child"] = dynamic_target(child)
+        p.targets["problem"] = dynamic_target(self.block("result", f"Init {module_name(child['file'])}"))
+        p._save()
+        p = ProofProject.open(p.root)
+        before = {k: p.base(k) for k in p.targets}
+        self.assertFalse(p.repair_interfaces(fixed=set(p.targets)))
+        self.assertEqual(set(p.repair_interfaces()), set(before))
+        p = ProofProject.open(p.root)
+        for key in before:
+            self.assertNotEqual(p.base(key), before[key])
+            self.assertTrue(generated_caller(p.targets[key]))
+        self.assertFalse(p.repair_interfaces())
+        p.submit("child", "exact True.intro")
+        published = dict(p.targets["child"])
+        self.assertFalse(p.repair_interfaces())
+        self.assertEqual(p.targets["child"], published)
+        p.submit("problem", "exact Main.child")
+        self.assertEqual(p.accept()["state"], "done")
 
     def test_invalid_batch_is_rejected_before_the_decl_is_frozen(self):
         p = self.p

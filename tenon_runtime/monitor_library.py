@@ -17,6 +17,7 @@ import re
 import stat
 from threading import Lock
 
+from tenon.portable import open_local
 from .declarations import MODULE, ProofError, conditional_source, extend_target, outputs, render
 from .proof import LAKE_FILES, condition_imports, draft_base, preview_imports
 from .lean_index import parse_module, resolve_refs
@@ -61,7 +62,7 @@ def _stamp(path, limit=16 * _MB):
 
 @contextmanager
 def _checked_file(path, stamp):
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+    with os.fdopen(open_local(path, os.O_RDONLY), "rb") as stream:
         if _identity(os.fstat(stream.fileno())) == stamp:
             yield stream
             if _identity(os.fstat(stream.fileno())) == stamp:
@@ -377,7 +378,7 @@ def delivery_current(folder, config, meta):
                 path = root / relative
                 if not _stamp(path) or _digest(_bytes(path)) != digest:
                     return False
-            if any(str(path.relative_to(root)) not in manifest for path in _files(root)):
+            if any(path.relative_to(root).as_posix() not in manifest for path in _files(root)):
                 return False
         return bool(spaces)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RunError):

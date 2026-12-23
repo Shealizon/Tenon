@@ -142,7 +142,14 @@ class ApiClientTests(unittest.TestCase):
         menu = api._request(self.config, schema, None, False)["messages"][0]["content"]
         self.assertIn('{kind:"proof.edit",proof:string,check:boolean}', menu)
         self.assertNotIn('"additionalProperties"', menu)
-        for cfg in (dict(self.config, provider="openai"), dict(self.config, model="other")):
+        for provider in ("opencode-go", "openai"):
+            cfg = dict(self.config, provider=provider, model="deepseek-v4.1-flash")
+            body = api._request(cfg, schema, "max", False)
+            self.assertEqual(body["messages"][0]["content"], menu)
+            self.assertEqual(body["reasoning_effort"], "max")
+            self.assertNotIn("thinking", body)
+            self.assertFalse(api.supports_search(cfg))
+        for cfg in (dict(self.config, provider="openai", model="gpt-5"), dict(self.config, model="other")):
             self.assertIn(full, api._request(cfg, schema, None, False)["messages"][0]["content"])
         self.reply = answer(
             '{"message":"ok","proof":{"kind":"proof.edit","proof":"a","check":1},"progress":null}'
@@ -176,6 +183,18 @@ class ApiClientTests(unittest.TestCase):
                 self.assertEqual('"action":{"kind":"…"}' in text, provider == "deepseek" and kind == "route")
                 if provider == "openai":
                     self.assertTrue(text.startswith("仅返回含 message、action、progress"))
+
+    def test_go_flash_resumes_a_pre_profile_thread_with_a_fresh_snapshot(self):
+        self.config.update(provider="opencode-go", model="deepseek-v4.1-flash", format="json")
+        client = self.client()
+        thread, _ = client.turn("old search", SCHEMA)
+        client.turn(
+            "delta", SCHEMA, thread_id=thread, focus="claim", snapshot=lambda: ("live target", SCHEMA)
+        )
+        self.assertEqual(self.sessions, [thread, thread])
+        self.assertEqual([m["content"] for m in self.calls[-1][2]["messages"][1:]], ["live target"])
+        self.assertTrue(any(k == "context_compacted" and d.get("refreshed") for k, d in self.events))
+        self.assertTrue(api.owns_thread(self.cwd, self.cwd, MODEL, thread, 100))
 
     def test_flash_refresh_is_atomic_and_keeps_ledger_and_steer(self):
         self.config.update(provider="deepseek", model="deepseek-flash")
@@ -385,6 +404,55 @@ class ApiClientTests(unittest.TestCase):
             thread = self.events[0][1]["thread_id"]
             saved = json.loads((self.cwd / (thread + ".json")).read_text())
             self.assertEqual(saved["history"], [])
+
+    def test_worker_empty_label_only_for_valid_lookups_and_draft_edits(self):
+        from tenon_runtime.protocol import proof_request
+
+        self.config.update(provider="opencode-go", model="deepseek-v4.1-flash")
+        tools = [dict(name=k) for k in ("lean.search", "proof.edit", "task.propose")]
+        prompt, schema = proof_request(dict(task={}, target={}), dict(instruction="i"), "", "", tools=tools)
+        for proof in (
+            dict(kind="lean.search", library="mathlib", queries=["a"], view="declarations", module=""),
+            dict(kind="proof.edit", proof="exact h", check=True),
+        ):
+            self.reply = answer(json.dumps(dict(message="  ", progress=None, proof=proof)))
+            _, reply = self.client().turn(prompt, schema)
+            self.assertEqual(reply, dict(message=proof["kind"], progress=None, proof=proof))
+        self.assertEqual(len(self.calls), 2)
+        for proof, message, reason in (
+            ("", "", "schema/blank $.message"),
+            ("exact h", " ", "schema/blank $.message"),
+            (dict(kind="task.propose", message=" "), "ok", "schema/blank $.proof.message"),
+            (dict(kind="proof.edit", proof="x", check=1), "", "schema/type $.proof.check"),
+        ):
+            self.reply = answer(json.dumps(dict(message=message, progress=None, proof=proof)))
+            with self.subTest(reason=reason), self.assertRaises(CodexError) as exc:
+                self.client().turn(prompt, schema)
+            self.assertEqual(exc.exception.category, "invalid_output")
+            self.assertIn(reason, exc.exception.correction)
+            self.assertEqual(self.events[-1][0], "turn_failed")
+            thread = self.events[-1][1]["thread_id"]
+            self.assertEqual(json.loads((self.cwd / (thread + ".json")).read_text())["history"], [])
+        pilot = obj(message=str, action=action("history"))
+        value = dict(message="", action=dict(kind="history"))
+        self.assertEqual(api._result(json.dumps(value), pilot), value)
+
+    def test_repair_uses_the_current_read_limited_menu(self):
+        from tenon_runtime.protocol import proof_request
+
+        tools = [dict(name=k) for k in ("lean.search", "proof.edit", "task.propose")]
+        request = proof_request(dict(task={}, target={}), dict(instruction="i"), "", "", tools=tools)
+        reads = api.flash.ProofReads()
+        for _ in range(5):
+            reads.observe("lean.search")
+        _, schema = reads.prepare(request)
+        value = dict(message="ok", proof=dict(kind="lean.search", library="mathlib", query="private"))
+        with self.assertRaises(CodexError) as exc:
+            api._result(json.dumps(value), schema)
+        self.assertEqual(exc.exception.diagnostic, "schema/enum $.proof.kind")
+        self.assertIn("proof.edit、task.propose", exc.exception.correction)
+        self.assertNotIn("private", exc.exception.correction)
+        self.assertNotIn("lean.search", exc.exception.correction)
 
     def test_diagnostics_select_the_matching_action_and_overload(self):
         schema = obj(

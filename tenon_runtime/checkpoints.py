@@ -5,7 +5,6 @@ share storage, but live runs never share a writable file with a checkpoint.
 """
 
 from contextlib import closing, contextmanager
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -14,6 +13,7 @@ import shutil
 import sqlite3
 import tempfile
 
+from tenon.portable import file_lock, relative_path
 from tenon.plan import unique_keys
 from tenon.store import digest, file_digest
 from .proof import META, PENDING, ProofError, ProofProject, inside, _proof_lock
@@ -39,7 +39,7 @@ def _locked(folder):
     # The source may have disappeared. Restoration only needs the checkpoint
     # lock so retention cannot remove files while they are being copied.
     with inside(folder, ".lock").open("a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        file_lock(handle)
         yield
 
 
@@ -170,7 +170,7 @@ def _capture(journal, stage, previous, automatic):
             continue
         for path in _files(folder):
             if path != journal.project / ".proof.lock":
-                save(path, str(path.relative_to(journal.path)))
+                save(path, path.relative_to(journal.path).as_posix())
     return data
 
 
@@ -214,7 +214,8 @@ def _extract(folder, data, journal):
             or not _KEY.fullmatch(key)
             or "\\" in name
             or "\0" in name
-            or str(path) != name
+            or not relative_path(path)
+            or path.as_posix() != name
             or ".." in path.parts
             or name != _DB
             and (len(path.parts) < 2 or path.parts[0] not in ("input", "project"))

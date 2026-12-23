@@ -7,7 +7,6 @@ records the conversation and work in flight. Proof status belongs to Tenon.
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
-import fcntl
 import hashlib
 import json
 import os
@@ -16,6 +15,7 @@ import re
 import secrets
 import sqlite3
 import time
+from tenon.portable import lease_fd, owned
 
 
 LIVE = ("starting", "running", "pausing", "stopping")
@@ -175,7 +175,7 @@ def run_path(home, run_id):
             or not entry.is_file()
             or directory.exists()
             or entry.stat().st_nlink != 1
-            or entry.stat().st_uid != os.getuid()
+            or not owned(entry)
             or entry.stat().st_size > 8192
         ):
             raise ValueError
@@ -186,7 +186,7 @@ def run_path(home, run_id):
         if (
             target.resolve() != target
             or not target.is_dir()
-            or meta.st_uid != os.getuid()
+            or not owned(target, meta)
             or [meta.st_dev, meta.st_ino] != location["identity"]
         ):
             raise ValueError
@@ -305,7 +305,7 @@ class Journal:
             return
         entry = self.home / "runs" / (self.id + ".location")
         meta = self.path.stat()
-        if meta.st_uid != os.getuid() or self.path.resolve() != self.path:
+        if not owned(self.path, meta) or self.path.resolve() != self.path:
             raise RunError("项目保存位置不可用，请检查目录权限")
         with entry.open("x", encoding="utf-8") as f:
             f.write(encode(dict(parent=str(self.path.parent), identity=[meta.st_dev, meta.st_ino])))
@@ -395,12 +395,14 @@ class Journal:
     def lock(self):
         # The launcher passes this single locked file description to the
         # supervisor. No PID heuristics and no unlock gap on process handoff.
-        with (self.path / "owner.lock").open("a") as f:
-            try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise RunError(f"运行 {self.id} 已有操作者") from None
-            yield f.fileno()
+        try:
+            fd = lease_fd(self.path / "owner.lock")
+        except BlockingIOError:
+            raise RunError(f"运行 {self.id} 已有操作者") from None
+        try:
+            yield fd
+        finally:
+            os.close(fd)
 
     def owned(self):
         try:
@@ -785,6 +787,7 @@ class Journal:
                 if config.get("meter", {}).get("active"):
                     reset(config)
                     db.execute("UPDATE run SET config=?", (encode(config),))
+            from . import flash
             from .role_models import policy
             from .scheduling import effective_mode
 
@@ -820,6 +823,11 @@ class Journal:
                 queue_ms=queue_ms,
                 prompt_chars=prompt_chars,
                 mode=effective_mode(config.get("mode")),
+                **(
+                    {"read_warn": flash.ProofReads.FLASH[0]}
+                    if proving and pricing and flash.enabled(pricing)
+                    else {}
+                ),
                 **({"alternative_job": alternative} if alternative else {}),
             )
             if proving:

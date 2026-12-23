@@ -289,6 +289,32 @@ def generated_caller(target):
         return check
 
 
+def with_notation_scopes(target):
+    """Open only the scopes of explicit Mathlib notation in generated interfaces."""
+    header = target["header"]
+    if "ℝ≥0" not in header and "∞" not in header:
+        return target
+    if "Mathlib" not in module_imports(header) or not generated_caller(target):
+        return target
+    command = _DECL.search(header)
+    before, signature = header[: command.start()], _masked(header[command.end() :])
+    opened = {
+        name for line in before.splitlines() if line.strip().startswith("open ") for name in line.split()[1:]
+    }
+    required = set()
+    if "ℝ≥0∞" in signature:
+        required.add("ENNReal")
+    if re.search(r"ℝ≥0(?!∞)", signature):
+        required.add("NNReal")
+    if re.search(r"\bContDiff(?:At|On|WithinAt)?\s+\S+\s+∞", signature):
+        required.add("ContDiff")
+    if not required - opened:
+        return target
+    directive = "open scoped " + " ".join(sorted(required - opened)) + "\n"
+    # Preserve the full original proposition, including every binder, on both sides.
+    return dynamic_target(dict(target, header=before + directive + header[command.start() :], check=None))
+
+
 def negative_target(target):
     """Mechanically negate the frozen declaration, never a model paraphrase.
 
@@ -307,7 +333,7 @@ def negative_target(target):
     ty = _proposition(header[declaration.end() : -len(":= by")].strip())
     decl = target["decl"] + "_refutation"
     path = Path(target["file"])
-    file = str(path.with_name(path.stem + "Refutation.lean"))
+    file = path.with_name(path.stem + "Refutation.lean").as_posix()
     # A refutation's full template is compared byte-for-byte on recovery. Keep
     # its persisted caller stable and upgrade it only at the check boundary.
     signature = f": ¬ ({ty})"
@@ -890,7 +916,9 @@ def exact_problem(text, workspace, *, root=None):
         config = root / "lakefile.toml"
         if not config.is_file() or config.is_symlink() or (root / "lakefile.lean").exists():
             return None
-        names = re.findall(r'(?m)^\[\[lean_lib\]\]\s+name\s*=\s*"([\w.]+)"', config.read_text())
+        names = re.findall(
+            r'(?m)^\[\[lean_lib\]\]\s+name\s*=\s*"([\w.]+)"', config.read_text(encoding="utf-8")
+        )
         if len(names) != 1:
             return None
         (library,) = names

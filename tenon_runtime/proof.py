@@ -6,7 +6,6 @@ adapter limits candidate input and isolates files. It is not a sandbox.
 
 from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
-import fcntl
 from graphlib import TopologicalSorter
 import hashlib
 import json
@@ -14,12 +13,13 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 
+from tenon.portable import handoff, kill_tree, lease_fd, mount_directory, relative_path
 from tenon.kernel_gate import memory_pressure as _memory_pressure, resource_failure
 from tenon.models import Node, Workspace
 from tenon.plan import Plan, unique_keys
@@ -44,12 +44,14 @@ from .declarations import (
     packed_headers_match,
     preview,
     reject_commands,
+    rename_imports,
     render,
     reservations,
     signature_refs,
     source_header,
     support_modules,
     with_imports,
+    with_notation_scopes,
 )
 
 
@@ -228,7 +230,7 @@ def inside(root, name):
     if not isinstance(name, (str, Path)):
         raise ProofError("expected a project path")
     path = Path(name)
-    if path.is_absolute() or not path.parts or ".." in path.parts:
+    if not relative_path(path) or not path.parts or ".." in path.parts:
         raise ProofError(f"expected a relative project path: {name!r}")
     target = root / path
     if target.resolve() != target:
@@ -245,19 +247,21 @@ def read(path):
 
 def write(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as f:
+    with tempfile.NamedTemporaryFile("w", newline="\n", dir=path.parent, delete=False, encoding="utf-8") as f:
         f.write(text)
     Path(f.name).replace(path)
 
 
 @contextmanager
 def _proof_lock(root):
-    with inside(root, ".proof.lock").open("a") as f:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise ProofError("a proof command is still active") from exc
-        yield f.fileno()
+    try:
+        fd = lease_fd(inside(root, ".proof.lock"))
+    except BlockingIOError as exc:
+        raise ProofError("a proof command is still active") from exc
+    try:
+        yield fd
+    finally:
+        os.close(fd)
 
 
 def _pending(root):
@@ -322,8 +326,8 @@ def _snapshot_gaps(folder):
     for name in manifest:
         relative = Path(name)
         if (
-            relative.is_absolute()
-            or str(relative) != name
+            not relative_path(relative)
+            or relative.as_posix() != name
             or not (
                 name in inventory
                 or name in LAKE_FILES
@@ -356,11 +360,13 @@ def recover_workspace_files(project: "ProofProject", *, apply=False):
                     # Publish a private copy atomically without replacing an
                     # existing file or letting future edits corrupt the blob.
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    with tempfile.NamedTemporaryFile(dir=path.parent) as f:
+                    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
                         f.write(data)
-                        f.flush()
+                    try:
                         os.link(f.name, path)
-                relative = str(path.relative_to(project.root))
+                    finally:
+                        Path(f.name).unlink(missing_ok=True)
+                relative = path.relative_to(project.root).as_posix()
                 message = "已通过工作区快照恢复" if apply else "文件缺失，可通过工作区快照恢复"
                 result.append(dict(path=relative, message=message, fixed=apply))
         return result
@@ -412,7 +418,7 @@ def _dependencies(files):
         literal = re.fullmatch(r'"[^"\\]+"(?:\s*/\s*"[^"\\]+")*\s*(?:--.*)?', dependency)
         if not literal:
             raise ProofError("a computed Lake requirement needs a lake-manifest.json")
-        yield str(Path(*re.findall(r'"([^"]+)"', dependency)))
+        yield Path(*re.findall(r'"([^"]+)"', dependency)).as_posix()
 
 
 def workspace_names(root, data, case, requested):
@@ -438,13 +444,13 @@ def workspace_names(root, data, case, requested):
     while todo:
         name = todo.pop()
         workspace = inside(root, name)
-        if not lake_root(workspace) or str(Path(name)) != name:
+        if not lake_root(workspace) or Path(name).as_posix() != name:
             raise ProofError(f"expected a Lake workspace: {name}")
         for relative in local_paths(workspace):
             path = Path(relative)
-            if path.is_absolute():
+            if not relative_path(path):
                 raise ProofError("local Lake dependencies must use relative paths")
-            dep = os.path.normpath(Path(name) / path)
+            dep = Path(os.path.normpath(Path(name) / path)).as_posix()
             if inside(root, dep) != (workspace / path).resolve():
                 raise ProofError(f"invalid path dependency: {relative}")
             if dep not in names:
@@ -480,10 +486,20 @@ def _package_dir(cache, name, *, mounted):
     if Path(name).name != name or name in ("", ".", ".."):
         raise ProofError(f"invalid dependency name: {name}")
     path = cache / name
-    if mounted and path.is_symlink():
+    if mounted and (
+        path.is_symlink()
+        or os.name == "nt"
+        and path.exists()
+        and path.lstat().st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    ):
         # Only reattach the direct, absolute link produced by attach_packages.
         # Do not relax inside() for arbitrary links in a new cache or checkout.
-        target = Path(os.readlink(path))
+        link = os.readlink(path)
+        if os.name == "nt":
+            link = link.removeprefix("\\\\?\\")
+            if link.startswith("UNC\\"):
+                link = "\\\\" + link[4:]
+        target = Path(link)
         if target.name != name or not target.is_absolute() or target.resolve() != target:
             raise ProofError(f"invalid dependency link: {name}")
         return target
@@ -516,7 +532,7 @@ def attach_packages(workspace, cache, workspaces, *, mounted=False):
                     raise ProofError(str(exc)) from exc
             dest = workspace / ".lake/packages" / name
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.symlink_to(package, target_is_directory=True)
+            mount_directory(package, dest)
 
 
 def git_packages(workspace):
@@ -682,7 +698,7 @@ def draft_base(goal, goals, original, target, load):
                 continue  # Lake may generate an empty manifest on first use.
             sources[name + "/" + file] = hashlib.sha256(data).hexdigest()
         for relative in _dependencies(files):
-            dep = os.path.normpath(Path(name) / relative)
+            dep = Path(os.path.normpath(Path(name) / relative)).as_posix()
             if dep not in roots:
                 roots.add(dep)
                 pending.append(dep)
@@ -882,7 +898,7 @@ class ProofProject:
 
     def _save(self):
         data = dict(
-            plan=str(self.plan.relative_to(self.root)),
+            plan=self.plan.relative_to(self.root).as_posix(),
             goal=self.goal,
             workspaces=self.workspaces,
             targets=self.targets,
@@ -930,7 +946,7 @@ class ProofProject:
                 env.update(GIT_ALLOW_PROTOCOL="file", GIT_TERMINAL_PROMPT="0", MATHLIB_NO_CACHE_ON_UPDATE="1")
                 elan, lake = shutil.which("elan"), shutil.which("lake")
                 if elan and lake and os.path.samefile(elan, lake):
-                    toolchain = (Path(cwd) / "lean-toolchain").read_text().strip()
+                    toolchain = (Path(cwd) / "lean-toolchain").read_text(encoding="utf-8").strip()
                     name = toolchain.replace("/", "--").replace(":", "---")
                     prefix = Path(env.get("ELAN_HOME") or Path.home() / ".elan") / "toolchains" / name / "bin"
                     command[0] = str(prefix / "lake")
@@ -940,7 +956,7 @@ class ProofProject:
             # Pass only this core, never a path supplied by the project.
             if env.get("PYTHONSAFEPATH"):
                 env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
-            command = [sys.executable, "-B", "-m", "tenon", args[0]]
+            command = [sys.executable, "-B", "-X", "utf8", "-m", "tenon", args[0]]
             if args[0] != "plan":
                 call = self._call.get()
                 if call:
@@ -961,7 +977,10 @@ class ProofProject:
         # A slow reader can outlive the first communicate timeout. Some Python
         # versions then stop writing the rest of a pipe. Give the child the
         # complete input up front and poll only for output and cancellation.
-        with tempfile.TemporaryFile() if data else nullcontext(subprocess.DEVNULL) as stdin:
+        with (
+            tempfile.TemporaryFile() if data else nullcontext(subprocess.DEVNULL) as stdin,
+            handoff(lock) as (_, options),
+        ):
             if data:
                 stdin.write(data.encode("utf-8"))
                 stdin.seek(0)
@@ -969,12 +988,13 @@ class ProofProject:
                 command,
                 cwd=cwd or Path(__file__).resolve().parents[1],
                 text=True,
+                encoding="utf-8",
                 stdin=stdin,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=env,
                 start_new_session=True,
-                pass_fds=(() if lock is None else (lock,)),
+                **options,
             )
         try:
             deadline = time.monotonic() + self.timeout
@@ -1000,7 +1020,7 @@ class ProofProject:
                         self._downstream.sample()
         except BaseException:
             with suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
+                kill_tree(proc)
             proc.communicate()
             raise
         if proc.returncode not in allowed:
@@ -1374,6 +1394,7 @@ class ProofProject:
             # Until now only the proposed plan has changed in memory. Start
             # the rollback journal at the first mutation under the same lock.
             with self._changes(workspace):
+                new = declarations.keys() - self.targets.keys()
                 for key, spec in declarations.items():
                     if not isinstance(spec, dict) or set(spec) - {
                         "workspace",
@@ -1391,6 +1412,7 @@ class ProofProject:
                     check_signature(parsed)
                     self._validate(key, parsed, plan=revised)
                     self.targets[key] = parsed
+                self._normalize_interfaces(revised, new)
                 self._route_imports(revised, goal, *restored, *declarations)
                 self._check_blocks([*declarations, *(k for k in restored if "proof" not in plan.items[k])])
                 revised.save()
@@ -1450,9 +1472,97 @@ class ProofProject:
                 raise ProofError(f"target is already fixed or outside scope: {goal}")
             self._validate(goal, target)
             self.targets[goal] = dict(target)
-            self._route_imports(Plan.load(self.plan), goal)
+            plan = Plan.load(self.plan)
+            self._normalize_interfaces(plan, {goal})
+            self._route_imports(plan, goal)
             self._check_blocks([goal])
             self._save()
+
+    def _normalize_interfaces(self, plan, keys, *, persist=False):
+        """Align generated blocks with an unambiguous Lake root, including their callers."""
+        if not keys:
+            return {}
+        libraries = {}
+        for workspace in {self.targets[k]["workspace"] for k in keys}:
+            root = self._workspace(workspace)
+            config = root / "lakefile.toml"
+            if not config.is_file() or config.is_symlink() or (root / "lakefile.lean").exists():
+                continue
+            text = config.read_text(encoding="utf-8")
+            match = re.search(r'(?m)^\[\[lean_lib\]\]\s+name\s*=\s*"([\w.]+)"', text)
+            if match and text.count("[[lean_lib]]") == 1 and MODULE.fullmatch(match[1]):
+                libraries[workspace] = match[1]
+        # Only modules whose filename Tenon derives from this exact declaration
+        # may be renamed. Never case-fold arbitrary Lean imports or edit sources.
+        paths, known = {}, {}
+        for k, t in self.targets.items():
+            library = libraries.get(t["workspace"])
+            if not library or "/Block" not in t["file"]:
+                continue
+            canonical = block_file(library, t["decl"])
+            if canonical != t["file"]:
+                if k not in keys or canonical.casefold() != t["file"].casefold() or not generated_caller(t):
+                    continue
+                paths[k] = canonical
+            module = module_name(canonical)
+            known[t["workspace"], module.casefold()] = module
+
+        updates, report = {}, {}
+        for key in sorted(keys):
+            target = self.targets[key]
+            workspace = target["workspace"]
+            aliases = {
+                name: canonical
+                for name in module_imports(target["header"]) | module_imports(target["check"])
+                if (canonical := known.get((workspace, name.casefold()))) and name != canonical
+            }
+            updated = target
+            if aliases or key in paths:
+                updated = dict(
+                    target,
+                    file=paths.get(key, target["file"]),
+                    header=rename_imports(target["header"], aliases),
+                    check=rename_imports(target["check"], aliases),
+                )
+            scoped = with_notation_scopes(updated)
+            if scoped != target:
+                self._validate(key, scoped, plan=plan)
+                updates[key] = scoped
+                report[key] = sorted(set(aliases.values()))
+                if scoped != updated:
+                    report[key].append("open scoped")
+        if updates:
+            # New declarations are already in a transaction. At restart journal
+            # the metadata only if it actually needs a change.
+            with self._changes(next(iter(updates.values()))["workspace"]) if persist else nullcontext():
+                self.targets.update(updates)
+                if persist:
+                    self._check_blocks(updates)
+                    self._save()
+        return report
+
+    def repair_interfaces(self, *, fixed=()):
+        """Repair a checkpoint before dispatch. No published or frozen target is mutable."""
+        if not self.targets:
+            return {}
+        with self._locked():
+            if read(self.root / META)["targets"] != self.targets:
+                raise StaleCandidate("工程声明已变化，请重新读取目标")
+            plan = self.load_plan()
+            keys = {
+                k
+                for k, t in self.targets.items()
+                if k in plan.items
+                and k not in fixed
+                and k not in plan.detached
+                and k not in plan.retired
+                and not plan.items[k].get("proof")
+                and not t.get("refutes")
+                and k + "-refutation" not in self.targets
+                and not t.get("modules")
+                and not t.get("core")
+            }
+            return self._normalize_interfaces(plan, keys, persist=True)
 
     def _check_blocks(self, keys):
         """Reject mistyped generated module paths, not undeclared external packages."""
@@ -1918,13 +2028,13 @@ class ProofProject:
             config = path / "lakefile.toml"
             if not config.exists():
                 config = path / "lakefile.lean"
-            projects[name] = dict(config=config.read_text()[:1800] if config.exists() else "")
+            projects[name] = dict(config=config.read_text(encoding="utf-8")[:1800] if config.exists() else "")
             if list_files:
                 modules = []
                 for base, dirs, files in os.walk(path):
                     dirs[:] = [d for d in dirs if not d.startswith(".") and not lake_root(Path(base) / d)]
                     modules.extend(
-                        str((Path(base) / f).relative_to(path)) for f in files if f.endswith(".lean")
+                        (Path(base) / f).relative_to(path).as_posix() for f in files if f.endswith(".lean")
                     )
                 projects[name]["files"] = sorted(modules)
         context = dict(
@@ -2188,7 +2298,7 @@ class ProofProject:
         for name, text in undo["files"].items():
             path = inside(self.root, name)
             if (
-                name != str(path.relative_to(self.root))
+                name != path.relative_to(self.root).as_posix()
                 or (path.exists() and not path.is_file())
                 or (text is not None and not isinstance(text, str))
             ):
@@ -2291,7 +2401,7 @@ class ProofProject:
             paths.append(file)
         paths.extend(additional)
         files = {
-            str(p.relative_to(self.root)): p.read_bytes().decode() if p.exists() else None
+            p.relative_to(self.root).as_posix(): p.read_bytes().decode() if p.exists() else None
             for p in dict.fromkeys(paths)
         }
         undo = dict(workspace=workspace, files=files, fresh=not state.exists(), sizes=sizes)
@@ -2908,10 +3018,10 @@ class ProofProject:
                     if ref != f"{target['workspace']}#{goal}" or not path.is_file():
                         raise ProofError(f"missing or changed target: {goal}")
                     if target.get("packed") is True:
-                        if not packed_headers_match(target, path.read_text()):
+                        if not packed_headers_match(target, path.read_text(encoding="utf-8")):
                             raise ProofError(f"missing or changed target: {goal}")
                         break
-                    if not path.read_text().startswith(part["header"].rstrip() + "\n"):
+                    if not path.read_text(encoding="utf-8").startswith(part["header"].rstrip() + "\n"):
                         raise ProofError(f"missing or changed target: {goal}")
             if ref:
                 workspace = ref.partition("#")[0]

@@ -37,7 +37,11 @@ class LocalPeer(BaseHTTPRequestHandler):
             self.server.attempts += 1
             value["proof"] = "exact Nat.succ" if self.server.attempts == 1 else "rfl"
         if "action" in fields:
-            value["action"] = dict(kind="dispatch", jobs=[dict(goal="nat", instruction="prove")])
+            value["action"] = (
+                dict(kind="reply", suggestions=[])
+                if getattr(self.server, "pilot", False)
+                else dict(kind="dispatch", jobs=[dict(goal="nat", instruction="prove")])
+            )
         usage = dict(prompt_tokens=100, prompt_cache_hit_tokens=50, completion_tokens=10, total_tokens=110)
         data = dict(
             choices=[dict(message=dict(content=json.dumps(value)), finish_reason="stop")], usage=usage
@@ -334,6 +338,131 @@ class ConnectionTests(unittest.TestCase):
             restored = budget.snapshot(None, dict(config, model="gpt-6.3-astra"))
             self.assertFalse(restored["api_only"])
             self.assertEqual(restored["hit"], ["min_remaining_percent"])
+
+    def go_project(self):
+        vault = patch.object(connections, "_vault", return_value="test-secret-key")
+        vault.start()
+        self.addCleanup(vault.stop)
+        self.save(
+            dict(self.local, provider="opencode-go", base_url=connections.GO_URL, key="test-secret-key")
+        )
+        db, agents = self.api_project()
+        usage = {
+            name: dict(status="ok", percent=n, resetsAt="2099-11-23T00:00:00.000Z")
+            for name, n in zip(("rolling", "weekly", "monthly"), (5, 80, 17))
+        }
+        return db, agents, usage
+
+    def test_go_windows_use_official_endpoint_shared_guard_and_account_scoped_cache(self):
+        from tenon_runtime import monitor_data, pilot, report, workspace
+
+        db, agents, usage = self.go_project()
+        budget.update(db, dict(min_remaining_percent=20))
+        with (
+            patch("tenon_runtime.api_client.get_json", return_value=dict(usage=usage)) as wire,
+            patch("tenon_runtime.codex.read_rate_limits", side_effect=AssertionError("unexpected Codex")),
+            patch("tenon_runtime.startup.codex_path", side_effect=AssertionError("unexpected Codex")),
+            patch("tenon_runtime.api_client._exchange", side_effect=AssertionError("unexpected chat")),
+        ):
+            with self.assertRaisesRegex(BudgetExhausted, "订阅剩余 20%"):
+                agents.turn("prover:a", "a", ("example", {}), proving=True)
+            self.assertEqual(wire.call_args.args[0]["base_url"], "https://opencode.ai/inference/go/v1")
+            self.assertEqual(wire.call_args.args[2], "/usage")
+            workspace.project_operation(self.home, db.id, "quota", {})
+            self.assertEqual(wire.call_count, 1)
+            view = report.budget_snapshot(db)
+            self.assertEqual(monitor_data.snapshot(self.home, db.id)["budget"], view)
+            self.assertEqual(view["turns"], 0)
+            self.assertEqual(view["hit"], ["min_remaining_percent"])
+            self.assertEqual(view["quota_provider"], "opencode-go")
+            self.assertTrue(view["quota_fresh"])
+            self.assertEqual([w["remaining"] for w in view["windows"]], [95, 20, 83])
+            self.assertIn("月度 83%", " ".join(report.budget_lines(view)))
+            with self.assertRaisesRegex(RunError, "已触及订阅保留"):
+                pilot.check_quota(self.home, db.id, model=self.route)
+            config = db.info()["config"]
+            self.assertNotIn("test-secret-key", str(config))
+            self.assertFalse(budget.snapshot(None, dict(config, model="gpt", role_models={}))["windows"])
+            updated = dict(connections.public(self.home)["connections"][0], key="another-test-key")
+            self.save(updated, version=2)
+            self.assertFalse(report.budget_snapshot(db)["windows"])
+            usage["weekly"]["percent"] = 10
+            budget.refresh(db, None)
+            self.assertFalse(report.budget_snapshot(db)["hit"])
+            self.assertEqual(report.budget_snapshot(db)["windows"][1]["remaining"], 90)
+
+    def test_go_missing_or_bad_windows_never_authorize_spending_with_a_reserve(self):
+        db, _, usage = self.go_project()
+        budget.update(db, dict(min_remaining_percent=5))
+        for invalid in (
+            None,
+            dict(percent=True),
+            dict(percent=101),
+            dict(resetsAt="0"),
+            dict(resetsAt="2000-01-01T00:00:00Z"),
+        ):
+            partial = dict(usage, monthly={**usage["monthly"], **invalid} if invalid else None)
+            with (
+                patch("tenon_runtime.api_client.get_json", return_value=dict(usage=partial)),
+                self.assertRaisesRegex(BudgetExhausted, "无法读取有效"),
+            ):
+                budget.refresh(db, None, wait=lambda _: None)
+        with (
+            patch(
+                "tenon_runtime.api_client.get_json", side_effect=CodexError("secret error", "authentication")
+            ) as wire,
+            self.assertRaisesRegex(BudgetExhausted, "OpenCode Go"),
+        ):
+            budget.refresh(db, None)
+        self.assertEqual(wire.call_count, 1)
+        self.assertNotIn("secret error", str(db.events()))
+        self.assertFalse(db.info()["config"].get("charged_turns"))
+
+    def test_go_pending_workers_share_refresh_and_serialize_near_reserve(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        db, agents, usage = self.go_project()
+        budget.update(db, dict(min_remaining_percent=20))
+
+        def blocked(i):
+            with self.assertRaisesRegex(BudgetExhausted, "订阅剩余 20%"):
+                agents.turn(f"manager:g{i}", "plan", ("test", {}))
+
+        with (
+            patch("tenon_runtime.api_client.get_json", return_value=dict(usage=usage)) as wire,
+            patch("tenon_runtime.api_client._exchange", side_effect=AssertionError("unexpected chat")),
+            ThreadPoolExecutor(4) as workers,
+        ):
+            list(workers.map(blocked, range(4)))
+            self.assertEqual(wire.call_count, 1)
+            usage["weekly"]["percent"] = 79
+            with db.connect(write=True) as tx:
+                tx.execute("UPDATE run SET config=json_set(config, '$.meter.checked', null)")
+            budget.refresh(db, None)
+            route = connections.resolve(self.home, self.route)
+            db.begin_turn("first", "plan", pricing=route)
+            with self.assertRaises(budget.AwaitResponse):
+                db.begin_turn("second", "plan", pricing=route)
+            db.end_turn("first", 1, False)
+            with self.assertRaises(budget.RefreshQuota):
+                db.begin_turn("second", "plan", pricing=route)
+            self.assertEqual(db.info()["config"]["charged_turns"], 1)
+
+    def test_go_without_floor_keeps_quota_optional(self):
+        db, _, _ = self.go_project()
+        route = connections.resolve(self.home, self.route)
+        with patch("tenon_runtime.api_client.get_json", return_value={}) as wire:
+            with self.assertRaises(budget.RefreshQuota):
+                db.begin_turn("one", "plan", pricing=route)
+            budget.refresh(db, None)
+            db.begin_turn("one", "plan", pricing=route)
+            db.end_turn("one", 1, False)
+            self.assertEqual(wire.call_count, 1)
+            with self.assertRaisesRegex(BudgetExhausted, "OpenCode Go 额度窗口不完整"):
+                budget.refresh(db, None, manual=True, wait=lambda _: None)
+            budget.update(db, dict(min_remaining_percent=5))
+            with self.assertRaises(budget.RefreshQuota):
+                db.begin_turn("two", "plan", pricing=route)
 
     def test_spend_reservation_and_recovery(self):
         self.save()

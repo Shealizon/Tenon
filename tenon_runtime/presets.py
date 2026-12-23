@@ -8,14 +8,12 @@ The publication token binds the checked proposal to an immutable base version.
 
 from collections import Counter
 from contextlib import contextmanager
-import fcntl
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
 import secrets
-import signal
 import sqlite3
 import stat
 import subprocess
@@ -25,6 +23,7 @@ from types import SimpleNamespace
 import unicodedata
 
 from tenon import kernel_gate
+from tenon.portable import directory_fd, file_lock, kill_tree, mount_directory, owned
 from . import monitor_report as report
 from .declarations import MODULE, _masked, file_key, module_imports, module_name
 from .lean_index import parse_module, resolve_refs
@@ -113,6 +112,7 @@ def _lake(folder, *args, data=None):
         env=env,
         start_new_session=True,
         text=True,
+        encoding="utf-8",
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -121,7 +121,7 @@ def _lake(folder, *args, data=None):
             proc.communicate(data, timeout=1800)
         except subprocess.TimeoutExpired:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                kill_tree(proc)
             except ProcessLookupError:
                 pass
             raise RunError("准备 Mathlib 超时，请检查网络并重试") from None
@@ -134,11 +134,11 @@ def _install_mathlib(home):
     root = mathlib_cache_path(home, DEFAULT_TOOLCHAIN)
     parent = inside(home, root.parent.relative_to(home))
     parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    fd = directory_fd(parent)
     acquired = False
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            file_lock(fd, blocking=False)
             acquired = True
         except BlockingIOError:
             raise RunError("正在准备 Mathlib，请稍后再试") from None
@@ -204,7 +204,7 @@ def _db(home):
     root = inside(home, "presets")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = inside(root, "catalog.sqlite3")
-    if root.stat().st_uid != os.getuid():
+    if not owned(root):
         raise RunError("预设目录异常")
     for suffix in ("", "-journal", "-wal", "-shm"):
         file = Path(str(path) + suffix)
@@ -213,7 +213,7 @@ def _db(home):
         except FileNotFoundError:
             # Concurrent audit and status calls can close the SQLite journal.
             continue
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not owned(file, info):
             raise RunError("预设目录异常")
     db = sqlite3.connect(path, timeout=5)
     db.row_factory = sqlite3.Row
@@ -694,7 +694,7 @@ def environment(home, stage, selected):
     cache = _pins(home, entry)
     if cache:
         (entry / ".lake").mkdir()
-        (entry / ".lake/packages").symlink_to(cache, target_is_directory=True)
+        mount_directory(cache, entry / ".lake/packages")
     return entry, {k: record[k] for k in ("id", "name", "version")}
 
 
@@ -724,7 +724,7 @@ def _verify(home, src, record, *, progress, export=None):
                     kind=info["kind"],
                     header_hash=info["header"],
                     lean_decl_name=name,
-                    lean_file=str(rel),
+                    lean_file=rel.as_posix(),
                     depends_on=[],
                 )
             )
@@ -831,9 +831,9 @@ def _curate(home, src, keys, mode, previous, suggested, *, progress, revision):
         connections.connection_slot(home, model, roles=routes) as route,
         model_slot(home, "curator", limit=config.get("max_agents", 4)),
     ):
-        if not api:
+        if not api or route.get("provider") == "opencode-go":
             progress("quota")
-            check_quota(home, src.run, executable=executable)
+            check_quota(home, src.run, executable=executable, **({"model": model} if api else {}))
         progress("curate")
         with tempfile.TemporaryDirectory() as cwd:
             try:

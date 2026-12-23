@@ -101,7 +101,11 @@ def start(args, *, title="", uploads=(), journal=None, intake=None, progress=Non
             raise RunError("--environment 只适用于 --problem 或 --paper")
         args.environment = args.environment.expanduser().resolve(strict=True)
         version = args.environment / "lean-toolchain"
-        if version.is_file() and args.toolchain and version.read_text().strip() != args.toolchain:
+        if (
+            version.is_file()
+            and args.toolchain
+            and version.read_text(encoding="utf-8").strip() != args.toolchain
+        ):
             raise RunError("--toolchain 与背景工程的 lean-toolchain 不符")
     owner = args.owner or ("llm" if fresh else "human")
     if not shutil.which("lake"):
@@ -175,7 +179,7 @@ def start(args, *, title="", uploads=(), journal=None, intake=None, progress=Non
             config["environment"] = str(args.environment)
             version = project._workspace(project.environment) / "lean-toolchain"
             if not version.exists():
-                version.write_text(toolchain + "\n")
+                version.write_text(toolchain + "\n", encoding="utf-8")
         if system:
             config.update(system_env=system, system_toolchain=toolchain)
             if system == "mathlib":
@@ -186,7 +190,7 @@ def start(args, *, title="", uploads=(), journal=None, intake=None, progress=Non
             management="layered",
             context_scope="branch",
             codex=executable,
-            plan=str(project.plan.relative_to(project.root)),
+            plan=project.plan.relative_to(project.root).as_posix(),
             owner=owner,
             inventory=fresh and owner == "llm",
             request=args.problem or "",

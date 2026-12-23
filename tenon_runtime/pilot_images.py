@@ -8,6 +8,7 @@ import stat
 import struct
 import zlib
 
+from tenon.portable import owned
 from .state import RunError
 
 
@@ -79,7 +80,7 @@ def _file(home, key):
         raise RunError("图片编号无效")
     folder = home / "pilot" / "images"
     folder.mkdir(mode=0o700, exist_ok=True)
-    if folder.is_symlink() or folder.stat().st_uid != os.getuid():
+    if folder.is_symlink() or not owned(folder):
         raise RunError("图片目录不可用")
     return folder / (key + ".png")
 
@@ -91,7 +92,7 @@ def read(home, key):
         if (
             not stat.S_ISREG(info.st_mode)
             or info.st_nlink != 1
-            or info.st_uid != os.getuid()
+            or not owned(path, info)
             or info.st_size > _LIMIT
         ):
             raise ValueError
@@ -123,7 +124,8 @@ def attach(home, data, previous=()):
         path = _file(home, key)
         try:
             with path.open("xb") as out:
-                os.fchmod(out.fileno(), 0o600)
+                if os.name != "nt":
+                    os.fchmod(out.fileno(), 0o600)
                 out.write(image)
         except FileExistsError:
             read(home, key)

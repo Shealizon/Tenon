@@ -1,13 +1,13 @@
 """Workspace-local project collections. Membership never moves a proof or edits its journal."""
 
 from contextlib import contextmanager
-import fcntl
 import json
 import os
 from pathlib import Path
 import re
 from uuid import uuid4
 
+from tenon.portable import file_lock, open_local
 from tenon.store import write
 
 from . import monitor_data as monitor
@@ -75,9 +75,9 @@ def _validate(groups, members):
 def _edit(home):
     home = Path(home)
     home.mkdir(parents=True, exist_ok=True)
-    fd = os.open(home / ".collections.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    fd = open_local(home / ".collections.lock", os.O_CREAT | os.O_RDWR)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        file_lock(fd)
         data = read(home)
         before = data["version"]
         yield data

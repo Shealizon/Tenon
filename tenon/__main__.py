@@ -1,5 +1,6 @@
 """Small, optional commands for local proof work."""
 
+from .portable import private
 import argparse
 import json
 import os
@@ -170,7 +171,7 @@ def tree(store, args):
     if args.lean_only and not args.pending:
         raise ValueError("--lean-only 仅用于 --pending")
     if args.add:
-        data = json.loads(sys.stdin.read() if args.add == "-" else Path(args.add).read_text())
+        data = json.loads(sys.stdin.read() if args.add == "-" else Path(args.add).read_text(encoding="utf-8"))
         items = data.get("nodes") if isinstance(data, dict) else data
         if not isinstance(items, list) or not items:
             raise ValueError("Expected a nonempty array of nodes")
@@ -252,7 +253,7 @@ def _generated_caller(root, node, source):
         return
     # Only the target's own transitive Lake trace can justify this import set.
     # A hand-written caller importing additional modules always gets its own process.
-    if not set(imports[1:]) <= set(prefix.match((root / path).read_text())[0].splitlines()):
+    if not set(imports[1:]) <= set(prefix.match((root / path).read_text(encoding="utf-8"))[0].splitlines()):
         return
     return module, imports, body
 
@@ -341,8 +342,7 @@ class _CallerProgress:
             if (
                 self.path.is_symlink()
                 or not self.path.is_dir()
-                or info.st_uid != os.getuid()
-                or info.st_mode & 0o077
+                or not private(self.path, info)
                 or self.path.resolve().is_relative_to(store.root)
             ):
                 raise ValueError("Expected private verification directory outside the workspace")

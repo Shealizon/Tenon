@@ -580,6 +580,35 @@ class ParallelTests(unittest.TestCase):
         self.assertEqual(release["status"], "released")
         self.assertGreaterEqual(release["duration_ms"], 0)
 
+    def test_manager_starts_when_pressure_lifts_before_provers_finish(self):
+        runner = self.supervisor
+        plan = json.loads(self.project.plan.read_text())
+        plan["goals"]["problem"]["children"].append("third")
+        plan["goals"]["third"] = dict(kind="leaf", statement="third")
+        self.project.plan.write_text(json.dumps(plan))
+        self.dispatch()
+        started = threading.Event()
+        lean = dict(runner.queue.lean_snapshot(), pressure=True, limit=1)
+
+        def prove(job):
+            lean.update(pressure=False, limit=2)
+            self.assertTrue(started.wait(3), "Manager waited for a Prover to finish")
+            self.db.job(job, "released")
+            runner.failures[job["goal"]] = 2
+
+        def plan_next(report, ready, *args):
+            self.assertEqual([t["id"] for t in ready], ["third"])
+            runner.failures["third"] = 2
+            started.set()
+
+        with (
+            patch.object(runner.queue, "lean_snapshot", side_effect=lean.copy),
+            patch.object(runner, "_prove_job", prove),
+            patch.object(runner, "_direct", plan_next),
+        ):
+            runner._advance()
+        self.assertTrue(started.is_set())
+
     def test_admission_rechecks_frozen_inputs_and_stale_reuse(self):
         a, b = self._later_peer()
         plan, _ = self.project.frontier()

@@ -7,7 +7,6 @@ authorizes removing the quarantined paths. Otherwise the renames roll back.
 
 from collections import deque
 from contextlib import contextmanager
-import fcntl
 from hashlib import sha256
 import json
 import os
@@ -18,6 +17,7 @@ import sqlite3
 import stat
 import threading
 
+from tenon.portable import file_lock, open_local, owned
 from . import pilot
 from .state import RUN_ID, RunError, encode
 
@@ -141,18 +141,18 @@ def _journal(home, job, *, create=False):
     """One writer per job, even across simultaneous interactive listeners."""
     area = pilot._area(home) / "cleanup"
     area.mkdir(mode=0o700, exist_ok=True)
-    if area.is_symlink() or area.stat().st_uid != os.getuid() or not _JOB.fullmatch(job):
+    if area.is_symlink() or not owned(area) or not _JOB.fullmatch(job):
         raise RunError(_CHANGED)
     path = area / job
-    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    flags = os.O_RDWR
     if create:
         flags |= os.O_CREAT | os.O_EXCL
-    with os.fdopen(os.open(path, flags, 0o600), "r+b") as log:
-        fcntl.flock(log, fcntl.LOCK_EX)
+    with os.fdopen(open_local(path, flags), "r+b") as log:
+        file_lock(log)
         info = os.fstat(log.fileno())
         if identity(path) != (info.st_dev, info.st_ino):
             raise RunError(_CHANGED)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+        if not stat.S_ISREG(info.st_mode) or not owned(log.fileno(), info) or info.st_nlink != 1:
             raise RunError(_CHANGED)
         moves = _Moves(home, job, log)
         if not create:

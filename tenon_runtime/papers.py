@@ -24,6 +24,7 @@ from urllib.parse import urlencode, urljoin, urlsplit
 from xml.etree import ElementTree as ET
 import zlib
 
+from tenon.portable import open_local, owned
 from . import documents as docs
 from .pilot_web import _url, validate
 from .state import RunError
@@ -209,7 +210,7 @@ def _storage(home):
     folder = Path(home) / "pilot" / "papers"
     for parent in (folder.parent, folder):
         parent.mkdir(mode=0o700, exist_ok=True)
-        if parent.is_symlink() or parent.stat().st_uid != os.getuid():
+        if parent.is_symlink() or not owned(parent):
             raise RunError("原件目录不可用")
     return folder
 
@@ -277,9 +278,9 @@ def read(home, key, name=None, *, byte_range=None):
         raise RunError("原件编号无效")
     try:
         file = _storage(home) / key
-        with os.fdopen(os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        with os.fdopen(open_local(file, os.O_RDONLY), "rb") as stream:
             info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            if not stat.S_ISREG(info.st_mode) or not owned(stream.fileno(), info) or info.st_nlink != 1:
                 raise RunError("原件不可用")
             if byte_range is not None:
                 raw, content_range = _pdf_part(stream, key, info, byte_range)

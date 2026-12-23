@@ -104,6 +104,11 @@ def parser():
     base.add_argument("--home", type=Path, help="本地运行数据目录，默认读取 TENON_HOME")
     base.add_argument("--run", help="运行 ID，多轮时需显式指定")
     base.add_argument("--json", action="store_true", help="输出 JSON")
+    base.add_argument(
+        "--session-key",
+        action="store_true",
+        help="为当前临时连接读取一次密钥（终端隐藏输入，或标准输入首行）",
+    )
     base.add_argument("--actor", help="本轮登记的参与者，默认本地 local")
     base.add_argument("--role", help="选择已获授权的角色")
     base.add_argument("--token-file", help="读取参与者凭据，也可设置 TENON_TOKEN_FILE")
@@ -122,6 +127,12 @@ def parser():
         return cmd
 
     add("models", "列出本机可选模型与角色默认值，不读取 API Key")
+    history = add("codex-history", "预览或归档 Tenon 创建的 Codex 对话")
+    history.add_argument("--personal", action="store_true", help="仅整理个人 ~/.codex 中旧版 Tenon 的对话")
+    history.add_argument("--limit", type=int, help="本次最多处理的对话数")
+    action = history.add_mutually_exclusive_group()
+    action.add_argument("--apply", action="store_true", help="执行归档，默认仅预览")
+    action.add_argument("--undo", metavar="BATCH", help="撤销指定批次")
     check = add("doctor", "检查本地运行环境，指定 --run 时只读检查本轮数据")
     check.add_argument("--codex")
     check.add_argument("--evaluate", action="store_true", help="仅用本地日志评估本轮，写入 CLI 专用反馈库")
@@ -255,17 +266,19 @@ def doctor(args):
             return checks
         path = codex_path(args.codex)
         checks["codex"] = path
-        proc = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=10, check=True)
-        checks["version"] = proc.stdout.strip()
         from .codex import checked_profile, client_environment
 
-        profile = checked_profile(checks["home"])
-        flags = ["-c", 'cli_auth_credentials_store="file"'] if profile else []
+        env = client_environment(checked_profile(checks["home"]))
+        proc = subprocess.run(
+            [path, "--version"], capture_output=True, encoding="utf-8", timeout=10, check=True, env=env
+        )
+        checks["version"] = proc.stdout.strip()
+        flags = ["-c", 'cli_auth_credentials_store="file"']
         checks["login"] = (
             subprocess.run(
                 [path, *flags, "login", "status"],
                 capture_output=True,
-                env=client_environment(profile),
+                env=env,
                 timeout=15,
             ).returncode
             == 0
@@ -377,6 +390,12 @@ def command(args):
         except (TypeError, KeyError, AttributeError, IndexError) as exc:
             raise RunError("请检查操作参数及数据格式") from exc
         return 0
+    if cmd == "codex-history":
+        from .codex_history import organize
+
+        result = organize(home, personal=args.personal, apply=args.apply, undo=args.undo, limit=args.limit)
+        output(result)
+        return int(bool(result.get("failed")))
     if cmd == "models":
         options = connections.public(home)
         labels = {
@@ -626,7 +645,25 @@ def desktop(argv, *, implicit=False):
     return 2
 
 
+def _read_key(destination):
+    import getpass
+    import warnings
+
+    if not sys.stdin.isatty():
+        return sys.stdin.readline(4099).rstrip("\r\n")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            return getpass.getpass(f"API Key · {destination} › ")
+    except (EOFError, getpass.GetPassWarning, OSError):
+        raise RunError("无法隐藏输入，请通过安全的标准输入提供密钥") from None
+
+
 def main(argv=None):
+    if os.name == "nt":
+        for stream in (sys.stdin, sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8")
     argv = sys.argv[1:] if argv is None else argv
     if not argv or argv[0] == "desktop":
         return desktop(argv[1:], implicit=not argv)
@@ -651,6 +688,9 @@ def main(argv=None):
         if not hasattr(args, name):
             setattr(args, name, default)
     try:
+        if getattr(args, "session_key", False):
+            with connections.session_key(home_path(args.home), _read_key):
+                return command(args)
         return command(args)
     except KeyboardInterrupt:
         return 130

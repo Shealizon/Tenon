@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import re
-import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -29,7 +28,7 @@ CALLER_HEARTBEATS = 4_000_000
 
 def proof_use_term():
     """Shared Lean term. Keep the conditional check local to run_cmd."""
-    return indent(PROBE.with_name("ProofUse.lean.inc").read_text(), "    ")
+    return indent(PROBE.with_name("ProofUse.lean.inc").read_text(encoding="utf-8"), "    ")
 
 
 def heartbeat_limit(message):
@@ -71,7 +70,7 @@ def memory_pressure(*, sample_swap=False):
 
 def resource_failure(returncode, output):
     """A killed or exhausted Lean process cannot produce a proof diagnostic."""
-    return returncode in (-signal.SIGKILL, 128 + signal.SIGKILL) or bool(
+    return returncode in (-9, 137) or bool(
         returncode
         and re.search(
             r"(?m)^\s*(?:(?:libc\+\+abi: |terminate called ).*?\b)?"
@@ -116,7 +115,13 @@ def revision(store, nodes=None):
 def lake(root, *args, source=None):
     cmd = ["lake", *args]
     proc = subprocess.run(
-        cmd, cwd=root, input=source, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+        cmd,
+        cwd=root,
+        input=source,
+        text=True,
+        encoding="utf-8",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
     )
     if proc.returncode:
         raise ValueError(f"{' '.join(cmd)} exited {proc.returncode}\n{proc.stdout[-3000:]}")
@@ -199,7 +204,7 @@ def probe_source():
         "open Lean\nprivate def TenonProbe.liveProof : Expr → CoreM Expr :=\n"
         + proof_use_term()
         + "\n"
-        + PROBE.read_text()
+        + PROBE.read_text(encoding="utf-8")
     )
 
 

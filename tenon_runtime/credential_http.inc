@@ -188,7 +188,8 @@ static void exchange(int fd, NSString *base, BOOL go, NSData *secret) {
     if (![meta isKindOfClass:NSDictionary.class] || ![meta[@"timeout"] isKindOfClass:NSNumber.class]) return httpError(fd, 400);
     BOOL post = [meta[@"path"] isEqual:@"/chat/completions"];
     double timeout = [meta[@"timeout"] doubleValue];
-    if ((!post && ![meta[@"path"] isEqual:@"/models"]) || !(timeout > 0 && timeout <= 86400)) return httpError(fd, 400);
+    BOOL usage = go && [meta[@"path"] isEqual:@"/usage"];
+    if ((!post && !usage && ![meta[@"path"] isEqual:@"/models"]) || !(timeout > 0 && timeout <= 86400)) return httpError(fd, 400);
     NSData *body = [req subdataWithRange:NSMakeRange(split+1, req.length-split-1)];
     if (post ? !httpJSON(body, secret, nil) : body.length != 0) return httpError(fd, 400);
 
@@ -200,7 +201,8 @@ static void exchange(int fd, NSString *base, BOOL go, NSData *secret) {
             [session rangeOfString:@"[^a-zA-Z0-9_-]" options:NSRegularExpressionSearch].location != NSNotFound ||
             !httpSafe(session, secret, nil, nil)) return httpError(fd, 400);
     }
-    NSString *url = go && !post ? @"https://opencode.ai/inference/go/v1/models" : [base stringByAppendingString:meta[@"path"]];
+    NSString *url = usage ? @"https://opencode.ai/inference/go/v1/usage" :
+                    go && !post ? @"https://opencode.ai/inference/go/v1/models" : [base stringByAppendingString:meta[@"path"]];
     CURL *curl = curl_easy_init();
     if (!curl) return httpError(fd, 502);
     httpTransfer t = {.fd=fd, .curl=curl, .key=secret, .pending=[NSMutableData data],

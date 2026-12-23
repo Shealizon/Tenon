@@ -10,48 +10,81 @@ import os
 from pathlib import Path
 import re
 import select
+import stat
 import subprocess
 import tempfile
 import time
+
+if os.name == "nt":
+    from tenon._win32 import pipe_ready, stop_tree
 
 
 DEFAULT_MODEL = "gpt-6.3-astra"
 
 
-def profile_path(home, *, state=None):
-    """No explicit Tenon login keeps the existing CLI profile untouched."""
-    if not home:
-        return None
-    from .connections import _read
+def originator(cwd):
+    """Stable app-server identity derived from Tenon's resolved working directory."""
+    return "tenon_" + hashlib.sha256(os.fsencode(cwd)).hexdigest()[:20]
 
-    profile = (state if state is not None else _read(home)).get("codex_profile")
-    if profile is None:
-        return None
-    folder = Path(home) / "codex" / profile
-    if folder.parent.is_symlink() or folder.is_symlink():
+
+def profile_path(home, *, state=None):
+    """Resolve a private Tenon profile even for pre-login and legacy installations."""
+    from .connections import _read
+    from .state import home_path
+
+    base = home_path(home)
+    profile = (state if state is not None else _read(base)).get("codex_profile")
+    if profile is None or profile == "signed-out":
+        profile = "default"
+    elif not isinstance(profile, str) or not re.fullmatch("[0-9a-f]{32}", profile):
         raise CodexError("Codex 登录目录不可用", "authentication")
+    folder = base / "codex" / profile
+    for path in (folder.parent, folder):
+        if path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()):
+            raise CodexError("Codex 登录目录不可用", "authentication")
     return folder
 
 
 def checked_profile(home, *, state=None):
+    from .connections import _read
+    from .state import home_path
+
+    if state is None:
+        state = _read(home_path(home))
     profile = profile_path(home, state=state)
-    if profile:
-        auth = profile / "auth.json"
-        if profile.name == "signed-out" or not auth.is_file() or auth.is_symlink():
-            raise CodexError("请在设置中登录 Codex", "authentication")
-    return profile
+    # A bare, isolated CLI may handle authentication itself. Once managed,
+    # never fall back from a missing credential or an explicit logout.
+    try:
+        auth = (profile / "auth.json").lstat()
+    except FileNotFoundError:
+        if "codex_profile" not in state:
+            return profile
+    except OSError:
+        pass
+    else:
+        if (
+            state.get("codex_profile") != "signed-out"
+            and stat.S_ISREG(auth.st_mode)
+            and auth.st_nlink == 1
+            and auth.st_size
+        ):
+            return profile
+    raise CodexError("请在设置中登录 Codex，或运行 tenon connection login codex", "authentication")
+
+
+def worker_environment():
+    """Credentials travel through the selected profile or the private worker pipe."""
+    return {
+        key: val
+        for key, val in os.environ.items()
+        if not key.upper().startswith(("CODEX_", "OPENAI_"))
+        and not key.upper().endswith(("_API_KEY", "_TOKEN", "_PASSWORD", "_SECRET", "_SECRET_ACCESS_KEY"))
+    }
 
 
 def client_environment(profile):
-    env = {
-        key: val
-        for key, val in os.environ.items()
-        if not key.startswith(("CODEX_", "TENON_")) or key == "CODEX_HOME"
-    }
-    if profile is not None:
-        env["CODEX_HOME"] = str(profile)
-        for key in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"):
-            env.pop(key, None)
+    env = {k: v for k, v in worker_environment().items() if not k.upper().startswith("TENON_")}
+    env["CODEX_HOME"] = str(profile or profile_path(None))
     return env
 
 
@@ -75,7 +108,15 @@ class CredentialError(CodexError):
     )
 
     def __init__(self, message=None):
-        self.message = message if message in self.MESSAGES else self.MESSAGES[0]
+        from .session_keys import MISSING
+
+        safe = (
+            MISSING,
+            "无法访问 Windows 凭据管理器，请检查当前登录会话",
+            "未安装 secret-tool，请安装 libsecret-tools 或改用仅本次使用",
+            "无法访问 Secret Service，请解锁密钥环或改用仅本次使用",
+        )
+        self.message = message if message in self.MESSAGES + safe else self.MESSAGES[0]
         super().__init__(self.message, "authentication")
 
 
@@ -265,6 +306,11 @@ def _category(error, method=None):
         if (
             info == "threadNotFound"
             or status == 404
+            or (
+                method == "thread/read"
+                and status == -32600
+                and re.fullmatch(r"thread not loaded: [0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", message)
+            )
             or re.search(
                 r"\bno (?:thread|rollout) found\b|"
                 r"\bthread(?: id)?(?: [\w-]+)? (?:not found|does not exist)\b",
@@ -343,8 +389,8 @@ class Codex:
     ):
         self.cwd = Path(cwd).resolve(strict=True)
         self.home = home
-        self.login_profile = login_profile
-        self._client = "tenon_" + hashlib.sha256(os.fsencode(self.cwd)).hexdigest()[:20]
+        self.login_profile = Path(login_profile).resolve() if login_profile else None
+        self._client = originator(self.cwd)
         self.executable = executable
         self.model = model
         self.timeout = timeout
@@ -372,7 +418,10 @@ class Codex:
         try:
             process.wait(timeout=1)
         except subprocess.TimeoutExpired:
-            process.kill()
+            if os.name == "nt":
+                stop_tree(process)
+            else:
+                process.kill()
             process.wait()
         finally:
             process.stdout.close()
@@ -434,6 +483,37 @@ class Codex:
 
     def _send(self, packet):
         line = json.dumps(packet, ensure_ascii=False, allow_nan=False).encode() + b"\n"
+        if os.name == "nt":
+            # Windows select() only handles sockets. Keep cancellation and
+            # deadlines live even when the app server stops draining its pipe.
+            from threading import Thread
+
+            stream = self._process.stdin
+            errors = []
+
+            def write():
+                try:
+                    pending = memoryview(line)
+                    while pending:
+                        size = stream.write(pending)
+                        if not size:
+                            raise BrokenPipeError()
+                        pending = pending[size:]
+                except OSError as exc:
+                    errors.append(exc)
+
+            sender = Thread(target=write, daemon=True)
+            sender.start()
+            try:
+                while sender.is_alive():
+                    sender.join(self._remaining())
+            except BaseException:
+                stop_tree(self._process)
+                sender.join(1)
+                raise
+            if errors:
+                raise errors[0]
+            return
         fd = self._process.stdin.fileno()
         pending = memoryview(line)
         while pending:
@@ -449,7 +529,11 @@ class Codex:
         self._remaining()
         if b"\n" not in self._buffer:
             fd = self._process.stdout.fileno()
-            if not select.select([fd], [], [], self._remaining())[0]:
+            if os.name == "nt":
+                if not pipe_ready(fd):
+                    time.sleep(min(0.015, self._remaining()))
+                    return None
+            elif not select.select([fd], [], [], self._remaining())[0]:
                 return None
             chunk = os.read(fd, 65536)
             if not chunk:
@@ -507,10 +591,18 @@ class Codex:
 
     def _start(self):
         profile = self.login_profile or checked_profile(self.home)
+        if not self.login_profile:
+            profile.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            profile.mkdir(mode=0o700, exist_ok=True)
         env = client_environment(profile)
-        args = [self.executable, "app-server", "--listen", "stdio://"]
-        if profile:
-            args.extend(["-c", 'cli_auth_credentials_store="file"'])
+        args = [
+            self.executable,
+            "app-server",
+            "--listen",
+            "stdio://",
+            "-c",
+            'cli_auth_credentials_store="file"',
+        ]
         args.extend(["-c", 'web_search="live"' if self.on_search else 'web_search="disabled"'])
         if self.on_search and self.search_catalog is not None:
             args.extend(
@@ -528,7 +620,8 @@ class Codex:
             bufsize=0,
             start_new_session=True,
         )
-        os.set_blocking(self._process.stdin.fileno(), False)
+        if os.name != "nt":
+            os.set_blocking(self._process.stdin.fileno(), False)
         self._buffer = bytearray()
         self._rpc(
             "initialize",
@@ -773,7 +866,12 @@ class Codex:
         try:
             self._connect(cancel)
             if thread_id not in self._loaded:
-                self._open_thread(thread_id)
+                try:
+                    self._open_thread(thread_id)
+                except CodexError as exc:
+                    if thread_id and exc.category == "thread_missing":
+                        self._event("request_rejected", category="thread_missing", local=True)
+                    raise
             return self._run_turn(prompt, schema, steer, effort, on_message, images)
         except (ConnectionError, TimeoutError):
             self._abort()

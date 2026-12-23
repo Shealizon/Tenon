@@ -2,8 +2,6 @@
 
 from functools import lru_cache
 import json
-import os
-from pathlib import Path
 import re
 
 from . import connections, flash
@@ -45,9 +43,7 @@ def _catalog(home=None, state=None):
     from .codex import CodexError, profile_path
 
     try:
-        path = (
-            profile_path(home, state=state) or Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-        ) / "models_cache.json"
+        path = profile_path(home, state=state) / "models_cache.json"
         if path.is_file() and not path.is_symlink():
             stat = path.stat()
             if stat.st_size <= 8 * 1024 * 1024:

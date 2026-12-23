@@ -5,11 +5,11 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
-import os
 import re
 import sqlite3
 import stat
 
+from tenon.portable import owned, relative_path
 from . import (
     collections,
     connections,
@@ -115,12 +115,7 @@ def _database(path):
             if suffix:
                 continue
             raise RunError("记录不可用") from None
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_nlink != 1
-            or info.st_uid != os.getuid()
-            or p.resolve() != p
-        ):
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not owned(p, info) or p.resolve() != p:
             raise RunError("记录不可用")
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.3)) as db:
         db.row_factory = sqlite3.Row
@@ -493,7 +488,7 @@ def _project_keys(home, run):
         path = project / plan
         if (
             not plan.endswith(".json")
-            or Path(plan).is_absolute()
+            or not relative_path(plan)
             or ".." in Path(plan).parts
             or path.resolve() != path
         ):

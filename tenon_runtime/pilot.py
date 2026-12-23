@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 
+from tenon.portable import alive, owned, unlinked
 from . import budget, connections, model_language, role_models, pilot_drafts as drafts, pilot_images
 from .background import lease, preview, publish, spawn
 from .codex import Codex, CodexCancelled, CodexError, CodexTimeout, CredentialError, DEFAULT_MODEL
@@ -52,7 +53,10 @@ def _start(home, key, token, **options):
             raise RunError("对话已有任务")
         try:
             return spawn(
-                _worker, dict(home=str(home), key=key, token=token, fd=fd, **options), pass_fds=(fd,)
+                _worker,
+                dict(home=str(home), key=key, token=token, fd=fd, **options),
+                pass_fds=(fd,),
+                key_home=home,
             )
         except Exception:
             path.unlink(missing_ok=True)
@@ -67,7 +71,7 @@ class _Cancelled(threading.Event):
         self.fd = fd
 
     def is_set(self):
-        return super().is_set() or not os.fstat(self.fd).st_nlink
+        return super().is_set() or unlinked(self.fd)
 
     def wait(self, timeout=None):
         end = time.monotonic() + timeout if timeout is not None else None
@@ -116,14 +120,7 @@ def _live(db, row):
             path.unlink(missing_ok=True)
             return False
     # Compatibility with an older daemon turn or synchronous draft creation.
-    pid = row["pid"]
-    if not isinstance(pid, int) or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except (OSError, OverflowError):
-        return False
+    return alive(row["pid"])
 
 
 def _progress(home, row):
@@ -148,7 +145,7 @@ def _project(home, run):
 def _area(home):
     folder = home / "pilot"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if folder.is_symlink() or folder.stat().st_uid != os.getuid():
+    if folder.is_symlink() or not owned(folder):
         raise RunError("对话目录不可用")
     return folder
 
@@ -163,7 +160,7 @@ def _store(home):
         except FileNotFoundError:
             # Another request can close a transient SQLite journal at any time.
             continue
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not owned(file, info):
             raise RunError("对话记录不可用")
     with closing(sqlite3.connect(path, timeout=5)) as db:
         db.row_factory = sqlite3.Row
@@ -290,7 +287,8 @@ def check_quota(home, run, *, executable="codex", slot_index=None, model=None, r
         active = config.get("meter", {}).get("active", {}) if row["state"] in LIVE else {}
         if slot_index >= limit or len(active) >= limit:
             raise SlotsChanged(limit)
-    if connections.is_api(model):  # Share slots, not the Codex subscription.
+    go = budget._go_connection(home, model)
+    if connections.is_api(model) and not go:
         return
     with _store(home) as db:
         floor = db.execute("SELECT floor FROM preferences WHERE id=1").fetchone()[0]
@@ -298,7 +296,7 @@ def check_quota(home, run, *, executable="codex", slot_index=None, model=None, r
     if not threshold:
         return
     for delay in (*budget.QUOTA_RETRY_DELAYS, None):
-        windows, error = budget._query_quota(executable, home=home)
+        windows, error = budget._query_quota(executable, home=home, go=go)
         if windows and all(not w.get("resets_at") or w["resets_at"] > time.time() for w in windows):
             if min(w["remaining"] for w in windows) <= threshold:
                 raise RunError(f"已触及订阅保留下限 {threshold}%")
@@ -724,7 +722,7 @@ def _confirm_action(home, db, row, data):
             if not _local_owner(folder, source):
                 raise RunError("当前身份无权修改项目")
             config = json.loads(project["config"])
-            check(project, config, budget.snapshot(source, config) if kind == "budget" else None)
+            check(project, config, budget.snapshot(source, config, home=home) if kind == "budget" else None)
             if kind in CONTROLS:
                 pending = source.execute("SELECT 1 FROM decisions WHERE state='pending' LIMIT 1").fetchone()
                 if kind not in _actions(folder, source, project, pending, config.get("owner") == "llm"):
@@ -1874,7 +1872,7 @@ class _Request:
         # The model cannot choose the cwd, executable, tools or previous thread.
         cwd = _area(self.home) / self.key
         cwd.mkdir(mode=0o700, exist_ok=True)
-        if cwd.is_symlink() or cwd.stat().st_uid != os.getuid():
+        if cwd.is_symlink() or not owned(cwd):
             raise RunError("助手会话目录不可用")
         with _client(self.home, cwd, model) as client:
             conversation = model_language.conversation(self.language)

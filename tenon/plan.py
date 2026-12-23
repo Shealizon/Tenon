@@ -11,6 +11,7 @@ from collections import defaultdict
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
+from .portable import relative_path
 from .kernel_gate import evidence
 from .store import Store, write
 
@@ -73,7 +74,7 @@ def read_json(path):
 
 def workspace_path(project):
     require_text(project, "工作区")
-    if "#" in project or Path(project).is_absolute() or str(Path(project)) != project:
+    if "#" in project or not relative_path(project) or Path(project).as_posix() != project:
         raise ValueError(f"{project} 应写成工作区相对路径")
     return project
 

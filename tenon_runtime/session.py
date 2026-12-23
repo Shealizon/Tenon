@@ -20,7 +20,7 @@ from .parallel import ToolQueue, conflicts, dispatch_conflicts, proposal_interfa
 from .proof import ProofError, ProofProject, RouteBusy, VerificationLimit, inside, preview_imports, read
 from .report import save_review
 from .roles import Roles
-from .scheduling import review_errors
+from .scheduling import review_errors, unfinished_proof
 from .scope import assign, delivery, manager_context, mandate
 from .source import source_lookup
 from .state import FINISHED, LIVE, Journal, RunError, attributed, encode, home_path, now
@@ -46,8 +46,7 @@ def _interface_error(project, task, target, premises, text, first_line, check):
         (
             d
             for d in review_errors(check.get("diagnostics", ()), first_line)
-            if 0 < d.get("line", 0) < first_line
-            and not d.get("message", "").lstrip().startswith("unsolved goals")
+            if 0 < d.get("line", 0) < first_line and not unfinished_proof(d.get("message", ""))
         ),
         key=lambda d: (d["line"], d.get("column") or 1),
         default=None,
@@ -513,6 +512,7 @@ class Session:
                             details["preflight"] = probe_status(stats)
                         if checking:
                             details["check"] = True
+                            details["base"] = result["base"]
                     details.update(_result_stats(name, args, result))
                     if name in ("proof.edit", "proof.read", *BLOCK_TOOLS):
                         details["revision"] = result["revision"]

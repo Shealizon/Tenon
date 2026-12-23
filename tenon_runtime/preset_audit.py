@@ -12,7 +12,6 @@ import os
 from pathlib import Path
 import re
 import secrets
-import signal
 import stat
 import subprocess
 import sys
@@ -23,6 +22,7 @@ import zipfile
 import zlib
 
 from tenon import kernel_gate
+from tenon.portable import kill_tree, open_local
 from . import presets as shelf
 from .background import lease, preview, publish, spawn
 from .declarations import MODULE, module_imports, _masked
@@ -94,7 +94,7 @@ def _local(root):
                 raise RunError("仅允许普通源码文件")
 
             def read():
-                with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+                with os.fdopen(open_local(path, os.O_RDONLY), "rb") as f:
                     if not os.path.samestat(info, os.fstat(f.fileno())):
                         raise RunError("工程已变化，请重试")
                     return f.read(info.st_size + 1)
@@ -334,7 +334,7 @@ def _dependencies(home, spec, files, entry, *, system=False):
         root = mathlib_environment(home, spec, revision=MATHLIB_REVISION)
     except RunError:
         raise _Unavailable("本机没有对应的 Mathlib 预设") from None
-    cache = json.loads((root / "lake-manifest.json").read_text())
+    cache = json.loads((root / "lake-manifest.json").read_text(encoding="utf-8"))
     if not system and (len(pins(dep)) != len(dep["packages"]) or pins(dep) != pins(cache)):
         raise _Unavailable("依赖与系统预设不一致，未执行工程")
     paths = []
@@ -411,7 +411,7 @@ def _isolated(stage, tool, deps, args, output=None):
             raise RunError("隔离核验超时") from None
         finally:
             if proc.poll() is None:
-                os.killpg(proc.pid, signal.SIGKILL)
+                kill_tree(proc)
     text = stream.decode("utf-8", errors="replace")
     if code:
         lines = [s for s in text.splitlines() if ("error" in s or "exception" in s) and _visible(s)]
@@ -423,7 +423,7 @@ def _compile(stage, tool, deps, module, source):
     rel = Path(*module.split("."))
     path = (stage / rel).with_suffix(".lean")
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(source)
+    path.write_text(source, encoding="utf-8")
     obj = (stage / "checked" / rel).with_suffix(".olean")
     obj.parent.mkdir(parents=True, exist_ok=True)
     # Only a single fresh output directory is writable by this module.
@@ -433,7 +433,7 @@ def _compile(stage, tool, deps, module, source):
             stage,
             tool,
             [stage / "checked", *deps],
-            ["-o", str(output / "M.olean"), str(path.relative_to(stage))],
+            ["-o", str(output / "M.olean"), path.relative_to(stage).as_posix()],
             output,
         )
         for suffix in (".olean", ".olean.private", ".olean.server", ".ir", ".ir.sig"):
@@ -449,7 +449,7 @@ def _compile(stage, tool, deps, module, source):
 
 def _kernel(stage, tool, deps, modules):
     script = stage / "TenonReadOnlyAudit.lean"
-    script.write_text(_PROBE)
+    script.write_text(_PROBE, encoding="utf-8")
     out = _isolated(stage, tool, deps, ["--run", script.name, str(tool), *modules])
     rows, confirmed = {}, []
     for line in out.splitlines():

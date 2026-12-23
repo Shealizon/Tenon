@@ -17,7 +17,8 @@ import stat
 import subprocess
 from threading import Lock, RLock
 from time import monotonic
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 from tenon.hot import Server
 from .declarations import _DECL, _masked, module_imports, module_name
@@ -65,7 +66,7 @@ def _source(root, name, library, *, draft=False):
     rel = Path(name)
     if (
         rel.suffix != ".lean"
-        or str(rel) != name
+        or rel.as_posix() != name
         or rel.is_absolute()
         or any(p.startswith(".") for p in rel.parts)
         or rel.name == "lakefile.lean"
@@ -384,6 +385,12 @@ class LeanTools:
                 server.close(force=True)
                 raise
             diagnostics = [_diagnostic(lines, item) for item in raw]
+            # Search tactics such as apply? can close goals with sorryAx.
+            # Keep Lean's suggestions, but never auto-submit such a draft.
+            if not probe:
+                for d in diagnostics:
+                    if d["severity"] == "warning" and d["message"].strip() == "declaration uses `sorry`":
+                        d.update(severity="error", message="declaration uses `sorry` · 请补全策略留下的目标")
             ok = not any(d["severity"] == "error" for d in diagnostics)
             self._keep_failed = not probe and not ok
             data = dict(
@@ -441,7 +448,9 @@ class LeanTools:
             if package.is_symlink():
                 # ProofProject attaches a pinned external cache by symlink.
                 manifest = inside(root, "lake-manifest.json")
-                entries = json.loads(manifest.read_text())["packages"] if manifest.is_file() else []
+                entries = (
+                    json.loads(manifest.read_text(encoding="utf-8"))["packages"] if manifest.is_file() else []
+                )
                 if not any(
                     p.get("type") == "git"
                     and p.get("name") == "mathlib"
@@ -471,6 +480,7 @@ class LeanTools:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 text=True,
+                encoding="utf-8",
             ) as proc:
                 try:
                     while True:
@@ -539,7 +549,7 @@ class LeanTools:
                 self._remaining(start)
                 if len(files) == limit:
                     return dict(files=files, truncated=True, duration_ms=_elapsed(start))
-                files.append(str(path.relative_to(folder)))
+                files.append(path.relative_to(folder).as_posix())
             return dict(files=files, truncated=False, duration_ms=_elapsed(start))
 
     @staticmethod
@@ -606,7 +616,7 @@ class LeanTools:
                 hits = [q for q, parts in needles.items() if large or all(p in raw for p in parts)]
                 if not hits:
                     continue
-                file = str(path.relative_to(folder))
+                file = path.relative_to(folder).as_posix()
                 if view != "text":
                     # Never index an incomplete module. Large files remain
                     # searchable as literal text and readable in line windows.
@@ -700,14 +710,14 @@ class LeanTools:
                 uri = urlsplit(link.get("targetUri", link.get("uri", "")))
                 if uri.scheme != "file" or uri.netloc:
                     continue
-                path = Path(unquote(uri.path))
+                path = Path(url2pathname(uri.path))
                 if label == "mathlib":
                     package = root / ".lake" / "packages" / "mathlib"
                     if package in path.parents:
                         path = folder / path.relative_to(package)
                 if folder not in path.parents:
                     continue
-                name = str(path.relative_to(folder))
+                name = path.relative_to(folder).as_posix()
                 try:
                     path = _source(folder, name, label)
                 except (ProofError, OSError):

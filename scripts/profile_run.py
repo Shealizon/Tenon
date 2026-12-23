@@ -9,7 +9,6 @@ from collections import defaultdict
 from contextlib import closing
 import json
 import math
-import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -198,14 +197,6 @@ def rollout_usage(run, conn, home, requests):
 
 
 def analyze(run):
-    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
-    try:
-        base = run.parent.parent if run.parent.name == "runs" else home_path()
-        profile = profile_path(base)
-        if profile and (profile / "state_5.sqlite").is_file():
-            home = profile
-    except (RunError, CodexError):
-        pass
     with read_only(run / "runtime.sqlite3") as conn:
         row = conn.execute("SELECT id,state,config FROM run").fetchone()
         slots = json.loads(row["config"])["max_agents"]
@@ -224,8 +215,13 @@ def analyze(run):
         ]
         try:
             # A Codex transcript cannot account for the API portion of a mixed run.
-            usage = None if "by_model" in metrics else rollout_usage(run, conn, home, summary["calls"])
-        except sqlite3.Error:
+            base = run.parent.parent if run.parent.name == "runs" else home_path()
+            usage = (
+                None
+                if "by_model" in metrics
+                else rollout_usage(run, conn, profile_path(base), summary["calls"])
+            )
+        except (sqlite3.Error, RunError, CodexError):
             usage = None
         source = "journal" if "usage" in metrics else None
         if usage and (not usage["partial"] or usage["tokens"] >= metrics.get("usage", {}).get("tokens", 0)):

@@ -5,16 +5,17 @@ A caller must supply the actual task/workspace of the requested resource. Grants
 and pending assignments are read again on each call, never cached on an Actor.
 """
 
+import os
 from dataclasses import dataclass, field
 import hashlib
 import hmac
 import json
-import os
 from pathlib import Path
 import re
 import secrets
 from typing import Optional
 
+from tenon.portable import owned, relative_path, user_id
 from .state import RunError, encode
 from .tools import ROLES, TOOLS
 
@@ -41,9 +42,9 @@ def _scope(task, workspace):
     if workspace is not None and (
         not isinstance(workspace, str)
         or not workspace.strip()
-        or Path(workspace).is_absolute()
+        or not relative_path(workspace)
         or not Path(workspace).parts
-        or str(Path(workspace)) != workspace
+        or Path(workspace).as_posix() != workspace
         or ".." in Path(workspace).parts
         or any(c in workspace for c in "#*?\0")
     ):
@@ -109,7 +110,12 @@ class Roles:
                 return
         # For runs created before the role tables existed the creator owns
         # runtime.sqlite3. Do not let the first caller claim that privilege.
-        uid = journal.database.stat().st_uid
+        if os.name == "nt":
+            if not owned(journal.database):
+                raise RunError("本机账户与运行记录的所有者不符")
+            uid = user_id()
+        else:
+            uid = journal.database.stat().st_uid
         with journal.connect(write=True) as db:
             if self._ready(db):  # Another session may have migrated it first.
                 return
@@ -169,7 +175,7 @@ class Roles:
         with self.journal.connect() as db:
             row = db.execute("SELECT * FROM role_actors WHERE name=?", (name,)).fetchone()
             if name == "local":
-                ok = row and token is None and row["owner_uid"] == os.getuid()
+                ok = row and token is None and row["owner_uid"] == user_id()
             else:
                 ok = (
                     row
@@ -241,7 +247,7 @@ class Roles:
                              WHERE g.name=? AND a.kind=? AND g.role=?
                              AND (a.owner_uid IS NULL OR a.owner_uid=?)
                              ORDER BY g.task,g.workspace""",
-            (actor.name, actor.kind, actor.role, os.getuid()),
+            (actor.name, actor.kind, actor.role, user_id()),
         ).fetchall()
         if not rows:
             raise RunError("当前参与者未获此角色授权")

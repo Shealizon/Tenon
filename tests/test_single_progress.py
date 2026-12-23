@@ -131,3 +131,52 @@ class SingleHandoffTests(unittest.TestCase):
                 self.db.job(job, "rejected", "new scope")
                 (self.job,) = self.db.assign([self.job])
         self.assertFalse(self.db.rows("SELECT id FROM events WHERE kind='proposal'"))
+
+    def test_resumed_read_loop_is_scoped_to_the_assignment(self):
+        from tenon_runtime.flash import ProofReads
+
+        def log(job, tool, *, origin="model", outcome="success"):
+            self.db.event(
+                "tool_call", job["agent"], tool=tool, job_id=job["id"], origin=origin, outcome=outcome
+            )
+
+        log(self.job, "file.read")
+        log(self.job, "proof.edit")
+        for _ in range(20):
+            log(self.job, "lean.search")
+        log(self.job, "proof.read", origin="automatic")
+        log(self.job, "proof.edit", outcome="failed")
+        self.assertEqual(ProofReads(history=ProofReads.pending(self.db)[self.job["id"]]).count, 20)
+        sup = Supervisor(self.db)
+        sup._open()
+        with patch.object(sup.agents, "turn", return_value=dict(message="归约缺口", proof="")) as turn:
+            sup._propose(self.job)
+        self.assertNotIn("lean.search", str(turn.call_args.args[2][1]))
+        (job,) = self.db.pending()
+        self.assertIn("连续查阅 20", job["detail"])
+        self.assertEqual(job["result"]["outcome"], "stalled")
+        self.assertFalse(job["result"]["proof"])
+        self.db.job(job, "rejected", "retry")
+        (new_job,) = self.db.assign([self.job])
+        log(new_job, "proof.read")
+        self.assertEqual(set(ProofReads.pending(self.db)), {new_job["id"]})
+        self.assertEqual(ProofReads(history=ProofReads.pending(self.db)[new_job["id"]]).count, 1)
+
+    def test_standard_worker_keeps_prompt_until_warn_and_then_requires_progress(self):
+        from tenon_runtime.flash import ProofReads
+        from tenon_runtime.protocol import proof_request
+
+        reads = ProofReads(compact=False)
+        tools = [dict(name=k) for k in ("lean.search", "proof.edit", "task.propose", "proof.read")]
+        req = proof_request(dict(task={}, target={}), self.job, "", "", tools=tools)
+        for n in range(20):
+            prompt, shape = reads.prepare(req)
+            self.assertIs(shape, req[1])
+            self.assertEqual(prompt == req[0], n < 12)
+            reads.observe("file.read")
+        shape = str(reads.prepare(req)[1])
+        self.assertIn("task.propose", shape)
+        self.assertIn("proof.edit", shape)
+        self.assertNotIn("file.read", shape)
+        reads.observe("proof.edit")
+        self.assertEqual(reads.prepare(req), req)

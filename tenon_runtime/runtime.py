@@ -23,12 +23,13 @@ from tenon.kernel_gate import (
     lean_errors,
 )
 from tenon.plan import Plan
+from tenon.portable import handoff, received
 
 from . import budget
 from .acquisition import Acquisitions
 from .conditional import PremiseTimeout
 from . import connections, flash, model_language, model_view, role_models
-from .codex import Codex, CodexCancelled, CodexError, CodexTimeout, CredentialError
+from .codex import Codex, CodexCancelled, CodexError, CodexTimeout, CredentialError, worker_environment
 from .declarations import (
     StaleCandidate,
     block_file,
@@ -145,6 +146,10 @@ class BranchClosed(SessionDeferred):
     """A pending turn no longer has an open path to the project goal."""
 
 
+class ReviewTimeout(CodexTimeout):
+    """Consecutive API deadlines on a single reviewable proof turn."""
+
+
 class OutputDeferred(CodexError):
     """An API response failed local validation. No action was dispatched."""
 
@@ -193,11 +198,24 @@ class AlternativeStop(threading.Event):
         return super().is_set() or bool(self.control and self.control.is_set())
 
 
+def _suspend_total():
+    """Seconds suspended since boot. Never infer sleep from a wall-clock adjustment."""
+    try:
+        if hasattr(time, "CLOCK_UPTIME_RAW"):  # Darwin
+            return time.clock_gettime(time.CLOCK_MONOTONIC_RAW) - time.clock_gettime(time.CLOCK_UPTIME_RAW)
+        if hasattr(time, "CLOCK_BOOTTIME"):  # Linux
+            return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+    except OSError:  # Clock constants can be newer than the kernel.
+        pass
+    return None
+
+
 class Agents:
     """Each model turn borrows capacity. Idle conversations hold no slots."""
 
     RETRY_DELAYS = (1, 2, 4)
     TRANSIENT = {
+        "wake",
         "transport",
         "timeout",
         "interrupted",
@@ -256,7 +274,7 @@ class Agents:
         with self.condition:
             self.incidents.clear()
 
-    def _failure(self, name, key, exc, model=None):
+    def _failure(self, name, key, exc, model=None, *, suspended_at=None):
         category = exc.category or "unknown"
         if isinstance(exc, CodexTimeout):
             category = "timeout"
@@ -264,10 +282,20 @@ class Agents:
             category = "interrupted"
         if category not in self.GLOBAL and category not in self.TRANSIENT:
             return category
+        suspended = _suspend_total()
+        # Broken connections spanning a suspend are correlated locally. Only
+        # fresh requests can establish a shared outage after wake.
+        if (
+            category in ("transport", "timeout", "api_connection")
+            and suspended_at is not None
+            and suspended is not None
+            and suspended - suspended_at >= 1
+        ):
+            return "wake"
         with self.condition:
             # Other admitted calls can still finish, including their handoff.
             # Repeated failures across distinct tasks suggest a shared outage.
-            now = time.monotonic()
+            now = time.monotonic() + (suspended or 0)
             first, when = self.incidents.get(category, (key, now))
             shared = category in self.TRANSIENT and first != key and now - when <= 30
             if not self.outage and (category in self.GLOBAL or shared):
@@ -490,10 +518,11 @@ class Agents:
             self.proof_session(name),
             self._admit(name, "diagnose", request, "doctor", False, goal, 0) as lease,
         ):
+            suspended_at = _suspend_total()
             try:
                 answer = self._turn(name, "diagnose", request, lease)
             except CodexError as exc:
-                self._failure(name, name, exc, lease[2])
+                self._failure(name, name, exc, lease[2], suspended_at=suspended_at)
                 self._check_admission(False)
                 raise
             self._success()
@@ -555,6 +584,7 @@ class Agents:
         reuse=None,
         alternative=None,
         members=(),
+        review_timeouts=False,
     ):
         """A new Prover may supply (job, related goals[, preferred goals]) for admission."""
         if not isinstance(name, str) or not isinstance(task, str) or not task:
@@ -578,6 +608,7 @@ class Agents:
             rebuilt = False
             correction = self.format_guidance.pop(key, "")
             repair = ""
+            timeouts = 0
             for attempt in range(len(self.RETRY_DELAYS) + 1):
                 if refresh and ((attempt and repair != "correct") or name in self.compacted):
                     request = refresh()
@@ -600,6 +631,7 @@ class Agents:
                         members=members,
                     ) as lease,
                 ):
+                    suspended_at = _suspend_total()
                     try:
                         answer = self._turn(
                             name,
@@ -620,8 +652,11 @@ class Agents:
                         if chat or (alternative and not isinstance(exc, CredentialError)):
                             raise
                         self._check_admission(chat)
-                        category = self._failure(name, key, exc, lease[2])
+                        category = self._failure(name, key, exc, lease[2], suspended_at=suspended_at)
                         self._check_admission(chat)
+                        timeouts = timeouts + 1 if category == "timeout" else 0
+                        if review_timeouts and timeouts >= 2 and connections.is_api(lease[2]):
+                            raise ReviewTimeout("模型连续两次请求超时，请复核任务粒度与证明路线。") from exc
                         missing = category == "thread_missing" and not rebuilt
                         invalid = category == "invalid_output" and connections.is_api(lease[2])
                         fix = getattr(exc, "correction", "") if invalid else ""
@@ -652,6 +687,8 @@ class Agents:
                             self.db.reset_task(key)
                             rebuilt = True
                         delay = 0 if missing or fix else self.RETRY_DELAYS[attempt]
+                        if category == "wake":
+                            delay = max(delay, 3)
                         self.db.event(
                             "model_retry",
                             name,
@@ -925,6 +962,7 @@ class Supervisor:
         self.lean_slots = self.config.get("lean_slots", 0)
         self.queue = ToolQueue(lean_slots=self.lean_slots)
         self._preflighted = {}
+        self._pending_reads = {}
         self.failures = {}
         self.layered = self.config.get("management") == "layered"
         self.fixed = set(self.config.get("fixed", []))
@@ -956,6 +994,7 @@ class Supervisor:
         self.next_backup = time.monotonic() + 300
 
     def _open(self):
+        self._pending_reads = flash.ProofReads.pending(self.db)
         self.project = ProofProject.open(
             self.db.project,
             timeout=self.config["lean_timeout"],
@@ -1500,7 +1539,7 @@ class Supervisor:
 
     def _propose(self, job):
         previous = self.db.rows(
-            """SELECT id,state,agent,workspace,result,detail FROM jobs
+            """SELECT id,state,agent,workspace,instruction,result,detail FROM jobs
                                    WHERE goal=? AND state IN ('rejected','superseded','invalidated')
                                    ORDER BY id DESC LIMIT 1""",
             (job["goal"],),
@@ -1538,7 +1577,7 @@ class Supervisor:
             compact = flash.selected(self.db.home, model)
             native = not connections.is_api(model)
             local_edits = compact or native
-            reads = flash.ProofReads() if compact else None
+            reads = flash.ProofReads(compact=compact, history=self._pending_reads.pop(job["id"], ()))
             draft = session.call("proof.read")
             rejected = past if previous and previous[0]["state"] == "rejected" else {}
             changed = rejected.get("base") and rejected["base"] != draft["base"]
@@ -1546,6 +1585,21 @@ class Supervisor:
             # Keep the candidate body and any explicit conflict resolution.
             if changed and rejected.get("outcome") in ("handoff", "stalled", "interface", "premise_timeout"):
                 diagnostic, note = "", {}
+            # The writer may immediately reassign a rejected candidate without
+            # a planning turn. Keep failed checks from that same instruction.
+            if (
+                compact
+                and rejected.get("proof")
+                and rejected.get("base") == draft["base"]
+                and previous[0]["instruction"] == job["instruction"]
+                and (rejected.get("revision") or 0) >= 12
+            ):
+                reads.trials += self.db.rows(
+                    """SELECT count(*) AS n FROM events WHERE agent=? AND kind='tool_call'
+                       AND json_extract(data,'$.job_id')=? AND json_extract(data,'$.tool')='proof.edit'
+                       AND json_extract(data,'$.ok')=0 AND coalesce(json_extract(data,'$.base'),?)=?""",
+                    (job["agent"], previous[0]["id"], draft["base"], draft["base"]),
+                )[0]["n"]
             if note:
                 context["prior_progress"] = note
             note = {}
@@ -1715,7 +1769,7 @@ class Supervisor:
                     native=native,
                     draft=draft if local_edits else None,
                 )
-                return reads.prepare(request, snapshot=not continuation) if reads else request
+                return reads.prepare(request, snapshot=not continuation)
 
             while not saved:
                 self.control.checkpoint()
@@ -1741,6 +1795,14 @@ class Supervisor:
                             candidate, message = option["proof"], option["message"]
                             proposed_by = option["proposed_by"]
                             break
+                if progress and not trial and context.get("manager"):
+                    shared = len(context["manager"].get("parents", ())) > 1
+                    reason = reads.review(draft, shared)
+                    if reason:
+                        message = f"{reason}。保留第 {draft['revision']} 版草稿，请复核证明路线。"
+                        session.call("task.propose", message=message)
+                        candidate, outcome = "", "stalled"
+                        break
                 if trial:
                     if spent >= DIRECT_TRIAL_TURNS:
                         message = f"整题直证达到 {spent} 次请求，保留草稿，请按已查明的缺口分解。"
@@ -1756,31 +1818,43 @@ class Supervisor:
                 if result is not None and not tried_rival:
                     rival = self._explore(job, context, draft, progress)
                     tried_rival = rival is not None
-                response = self.agents.turn(
-                    job["agent"],
-                    job["goal"],
-                    request,
-                    proving=True,
-                    priority=priority,
-                    refresh=prompt,
-                    reuse=reuse,
-                )
+                try:
+                    response = self.agents.turn(
+                        job["agent"],
+                        job["goal"],
+                        request,
+                        proving=True,
+                        priority=priority,
+                        refresh=prompt,
+                        reuse=reuse,
+                        review_timeouts=bool(progress and not negative),
+                    )
+                except ReviewTimeout as exc:
+                    self.control.checkpoint()
+                    outcome, message, candidate = "stalled", str(exc), ""
+                    session.call("task.propose", message=message)
+                    break
                 reuse = None
                 message = message_of(response)
                 note = self._feedback(job["agent"], job["goal"], response, job=job["id"]) or note
                 action = response["proof"]
                 if isinstance(action, str):
                     candidate = flash.align_tactics(action) if compact else action
+                    if not candidate.strip() and reads.count >= reads.limit:
+                        outcome, message = "stalled", reads.handoff(message)
                     parts = draft["parts"]
                     break
                 kind = action["kind"]
-                if reads:
+                if reads.is_read(kind):
                     reads.observe(kind)
                 args = {k: v for k, v in action.items() if k != "kind"}
                 if compact and isinstance(args.get("proof"), str):
                     args["proof"] = flash.align_tactics(args["proof"])
                 try:
                     if kind == "task.propose" and (context.get("manager") or negative):
+                        if reads.count >= reads.limit:
+                            outcome = "stalled"
+                            args["message"] = reads.handoff(args["message"])
                         session._model_call(kind, **args)
                         candidate, message = "", args["message"]
                         break
@@ -1837,16 +1911,18 @@ class Supervisor:
                                 args["base"] = draft["base"]
                             draft = session._model_call("proof.edit", revision=draft["revision"], **args)
                             check = draft.get("check")
+                        stats = check or {}
+                        reads.observe(kind, draft["base"], stats.get("ok"), stats.get("input_hash"))
                     else:
                         if kind == "lean.goals" and args["line"] == args["column"] == 0:
                             args = {}
                         value = (
-                            reads.lookup(session._model_call, args)
-                            if reads and kind == "lean.search"
+                            reads.lookup(session, args)
+                            if compact and kind == "lean.search"
                             else session._model_call(kind, **args)
                         )
                         if kind != "lean.check":
-                            if kind == "lean.search" and not reads:
+                            if kind == "lean.search" and not compact:
                                 value = model_view.search_view(value)
                             if kind == "lean.diagnostics" and isinstance(value.get("result"), dict):
                                 value = dict(
@@ -1916,6 +1992,9 @@ class Supervisor:
         if backup and not candidate.strip():
             candidate, message, proposed_by = backup["proof"], backup["message"], backup["proposed_by"]
             backup = None
+        handoff = {} if candidate.strip() else {"outcome": outcome}
+        if handoff and reads.count >= reads.limit:
+            handoff["read_streak"] = reads.count
         with attributed(
             actor=job["agent"],
             actor_type="llm",
@@ -1941,8 +2020,9 @@ class Supervisor:
                     **({"alternative": backup} if backup else {}),
                     **({"proposed_by": proposed_by} if proposed_by else {}),
                     **({"progress": note} if note else {}),
-                    **({"outcome": outcome} if not candidate.strip() else {}),
+                    **handoff,
                 ),
+                **handoff,
                 **({"proposed_by": proposed_by} if proposed_by else {}),
                 **({"try_submit": True} if try_submit else {}),
             )
@@ -2840,8 +2920,13 @@ class Supervisor:
             or plan.validation != "lean"
         ):
             return {}
+        # A resumed worker's lookup budget belongs to its own task, not a new batch.
         eligible = [
-            j for j in waiting if j["goal"] not in self.individual and compatible(j, self.project.targets)
+            j
+            for j in waiting
+            if j["goal"] not in self.individual
+            and j.get("id") not in self._pending_reads
+            and compatible(j, self.project.targets)
         ]
         if len(eligible) < 2:
             return {}
@@ -3397,8 +3482,10 @@ class Supervisor:
                 bundles = self._proof_groups([j for j in waiting if j["goal"] not in early], plan)
                 tasks = {j["goal"]: j for j in waiting}
                 tasks.update({t["id"]: t for t in available})
+                window_wait = False
                 for key in sorted(tasks, key=lambda k: (k in early, priorities.get(k, 3))):
                     if len(set(running.values())) >= window:
+                        window_wait = window < max_window
                         break
                     if key in running:
                         continue
@@ -3472,10 +3559,16 @@ class Supervisor:
                 while not self.capacity_changed.is_set():
                     if wait(active, timeout=0.5, return_when=FIRST_COMPLETED).done:
                         break
-                    if capacity_wait:
+                    if window_wait or capacity_wait:
                         current = self.queue.lean_snapshot()
+                        capacity = min(max_window, self.policy.admission(current) + self.papers.waiting)
+                        # Memory pressure can lift while long Provers are still
+                        # running. Refill ordinary work without waiting for one to exit.
+                        if window_wait and capacity > window:
+                            break
                         if (
-                            len(set(running.values())) < self.policy.admission(current) + self.papers.waiting
+                            capacity_wait
+                            and len(set(running.values())) < capacity
                             and self._spare_capacity(current)[0]
                         ):
                             break
@@ -4172,6 +4265,7 @@ class Supervisor:
         # An unsaved probe must not overwrite the last checked proof draft.
         last = self.db.rows(
             """SELECT json_extract(result,'$.base') AS base,
+            json_extract(result,'$.outcome') AS outcome,
             json_extract(result,'$.incident') AS incident FROM jobs
             WHERE goal=? AND state='rejected' ORDER BY id DESC LIMIT 1""",
             (goal,),
@@ -4201,6 +4295,14 @@ class Supervisor:
             if hashlib.sha256(text.encode()).hexdigest() != check["input_hash"]:
                 return info
             info.update({k: check[k] for k in ("input_hash", "error_region") if k in check})
+            if (
+                last
+                and last[0]["base"] == base
+                and last[0]["outcome"] == "stalled"
+                and session.actor.name == "manager:" + goal
+                and check.get("ok") is False
+            ):
+                info["draft_review"] = model_view.draft_review(draft, check)
         if check.get("interface_error"):
             return {**info, **current(check["interface_error"])}
         first = min(
@@ -4643,6 +4745,15 @@ class Supervisor:
         with self.queue.commit():
             self.control.checkpoint(boundary=True)
             plan = self.project.load_plan()
+            repaired = self.project.repair_interfaces(fixed=self.fixed | set(self.given))
+            for key, changes in repaired.items():
+                self.db.event(
+                    "interface_repaired",
+                    "system:verifier",
+                    goal=key,
+                    changes=changes,
+                    detail="已修正未发布的模块路径或记号作用域，等待重新核验",
+                )
             if not any(g.get("blocked") for g in plan.goals.values()):
                 return
             for key, parent in self.project.reconnect_refutations().items():
@@ -4666,7 +4777,9 @@ class Supervisor:
                         detail="恢复未完成的否定检验。可用 route 拆分辅助项，否定声明固定，"
                         "本层 decl、header 留空。" + (rows[0]["detail"] or "")[:1800],
                     )
-            changes = checkpoint_recovery(self.db, self.project, self.project.load_plan(), self.fixed)
+            changes = checkpoint_recovery(
+                self.db, self.project, self.project.load_plan(), self.fixed, repaired=repaired
+            )
             self._reopen(changes, "checkpoint")
 
     def _retry_changed(self, running):
@@ -4988,21 +5101,24 @@ class Supervisor:
             if issues and not issues[-1].get("reopened") and all(i["source"] == key for i in issues):
                 own_failure[key] = issues[-1]
                 rows = self.db.rows(
-                    """SELECT json_extract(result,'$.progress') AS note,
+                    """SELECT instruction,json_extract(result,'$.read_streak') AS reads,
+                                       json_extract(result,'$.progress') AS note,
                                        json_extract(result,'$.base') AS base FROM jobs
                                        WHERE goal=? AND state='rejected' ORDER BY id DESC LIMIT 1""",
                     (key,),
                 )
-                if (
-                    rows
-                    and rows[0]["note"]
-                    and (
-                        not rows[0]["base"]
-                        or key in self.project.targets
-                        and rows[0]["base"] == self.project.base(key)
-                    )
-                ):
-                    context["prior_progress"] = json.loads(rows[0]["note"])
+                if rows and (rows[0]["note"] or rows[0]["reads"]):
+                    job = rows[0]
+                    if job["base"] and (
+                        key not in self.project.targets or job["base"] != self.project.base(key)
+                    ):
+                        continue
+                    if job["note"]:
+                        context["prior_progress"] = json.loads(job["note"])
+                    if job["reads"]:
+                        context["lookup_handoff"] = model_view.lookup_handoff(
+                            job, context["manager"].get("reusable", ()), issues[-1]["detail"]
+                        )
         proposals = [
             json.loads(r["data"])
             for r in self.db.rows(
@@ -5505,6 +5621,8 @@ def _check_plan_task(db, config, key):
 
 def launch(db, extra_turns=0, *, fresh=False, fresh_task=None, plan_task=None, recheck=False):
     """Handoff the single-writer lock and return without owning the child."""
+    from .session_keys import worker_input
+
     with connections.route_guard(db.home), db.lock() as fd:
         info = db.info()
         config = info["config"]
@@ -5531,31 +5649,46 @@ def launch(db, extra_turns=0, *, fresh=False, fresh_task=None, plan_task=None, r
         db.start(
             extra_turns=extra_turns, fresh=fresh, fresh_task=fresh_task, plan_task=plan_task, recheck=recheck
         )
-        inherited = {"CODEX_HOME", "TENON_BACKGROUND_CACHE", "TENON_PRACTICE"}
+        inherited = {"TENON_BACKGROUND_CACHE", "TENON_PRACTICE"}
         env = {
             k: v
-            for k, v in os.environ.items()
-            if (not k.startswith(("CODEX_", "TENON_")) or k in inherited)
+            for k, v in worker_environment().items()
+            if (not k.upper().startswith("TENON_") or k in inherited)
             and k not in ("LEAN_PATH", "LEAN_SRC_PATH", "PYTHONPATH")
         }
         # The desktop interpreter omits the working directory from sys.path.
         # Pass only this core, never a path supplied by the project.
         if env.get("PYTHONSAFEPATH"):
             env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
-        command = [sys.executable, "-B", "-m", "tenon_runtime.runtime", str(db.path), str(fd)]
-        if db.home != db.path.parent.parent:
-            command.append(str(db.home))
         try:
-            with (db.path / "supervisor.log").open("ab") as log:
+            with (
+                (db.path / "supervisor.log").open("ab") as log,
+                handoff(fd) as (child_fd, options),
+                worker_input(None if recheck else db.home) as source,
+            ):
+                command = [
+                    sys.executable,
+                    "-B",
+                    "-X",
+                    "utf8",
+                    "-m",
+                    "tenon_runtime.runtime",
+                    str(db.path),
+                    str(child_fd),
+                ]
+                if db.home != db.path.parent.parent:
+                    command.append(str(db.home))
                 return subprocess.Popen(
                     command,
                     cwd=Path(__file__).resolve().parents[1],
                     env=env,
-                    stdin=subprocess.DEVNULL,
+                    stdin=source,
+                    creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    | getattr(subprocess, "DETACHED_PROCESS", 0),
                     stdout=log,
                     stderr=log,
-                    pass_fds=(fd,),
                     start_new_session=True,
+                    **options,
                 )
         except OSError as exc:
             db.state("failed", str(exc))
@@ -5608,4 +5741,7 @@ def supervise(path, fd, home=None):
 
 
 if __name__ == "__main__":
-    supervise(Path(sys.argv[1]), int(sys.argv[2]), Path(sys.argv[3]) if len(sys.argv) > 3 else None)
+    from .session_keys import receive
+
+    receive(sys.stdin.buffer)
+    supervise(Path(sys.argv[1]), received(int(sys.argv[2])), Path(sys.argv[3]) if len(sys.argv) > 3 else None)

@@ -250,6 +250,97 @@ class SchedulingJournalTests(unittest.TestCase):
         self.assertEqual(self.reopen()._hint("problem")["scheduling"], ADVICE)
         self.assertEqual(len(self.db.pending()), 1)
 
+    def test_resumed_failed_cycles_send_only_the_matched_draft_to_the_manager(self):
+        from tenon_runtime.lean import LeanTools
+
+        (job,) = self.db.assign([self.assignment])
+        for n in range(3):
+            for _ in range(5):
+                self.db.event(
+                    "tool_call",
+                    job["agent"],
+                    job_id=job["id"],
+                    tool="proof.read",
+                    outcome="success",
+                    origin="model",
+                )
+            if n < 2:
+                self.db.event(
+                    "tool_call",
+                    job["agent"],
+                    job_id=job["id"],
+                    tool="proof.edit",
+                    outcome="success",
+                    origin="model",
+                    ok=False,
+                    input_hash=str(n),
+                )
+        sup = self.reopen()
+        error = dict(severity="error", line=9, column=1, message="unsolved goals\n⊢ False")
+        action = dict(kind="proof.edit", check=True, proof="exact false")
+        with (
+            patch("tenon_runtime.flash.selected", return_value=True),
+            patch.object(LeanTools, "check", return_value=dict(ok=False, diagnostics=[error])),
+            patch.object(sup.agents, "turn", side_effect=[dict(message="try", proof=action)]) as turn,
+        ):
+            sup._propose(job)
+        self.assertEqual(turn.call_count, 1)
+        (delivered,) = self.db.pending()
+        self.assertEqual(delivered["result"]["outcome"], "stalled")
+        self.assertIn("连续 3 轮", delivered["detail"])
+        sup._conditional(delivered, ["child"])
+        sup = self.reopen()
+        report = sup.project.next(early=True)
+        ready = [t for t in report["ready"] if t["id"] == "problem"]
+        with patch.object(sup.agents, "turn", side_effect=InterruptedError) as turn:
+            with self.assertRaises(InterruptedError):
+                sup._direct(report, ready, "problem")
+        text = turn.call_args.args[2][0]
+        manager = json.loads(text.splitlines()[-1])["contexts"]["problem"]["manager"]
+        review = manager["issues"][-1]["incident"]["draft_review"]
+        self.assertEqual(review["excerpt"], "exact false")
+        self.assertFalse(review["verified"])
+        self.assertEqual(review["errors"][0]["message"], error["message"])
+        self.assertFalse(self.db.conditions())
+        self.assertFalse(self.db.rows("SELECT id FROM events WHERE kind='accepted'"))
+
+    def test_lookup_handoff_preserves_visible_candidates_and_leaves_proof_unverified(self):
+        (job,) = self.db.assign([dict(self.assignment, instruction="查阅 Main.seed 与 Main.private")])
+        for _ in range(5):
+            self.db.event(
+                "tool_call",
+                job["agent"],
+                tool="file.read",
+                job_id=job["id"],
+                origin="model",
+                outcome="success",
+            )
+        sup = self.reopen()
+        action = dict(kind="task.propose", message="缺少转换引理")
+        with (
+            patch("tenon_runtime.flash.selected", return_value=True),
+            patch.object(sup.agents, "turn", return_value=dict(message="review", proof=action)) as turn,
+        ):
+            sup._propose(job)
+        self.assertNotIn("lean.search", str(turn.call_args.args[2][1]))
+        (delivered,) = self.db.pending()
+        self.assertEqual(delivered["result"]["read_streak"], 5)
+        self.assertIn("缺少转换引理", delivered["detail"])
+        sup._conditional(delivered, ["child"])
+        sup = self.reopen()
+        report = sup.project.next(early=True)
+        ready = [t for t in report["ready"] if t["id"] == "problem"]
+        with patch.object(sup.agents, "turn", side_effect=InterruptedError) as turn:
+            with self.assertRaises(InterruptedError):
+                sup._direct(report, ready, "problem")
+        text = turn.call_args.args[2][0]
+        view = json.loads(text.splitlines()[-1])["contexts"]["problem"]["lookup_handoff"]
+        self.assertEqual(view["reads"], 5)
+        self.assertEqual([c["id"] for c in view["candidates"]], ["child"])
+        self.assertNotEqual(view["candidates"][0]["state"], "done")
+        self.assertFalse(self.db.conditions())
+        self.assertFalse(self.db.rows("SELECT id FROM events WHERE kind='accepted'"))
+
     def test_handoff_feedback_reaches_manager_and_next_prover_without_verifying(self):
         (job,) = self.db.assign([self.assignment])
         replies = [

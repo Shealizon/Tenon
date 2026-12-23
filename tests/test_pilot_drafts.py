@@ -20,7 +20,7 @@ class DraftTests(unittest.TestCase):
         """Keep the same descriptor and immutable request across the simulated handoff."""
         self.work = []
 
-        def hold(entry, payload, *, pass_fds):
+        def hold(entry, payload, *, pass_fds, key_home=None):
             (fd,) = pass_fds
             self.assertEqual(fd, payload["fd"])
             request = json.loads(json.dumps(payload))

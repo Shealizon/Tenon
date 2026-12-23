@@ -5,12 +5,11 @@ once into the run's normal private staging directory. It carries no plan,
 proof, verification record or shared mutable build tree.
 """
 
-import fcntl
 from hashlib import sha256
 import json
 import os
+import platform
 from pathlib import Path
-import resource
 import shutil
 import stat
 import subprocess
@@ -19,6 +18,7 @@ import tempfile
 import threading
 from time import monotonic, sleep
 
+from tenon.portable import directory_fd, file_lock, private
 from .proof import (
     ProofError,
     ProofProject,
@@ -45,7 +45,7 @@ def _slot(home):
 def _signature(folder):
     # Both the source and the copy must match the configuration that passed
     # import. Bump the layout version if the checkout policy changes.
-    items = ["1", sys.platform, os.uname().machine, DEFAULT_TOOLCHAIN, MATHLIB_REVISION]
+    items = ["1", sys.platform, platform.machine(), DEFAULT_TOOLCHAIN, MATHLIB_REVISION]
     for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
         items.append(sha256(inside(folder, name).read_bytes()).hexdigest())
     return sha256(encode(items).encode()).hexdigest()
@@ -70,10 +70,10 @@ def _source_link(folder, path):
         or os.path.isabs(link)
         or any(p.startswith(".") for p in [*parts, *rel.parts])
         or not target.is_file()
-        or not git(package, "ls-files", "-s", "--", str(Path(*parts))).startswith("120000 ")
+        or not git(package, "ls-files", "-s", "--", Path(*parts).as_posix()).startswith("120000 ")
     ):
         raise ValueError("external Mathlib link")
-    git(package, "ls-files", "--error-unmatch", "--", str(rel))
+    git(package, "ls-files", "--error-unmatch", "--", rel.as_posix())
     return os.fsencode(link)
 
 
@@ -112,8 +112,7 @@ def _private(slot):
     meta = slot.lstat()
     return (
         stat.S_ISDIR(meta.st_mode)
-        and meta.st_uid == os.getuid()
-        and not meta.st_mode & 0o077
+        and private(slot, meta)
         and {p.name for p in slot.iterdir()} == {"main", "receipt.json"}
     )
 
@@ -146,6 +145,12 @@ def _probe(project, *, offline=False):
 
 
 def _cpu_ms():
+    if os.name == "nt":
+        from time import process_time
+
+        return round(1000 * process_time())
+    import resource
+
     # Process-wide deltas (including completed Lake/Git children). These are
     # approximate when the monitor is also handling other requests.
     return round(
@@ -237,12 +242,7 @@ def _cleanup(parent):
     # private stages with our own marker, never arbitrary sibling folders.
     for folder in parent.glob(".standby-*"):
         info = folder.lstat()
-        if (
-            stat.S_ISDIR(info.st_mode)
-            and info.st_uid == os.getuid()
-            and not info.st_mode & 0o077
-            and (folder / ".tenon-standby").is_file()
-        ):
+        if stat.S_ISDIR(info.st_mode) and private(folder, info) and (folder / ".tenon-standby").is_file():
             shutil.rmtree(folder)
 
 
@@ -255,13 +255,13 @@ def warm(home, *, progress=None, background=False):
         return dict(state="missing")
     slot = _slot(home)
     try:
-        fd = os.open(slot.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fd = directory_fd(slot.parent)
     except OSError:
         return dict(state="error")
     locked = False
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            file_lock(fd, blocking=False)
             locked = True
         except BlockingIOError:
             return dict(state="busy")
@@ -338,7 +338,7 @@ def warm(home, *, progress=None, background=False):
 def _background(home):
     # Set priority in a separate process, not on the server that dispatches
     # real work. macOS taskpolicy also lowers disk scheduling priority.
-    cmd = [sys.executable, "-B", "-m", "tenon_runtime.mathlib_warm", str(home)]
+    cmd = [sys.executable, "-B", "-X", "utf8", "-m", "tenon_runtime.mathlib_warm", str(home)]
     if sys.platform == "darwin" and Path("/usr/bin/taskpolicy").exists():
         cmd[:0] = ["/usr/bin/taskpolicy", "-b"]
     result = dict(state="error")
@@ -362,6 +362,7 @@ def _background(home):
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
         ) as proc:
             for line in proc.stdout:
                 item = json.loads(line)
@@ -394,7 +395,8 @@ def prewarm(home):
 
 
 if __name__ == "__main__":
-    os.nice(10)
+    if hasattr(os, "nice"):
+        os.nice(10)
 
     def report(stage, **info):
         print(encode(dict(state="preparing", stage=stage, **info)), flush=True)

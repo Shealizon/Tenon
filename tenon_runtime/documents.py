@@ -79,9 +79,15 @@ def _pages(payload):
     try:
         with tempfile.TemporaryDirectory(prefix="tenon-pdf-") as folder:
             env = dict(HOME=folder, TMPDIR=folder, PATH="/usr/bin:/bin", LC_ALL="C")
+            if sys.platform == "win32":
+                from tenon._win32 import document_command
+
+                args = document_command(command, env, folder, 18, 11)
+            else:
+                args = [sys.executable, "-I", "-c", _GUARD, *command]
             with tempfile.TemporaryFile(dir=folder) as out, tempfile.TemporaryFile(dir=folder) as err:
                 proc = subprocess.run(
-                    [sys.executable, "-I", "-c", _GUARD, *command],
+                    args,
                     cwd=folder,
                     env=env,
                     input=payload,

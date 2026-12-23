@@ -15,7 +15,7 @@ from .state import LIVE
 def budget_snapshot(db):
     with db.connect() as conn:
         conn.execute("BEGIN")
-        return budget.snapshot(conn)
+        return budget.snapshot(conn, home=getattr(db, "home", None))
 
 
 def budget_lines(data):
@@ -23,6 +23,8 @@ def budget_lines(data):
         return "未设上限" if data[key] is None else f"{data[key]:,}"
 
     def period(window):
+        if window["name"] == "monthly":
+            return "月度"
         minutes = window.get("minutes")
         if not minutes:
             return {"primary": "主窗口", "secondary": "次窗口"}.get(window["name"], window["name"])
@@ -44,7 +46,7 @@ def budget_lines(data):
     lines = [
         f"Token 总量　{consumed} / {cap('max_tokens')}",
         f"响应轮数　{data['responses']:,} / {cap('max_responses')}（成功返回）",
-        f"订阅剩余　{windows or '未知'} · {minimum}",
+        *([f"订阅剩余　{windows or '未知'} · {minimum}"] if data.get("quota_provider", "codex") else []),
         f"自动请求　{data['turns']:,} / {cap('max_turns')}（含重试）",
     ]
     if data.get("has_api"):

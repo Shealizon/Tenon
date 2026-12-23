@@ -15,6 +15,8 @@ import time
 from urllib.parse import urlsplit
 import uuid
 
+from tenon.portable import open_local, private
+
 from . import connections, credentials, flash
 from .codex import (
     CodexCancelled,
@@ -29,6 +31,7 @@ from .codex import (
     _mismatch,
 )
 from .state import RunError
+from .tools import TOOLS
 
 
 _LIMIT = 8 * 1024 * 1024
@@ -248,7 +251,10 @@ def _example(shape):
             return "lean.types"
         raise ValueError()
     if shape.get("type") == "object":
-        return {k: _example(shape["properties"][k]) for k in shape.get("required", ())}
+        return {
+            k: "简述当前步骤" if k == "message" else _example(shape["properties"][k])
+            for k in shape.get("required", ())
+        }
     return {"string": "", "integer": 0, "boolean": False, "array": [], "null": None}[shape["type"]]
 
 
@@ -261,6 +267,7 @@ def _format_error(code, path, shape, required=()):
         "json/syntax": "使用双引号，正确转义换行、引号和反斜线，键名不得重复。",
         "json/truncated": "输出被截断。缩短回复，仅完成一个最小步骤。",
         "schema/missing": "补齐该字段和其他所有必填字段。",
+        "schema/blank": "用一句非空短句说明当前动作或缺口。",
         "schema/extra": "删除该对象内所有未声明字段，严格匹配同一个分支。",
         "schema/type": "请按声明类型填写该字段。",
         "schema/enum": "请严格选用该字段已列出的枚举项。",
@@ -275,6 +282,9 @@ def _format_error(code, path, shape, required=()):
         problem.correction += "所在对象必填 " + "、".join(required)[:180] + "。"
     elif code == "schema/extra":
         problem.correction += "该对象只允许 " + "、".join(shape.get("properties", {}))[:180] + "。"
+    if path.endswith(".message"):
+        # A sample empty string would be an invalid repair for a required explanation.
+        return problem
     # Goal IDs, approvals and routing choices are never emitted as suggested values.
     if "enum" in shape and path.rsplit(".", 1)[-1] in {
         "library",
@@ -296,6 +306,19 @@ def _format_error(code, path, shape, required=()):
     return problem
 
 
+def _worker_message(value):
+    """Only supply a label for an already validated lookup or draft edit."""
+    action = value.get("proof", value.get("action"))
+    kind = action.get("kind") if isinstance(action, dict) else None
+    if kind == "task.propose" and not (action.get("message") or "").strip():
+        raise _format_error("schema/blank", "$.proof.message", {})
+    if not value["message"].strip():
+        tool = TOOLS.get(kind) if isinstance(kind, str) else None
+        if not tool or (tool.writes and kind != "proof.edit"):
+            raise _format_error("schema/blank", "$.message", {})
+        value["message"] = tool.name
+
+
 def _result(raw, schema, key=""):
     try:
         value = json.loads(raw, object_pairs_hook=_unique)
@@ -305,13 +328,25 @@ def _result(raw, schema, key=""):
             raise CodexError("API 响应包含凭据", "invalid_output")
         issue = _mismatch(value, schema) if isinstance(value, dict) else ("type", "$", schema)
         if issue is None:
+            # Pilot tool calls intentionally allow a blank message.
+            if "progress" in schema.get("properties", {}) and isinstance(value.get("message"), str):
+                _worker_message(value)
             return value
     except (ValueError, RecursionError) as exc:
         error = _format_error("json/syntax", "$", schema)
         error.syntax_reason = flash.syntax_reason(raw, exc)
         raise error from None
     code, *fields = issue
-    raise _format_error("schema/" + code, *fields)
+    error = _format_error("schema/" + code, *fields)
+    if code == "enum" and fields[0] == "$.proof.kind":
+        # A read limit can narrow the menu since the last valid reply.
+        choices = schema["properties"]["proof"].get("anyOf", ())
+        names = dict.fromkeys(
+            name for v in choices for name in v.get("properties", {}).get("kind", {}).get("enum", ())
+        )
+        if names:
+            error.correction += "当前 proof.kind 只允许 " + "、".join(names)[:180] + "。"
+    raise error
 
 
 def _sources(message, callback):
@@ -477,14 +512,13 @@ def _read(cwd, scope, thread):
     try:
         if not isinstance(thread, str) or not _THREAD.fullmatch(thread):
             raise ValueError()
-        fd = os.open(cwd / (thread + ".json"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = open_local(cwd / (thread + ".json"), os.O_RDONLY)
         with os.fdopen(fd, "rb") as file:
             info = os.fstat(file.fileno())
             if (
                 not stat.S_ISREG(info.st_mode)
                 or info.st_nlink != 1
-                or info.st_mode & 0o077
-                or info.st_uid != os.getuid()
+                or not private(fd, info)
                 or info.st_size > _LIMIT
             ):
                 raise ValueError()
@@ -537,10 +571,13 @@ def _store(cwd, thread, state):
     try:
         with tempfile.NamedTemporaryFile(dir=cwd, delete=False) as tmp:
             try:
+                if not private(tmp.fileno()):
+                    raise OSError("private storage required")
                 tmp.write(_encode(state).encode())
                 tmp.close()
                 os.replace(tmp.name, cwd / (thread + ".json"))
             except BaseException:
+                tmp.close()
                 os.unlink(tmp.name)
                 raise
     except OSError:
@@ -628,14 +665,6 @@ class ApiClient:
             state = _read(self.cwd, scope, thread)
         if config.get("provider") == "opencode-go":
             config = dict(config, _go_session=thread)
-        try:
-            key = connections.secret(self.home, config)
-        except RunError as exc:
-            if self.on_event:
-                self.on_event(
-                    "request_rejected", dict(thread_id=thread, category="authentication", local=True)
-                )
-            raise CredentialError(str(exc)) from None
 
         def persist():
             if not search:
@@ -734,6 +763,14 @@ class ApiClient:
                 dict(type="image_url", image_url={"url": url}) for url in images
             ]
         messages.append(dict(role="user", content=content))
+        try:
+            key = connections.secret(self.home, config)
+        except RunError as exc:
+            if self.on_event:
+                self.on_event(
+                    "request_rejected", dict(thread_id=thread, category="authentication", local=True)
+                )
+            raise CredentialError(str(exc)) from None
         if isinstance(key, str) and len(key) >= 8 and key in _encode(messages):
             raise CodexError("请移除消息中的凭据", "invalid_request")
         if thread_id is None:

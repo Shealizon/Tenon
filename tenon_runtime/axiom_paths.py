@@ -154,7 +154,7 @@ def _read(root, evidence, targets):
             local = _rebuild(stage, tool, deps, root, files, targets)
         (stage / "goals.json").write_text(json.dumps([(m, [n, axs]) for m, n, axs in targets]))
         probe = stage / "TenonAxiomPaths.lean"
-        probe.write_text(_PROBE)
+        probe.write_text(_PROBE, encoding="utf-8")
         output = sandbox._isolated(stage, tool, [*deps, local], ["--run", probe.name, str(tool)])
     lines = output.splitlines()
     if len(lines) != len(targets):

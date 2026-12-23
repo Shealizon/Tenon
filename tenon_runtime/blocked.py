@@ -223,12 +223,18 @@ def _papers(db, reason, since):
     return ""
 
 
-def checkpoint_recovery(db, project, plan, fixed=()):
+def checkpoint_recovery(db, project, plan, fixed=(), *, repaired=()):
     """Map goal to new planning evidence, or '' for its propagated parents."""
     blocks = _blocks(db, project, plan, fixed)
     recovered = {}
     for key, wait in blocks.items():
         report = wait["report"]
+        if key in repaired and (
+            report.get("obstacle") == "engineering"
+            or re.search(r"unknown module|模块名|作用域", wait["reason"])
+        ):
+            recovered[key] = "已修正声明环境，请复用原草稿重新核验。"
+            continue
         if wait.get("watched") or report.get("recommendation") != "wait":
             continue
         reason = wait["reason"]

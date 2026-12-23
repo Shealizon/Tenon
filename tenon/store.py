@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import monotonic
 
+from .portable import relative_path
 from .models import Node, OperationLog, Workspace
 
 
@@ -33,7 +34,7 @@ def caller_output(text):
 
 
 def write(path, obj):
-    with NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as f:
+    with NamedTemporaryFile("w", newline="\n", dir=path.parent, encoding="utf-8", delete=False) as f:
         json.dump(obj, f, ensure_ascii=False, indent=2)
         f.write("\n")
     Path(f.name).replace(path)
@@ -147,7 +148,7 @@ class Store:
             files = data.pop("snapshots")
             data["snapshot"] = self.blob(json.dumps(files, sort_keys=True).encode())
             data = {k: v for k, v in data.items() if v is not None}
-        with (self.state / (name + ".jsonl")).open("a", encoding="utf-8") as f:
+        with (self.state / (name + ".jsonl")).open("a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n")
 
     def blob(self, data):
@@ -179,7 +180,9 @@ class Store:
         result = {}
         for p in sorted(files):
             if p.is_file() and not p.is_symlink():
-                result[str(p.relative_to(self.root))] = (self.blob if persist else digest)(p.read_bytes())
+                result[p.relative_to(self.root).as_posix()] = (self.blob if persist else digest)(
+                    p.read_bytes()
+                )
         return result
 
     def log(
@@ -242,6 +245,7 @@ class Store:
                 argv,
                 cwd=self.root,
                 text=True,
+                encoding="utf-8",
                 input=source,
                 errors="replace",
                 stdout=subprocess.PIPE,
@@ -330,7 +334,7 @@ class Store:
         """Reconstruct input files at a one-based operations.jsonl line without running them."""
         sources = {}
         for name, key in self.operation(index)["snapshots"].items():
-            if Path(name).is_absolute() or ".." in Path(name).parts or Path(key).name != key:
+            if not relative_path(name) or ".." in Path(name).parts or Path(key).name != key:
                 raise ValueError("Invalid snapshot path")
             sources[name] = self.read_blob(key)
         destination = Path(destination)

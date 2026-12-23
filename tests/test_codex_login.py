@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -12,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from tenon_runtime import codex_login, connections
-from tenon_runtime.codex import Codex, CodexError, profile_path
+from tenon_runtime.codex import Codex, CodexError, checked_profile, profile_path
 from tenon_runtime.state import RunError, Journal
 
 
@@ -51,7 +52,8 @@ for line in sys.stdin:
             send(dict(method=done["method"], params=dict(loginId="other",success=False)))
             send(done)
     elif method == "account/read":
-        ok(account=dict(type="chatgpt",email="SAMPLE_ONLY"))
+        ok(account=dict(type="chatgpt", email=None if behavior == "unknown" else "SAMPLE_ONLY@example.test",
+                        workspaceName="B" if behavior == "other" else None))
     elif method == "model/list":
         assert call["params"]["includeHidden"] is False
         if behavior == "unavailable":
@@ -102,7 +104,7 @@ class Account(unittest.TestCase):
     def begin(self, behavior, **params):
         self.cli.write_text(f"#!{sys.executable}\nbehavior={behavior!r}\n" + PEER)
         self.cli.chmod(0o700)
-        return self.call("codex_login", version=0, **params)["ticket"]
+        return self.call("codex_login", version=self.call("list")["version"], **params)["ticket"]
 
     def wait(self, ticket, *states):
         end = time.monotonic() + 5
@@ -114,8 +116,8 @@ class Account(unittest.TestCase):
         self.fail(str(view))
 
     def test_browser_install_is_private_and_logout_does_not_fallback(self):
-        self.assertIsNone(profile_path(self.home))
-        self.assertEqual(self.call("list")["codex_login"], "local")
+        self.assertEqual(profile_path(self.home), self.home / "codex" / "default")
+        self.assertEqual(self.call("list")["codex_login"], "signed-out")
         self.wait(self.begin("early"), "complete")
         folder = profile_path(self.home)
         auth = folder / "auth.json"
@@ -145,14 +147,45 @@ class Account(unittest.TestCase):
             self.assertRaises(CodexError),
         ):
             client._connect()
-        self.assertEqual(self.call("codex_local", version=2)["codex_login"], "local")
-        self.assertIsNone(profile_path(self.home))
+        with self.assertRaises(RunError):
+            self.call("codex_local", version=2)
+        self.assertEqual(profile_path(self.home), self.home / "codex" / "default")
 
     def test_unavailable_model_catalog_does_not_fail_authorization(self):
         self.wait(self.begin("unavailable", device=True), "complete")
         view = self.call("list")
         self.assertEqual(view["codex_login"], "managed")
         self.assertNotIn("signup-model", view["choices"])
+
+    def test_fresh_headless_cli_login(self):
+        self.cli.write_text(f"#!{sys.executable}\nbehavior='early'\n" + PEER)
+        self.cli.chmod(0o700)
+
+        def invoke(*args):
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "tenon_runtime",
+                    "--home",
+                    str(self.home),
+                    "--json",
+                    "connection",
+                    *args,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=True,
+            )
+            self.assertNotIn("SAMPLE_ONLY", result.stdout + result.stderr)
+            return json.loads(result.stdout)
+
+        self.assertEqual(invoke("list")["codex_login"], "signed-out")
+        self.assertEqual(invoke("login", "codex"), {"status": "complete"})
+        self.assertEqual(invoke("list")["codex_login"], "managed")
+        self.assertEqual(checked_profile(self.home).parent, self.home / "codex")
+        self.assertEqual(list(self.local.iterdir()), [self.local / "auth.json"])
 
     def test_device_login_can_cancel_and_cannot_be_polled_by_other_ticket(self):
         ticket = self.begin("waiting", device=True)
@@ -169,13 +202,13 @@ class Account(unittest.TestCase):
         while list((self.home / "codex").glob(".login-*")) and time.monotonic() < end:
             time.sleep(0.01)
         self.assertFalse(list((self.home / "codex").iterdir()))
-        self.assertIsNone(profile_path(self.home))
+        self.assertEqual(profile_path(self.home), self.home / "codex" / "default")
 
     def test_rejection_invalid_url_and_missing_auth_never_replace_credentials(self):
         for behavior in ("invalid", "rejected", "missing"):
             self.wait(self.begin(behavior), "failed")
             self.assertEqual(self.call("list")["version"], 0)
-            self.assertIsNone(profile_path(self.home))
+            self.assertEqual(profile_path(self.home), self.home / "codex" / "default")
 
     def test_older_running_supervisor_prevents_account_changes(self):
         db = Journal.new(self.home)
@@ -195,4 +228,102 @@ class Account(unittest.TestCase):
         with patch.object(codex_login, "write", side_effect=OSError), self.assertRaises(OSError):
             codex_login._install(self.home, 0, src)
         self.assertFalse(list(self.home.rglob("auth.json")))
-        self.assertIsNone(profile_path(self.home))
+        self.assertEqual(profile_path(self.home), self.home / "codex" / "default")
+
+    def test_login_preserves_context_for_same_identity_and_separates_other_workspaces(self):
+        self.wait(self.begin("early"), "complete")
+        original = profile_path(self.home)
+        history = original / "sessions"
+        history.mkdir()
+        (history / "rollout.jsonl").write_text("retained")
+        self.wait(self.begin("early"), "complete")
+        self.assertEqual(checked_profile(self.home), original)
+        self.call("codex_logout", version=2)
+        self.assertFalse((original / "auth.json").exists())
+        self.wait(self.begin("early"), "complete")
+        self.assertEqual(checked_profile(self.home), original)
+        self.wait(self.begin("other"), "complete")
+        other = checked_profile(self.home)
+        self.assertNotEqual(other, original)
+        self.assertFalse((other / "sessions").exists())
+        self.assertFalse((original / "auth.json").exists())
+        self.wait(self.begin("early"), "complete")
+        self.assertEqual(checked_profile(self.home), original)
+        self.assertFalse((other / "auth.json").exists())
+        self.assertEqual((history / "rollout.jsonl").read_text(), "retained")
+        self.assertNotIn("SAMPLE_ONLY", (self.home / "connections.json").read_text())
+
+    def test_account_ids_distinguish_same_named_workspaces(self):
+        data = dict(
+            account=dict(type="chatgpt", workspaceName="team"),
+            userId="one",
+            workspaceRouting=dict(chatgptAccountId="org-a"),
+        )
+        client = SimpleNamespace(_rpc=lambda *args: data)
+        first = codex_login._account_key(client)
+        data["account"]["workspaceName"] = "renamed"
+        self.assertEqual(first, codex_login._account_key(client))
+        data["workspaceRouting"]["chatgptAccountId"] = "org-b"
+        self.assertNotEqual(first, codex_login._account_key(client))
+        data["userId"] = "two"
+        data["workspaceRouting"]["chatgptAccountId"] = "org-a"
+        self.assertNotEqual(first, codex_login._account_key(client))
+
+    def test_legacy_profile_is_reused_only_when_matched_by_account_read(self):
+        self.wait(self.begin("early"), "complete")
+        original = checked_profile(self.home)
+        state = connections._read(self.home)
+        del state["codex_histories"]
+        (self.home / "connections.json").write_text(json.dumps(state))
+        self.wait(self.begin("early"), "complete")
+        self.assertEqual(checked_profile(self.home), original)
+        self.wait(self.begin("unknown"), "complete")
+        self.assertNotEqual(checked_profile(self.home), original)
+        self.assertFalse((original / "auth.json").exists())
+
+    def test_relogin_write_failure_restores_previous_auth_and_catalog(self):
+        self.wait(self.begin("early"), "complete")
+        original = checked_profile(self.home)
+        (original / "auth.json").write_text("old")
+        (original / "models_cache.json").write_text('{"models":[1]}')
+        with patch.object(codex_login, "write", side_effect=OSError):
+            self.wait(self.begin("early"), "failed")
+        self.assertEqual(checked_profile(self.home), original)
+        self.assertEqual((original / "auth.json").read_text(), "old")
+        self.assertEqual((original / "models_cache.json").read_text(), '{"models":[1]}')
+        self.assertFalse(list(self.home.glob(".swap-*")))
+
+    def test_legacy_install_never_uses_inherited_credentials_or_model_catalog(self):
+        (self.local / "models_cache.json").write_text('{"models":[{"slug":"personal","visibility":"list"}]}')
+        self.assertNotIn("personal", self.call("list")["choices"])
+        private = self.home / "codex" / "default"
+        self.cli.write_text(
+            f"#!{sys.executable}\nbehavior='test'\n"
+            + PEER.replace("def send(x):", f"assert str(profile) == {str(private)!r}\ndef send(x):")
+        )
+        self.cli.chmod(0o700)
+        with (
+            patch.dict(os.environ, TENON_HOME=str(self.home)),
+            Codex(self.local, executable=str(self.cli)) as client,
+        ):
+            client._connect()
+        self.assertTrue(private.is_dir())
+        self.assertFalse((private / "auth.json").exists())
+        self.assertEqual(self.call("list")["codex_login"], "signed-out")
+
+    def test_private_profile_rejects_credential_links_to_personal_auth(self):
+        private = profile_path(self.home)
+        private.mkdir(parents=True)
+        auth = private / "auth.json"
+        auth.symlink_to(self.local / "auth.json")
+        with self.assertRaises(CodexError):
+            checked_profile(self.home)
+        auth.unlink()
+        os.link(self.local / "auth.json", auth)
+        with self.assertRaises(CodexError):
+            checked_profile(self.home)
+        auth.unlink()
+        private.rmdir()
+        private.symlink_to(self.local, target_is_directory=True)
+        with self.assertRaises(CodexError):
+            checked_profile(self.home)

@@ -144,8 +144,58 @@ class ModelResilienceTests(unittest.TestCase):
         self.assertTrue(self.events("model_service_paused")[0]["shared"])
         self.assertEqual(len(self.events("model_request")), 2)
 
+    def test_wake_retries_inflight_streams_without_flagging_shared_outage(self):
+        awake = Event()
+        barrier = Barrier(2, action=awake.set)
+
+        def request(*args, **kwargs):
+            if not awake.is_set():
+                barrier.wait(5)
+                raise CodexError("broken stream", "transport")
+            return None, {"reply": "ok"}
+
+        with (
+            patch("tenon_runtime.runtime._suspend_total", side_effect=lambda: 30 if awake.is_set() else 0),
+            patch.object(Codex, "turn", side_effect=request),
+            patch.object(self.agents, "_backoff"),
+            ThreadPoolExecutor(2) as pool,
+        ):
+            responses = list(pool.map(self.ask, "ab"))
+            self.assertEqual(responses, [{"reply": "ok"}] * 2)
+            self.assertEqual(len(self.events("model_request")), 4)
+            self.assertEqual(len(self.events("model_result")), 4)
+            self.assertEqual([v["category"] for v in self.events("model_retry")], ["wake"] * 2)
+            self.assertFalse(self.events("model_service_paused"))
+            self.assertFalse(self.agents.incidents)
+            self.assertFalse(self.agents.active)
+
+    def test_wake_does_not_mask_an_outage_or_trigger_unbounded_retries(self):
+        awake = Event()
+        barrier = Barrier(2, action=awake.set)
+
+        def offline(*args, **kwargs):
+            barrier.wait(5)
+            raise CodexError("offline", "api_connection")
+
+        with (
+            patch("tenon_runtime.runtime._suspend_total", side_effect=lambda: 30 if awake.is_set() else 0),
+            patch.object(Codex, "turn", side_effect=offline),
+            patch.object(self.agents, "RETRY_DELAYS", (0,)),
+            patch.object(self.agents, "_backoff"),
+            ThreadPoolExecutor(2) as pool,
+        ):
+            attempts = [pool.submit(self.ask, goal) for goal in "ab"]
+            for call in attempts:
+                with self.assertRaises(CodexError):
+                    call.result(timeout=6)
+        self.assertEqual(len(self.events("model_request")), 4)
+        self.assertTrue(self.events("model_service_paused")[0]["shared"])
+
     def test_provider_spending_limit_is_not_transient(self):
-        with self.assertRaisesRegex(CodexError, "usage_limit"):
+        with (
+            patch("tenon_runtime.runtime._suspend_total", side_effect=[0, 30]),
+            self.assertRaisesRegex(CodexError, "usage_limit"),
+        ):
             self.ask("a", 'fail "usageLimitExceeded"')
         with self.assertRaisesRegex(CodexError, "usage_limit"):
             self.ask("b")

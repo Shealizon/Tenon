@@ -69,7 +69,8 @@ for line in sys.stdin:
         else:
             tid = p["threadId"]
             if not (base / tid).is_file():
-                send(id=rid, error={"code": -1, "message": "TEST_SECRET"})
+                detail = "no rollout found for thread id" if tid == "gone" else "TEST_SECRET"
+                send(id=rid, error={"code": -1, "message": detail})
                 continue
         thread = dict(id=tid, originator=(base / tid).read_text(), status={"type":"idle"},
                       parentThreadId=("bad" if mode=="parent" else None), environments=[],
@@ -169,6 +170,7 @@ class CodexTests(unittest.TestCase):
 
     def client(self, **options):
         options.setdefault("timeout", 3)
+        options.setdefault("home", self.root)
         options.setdefault("on_event", lambda kind, data: self.events.append((kind, data)))
         return Codex(options.pop("cwd", self.cwd), executable=self.peer, **options)
 
@@ -480,7 +482,7 @@ class CodexTests(unittest.TestCase):
         with self.client() as worker:
             tid = worker.turn("first", SCHEMA)[0]
         with self.client(cwd=self.root) as worker:
-            for wrong in (tid, "missing", ""):
+            for wrong in (tid, "missing", "", "gone"):
                 with self.assertRaises(CodexError) as caught:
                     worker.turn("blocked", SCHEMA, thread_id=wrong)
                 self.assertNotIn("TEST_SECRET", str(caught.exception))
@@ -489,6 +491,10 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(len(self.params("thread/start")), 1)
         self.assertEqual(len(self.params("turn/start")), 1)
         self.assertFalse(self.params("thread/resume"))
+        self.assertEqual(
+            [data for kind, data in self.events if kind == "request_rejected"],
+            [dict(thread_id="gone", category="thread_missing", local=True)],
+        )
 
     def test_preflight_fails_closed(self):
         for mode in ("agents", "parent", "mcp"):

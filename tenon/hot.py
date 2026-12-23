@@ -1,8 +1,8 @@
 """A single-file Lean editing session. Only verify can issue proof evidence."""
 
+from .portable import kill_tree
 import json
 import os
-import signal
 import subprocess
 import sys
 from contextlib import suppress
@@ -139,7 +139,7 @@ class Server:
             # Kill the forwarding Lake process and its Lean file workers together.
             with suppress(ProcessLookupError):
                 if os.name == "posix":
-                    os.killpg(self.proc.pid, signal.SIGKILL)
+                    kill_tree(self.proc)
                 else:
                     self.proc.kill()
             self.proc.wait()
@@ -174,7 +174,7 @@ def run(store, args):
     if path.suffix != ".lean" or store.root not in path.parents or args.timeout < 1:
         raise ValueError("请指定工作区内的 .lean 文件及正整数超时秒数")
     store.load()
-    rel = str(path.relative_to(store.root))
+    rel = path.relative_to(store.root).as_posix()
     server = Server(path, args.timeout)
     if sys.stdin.isatty():
         print("回车检查磁盘文件，输入一行 JSON 对象提交草稿，q 结束。仅供编辑诊断。", flush=True)

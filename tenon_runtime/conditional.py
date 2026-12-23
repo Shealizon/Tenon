@@ -78,7 +78,7 @@ def prepare(target, premises, proof, *, omitted=(), background=(), imports=None)
         source = "".join(f"import {m}\n" for m in imports) + re.sub(r"\A(?:import [^\n]+\n)+", "", source)
     key = digest(source.encode())[:24]
     stem = "TenonCore" + key
-    file = str(Path(target["file"]).with_name(stem + ".lean"))
+    file = Path(target["file"]).with_name(stem + ".lean").as_posix()
     # Change the declaration and the generated audit, never the user's tactic.
     decl = target["decl"].rpartition(".")[0]
     decl = f"{decl}.{stem}" if decl else stem

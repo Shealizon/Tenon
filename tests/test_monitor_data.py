@@ -1,6 +1,5 @@
 """Exercise a local dashboard against throwaway journals, without tools or Lean."""
 
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -10,6 +9,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from tenon.portable import lease_fd
 from tenon_runtime.monitor_data import earlier_events, list_runs, snapshot
 from tenon_runtime.proof import condition_key
 from tenon_runtime.state import Journal, RunError, SCHEMA
@@ -113,6 +113,22 @@ class MonitorDataTests(unittest.TestCase):
         (project / "plan.json").write_text(json.dumps(dict(goals=goals)))
         (project / ".proof-project.json").write_text(json.dumps(dict(targets=targets)))
         return project
+
+    def test_prover_lookup_source_is_projected_without_private_context(self):
+        for origin in ("model", "automatic", "interface_preflight", "private"):
+            self.event(
+                "tool_call", "prover:g", role="prover", tool="proof.read", origin=origin, prompt="private"
+            )
+        self.event("tool_call", "prover:g", role="prover", tool="proof.read")
+        rows = self.read()["events"][-5:]
+        self.assertEqual([e["data"].get("model_action") for e in rows], [True, False, False, False, None])
+        self.event("delivered", "prover:g", outcome="stalled", read_streak=25, result="private")
+        self.assertEqual(self.read()["events"][-1]["data"], {"outcome": "stalled", "read_streak": 25})
+        for warn in (3, None, True, "private"):
+            self.event("model_request", "prover:g", read_warn=warn, prompt="private")
+        requests = self.read()["events"][-4:]
+        self.assertEqual([e["data"].get("read_warn") for e in requests], [3, None, None, None])
+        self.assertNotIn("private", str(rows))
 
     def test_first_screen_uses_original_claim_order_without_replaying_the_plan(self):
         self.project(dict(main=dict(children=["a", "b", "c", "d"]), a={}, b={}, c={}, d={}), {})
@@ -726,8 +742,7 @@ class MonitorDataTests(unittest.TestCase):
         lock = self.folder / "owner.lock"
         self.assertEqual(self.read()["state"], "interrupted")
         self.assertFalse(lock.exists())
-        with lock.open("w") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with os.fdopen(lease_fd(lock), "w"):
             data = self.read()
             self.assertEqual(data["state"], "running")
             self.assertEqual(data["agents"][0]["role"], "prover")
@@ -769,8 +784,7 @@ class MonitorDataTests(unittest.TestCase):
         self.assertEqual(snapshot_data["state"], "waiting")
         self.assertEqual(snapshot_data["decisions"][0]["question"], "继续原目标？")
         self.assertIsNone(snapshot_data["delivery"])
-        with (self.folder / "owner.lock").open("w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with os.fdopen(lease_fd(self.folder / "owner.lock"), "w"):
             self.db.execute("UPDATE run SET state='running'")
             self.event("tool_started", "system:verifier", actor="system:verifier", tool="verify.run")
             current = self.read()
