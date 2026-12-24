@@ -777,7 +777,10 @@ def _timeline(goals, events, fixed, truncated):
         data = event["data"]
         key = data.get("goal")
         if event["kind"] in ("declare", "declare_bundle"):
-            declared.setdefault(key, event["id"])
+            # Recovered bindings predate the current journal. Keep them
+            # visible in historical cuts instead of making the repair event
+            # look like the original declaration time.
+            declared.setdefault(key, 0 if data.get("recovered") else event["id"])
         elif event["kind"] == "route":
             for child in data.get("declared", []):
                 declared.setdefault(child, event["id"])

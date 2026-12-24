@@ -325,6 +325,12 @@ def restore(home, run_id, checkpoint_id=None):
         dest = runs / db.id
         _extract(folder, data, db)
         _rebind(db, dest, data, checkpoint_id)
+        # Older checkpoints may carry verified workspace bindings without the
+        # declaration events that originally published them. Rebuild only
+        # those verified bindings before the read-only health check.
+        from .recovery import restore_declaration_events
+
+        restore_declaration_events(db)
         health = inspect_run(db)
         if not health["ok"]:
             raise RunError("检查点未通过恢复检查 " + "、".join(i["message"] for i in health["issues"]))

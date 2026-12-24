@@ -299,6 +299,32 @@ class MonitorDataTests(unittest.TestCase):
         self.assertEqual(page["declarations"], {"a": 2, "b": 3})
         self.assertNotIn("sensitive", str(page))
 
+    def test_recovered_declaration_is_visible_as_preexisting(self):
+        self.project(
+            dict(main=dict(statement="已核验目标", proof="code#main")),
+            dict(
+                main=dict(
+                    workspace="code",
+                    file="Main.lean",
+                    decl="Demo.main",
+                    header="theorem Demo.main : True := by",
+                )
+            ),
+            fixed=[],
+        )
+        self.event(
+            "declare",
+            "system:recovery",
+            goal="main",
+            workspace="code",
+            file="Main.lean",
+            decl="Demo.main",
+            recovered=True,
+        )
+        data = self.read()
+        self.assertEqual(data["goals"]["main"]["declared_event"], 0)
+        self.assertEqual(data["events"][0]["kind"], "declare")
+
     def test_grouped_preparation_survives_clipping_without_exposing_private_fields(self):
         for goal in ("a", "b"):
             self.event("assigned", "prover:" + goal, task_id="prove:" + goal, goal=goal)

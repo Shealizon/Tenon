@@ -88,8 +88,11 @@ def source_header(source, decl):
     match = candidates[0]
     boundary = next((m.start() for m in entries if m.start() > match.start()), len(source))
     prefix, sep, _ = _split_assignment(source[match.start() : min(boundary, match.start() + 3000)])
-    # Equations written with clauses or 'where' have no safe text delimiter.
-    if not sep or re.search(r"(?m)^\s*(?:\||where\b|end\b|example\b)", prefix):
+    # Equation-style declarations normally have no `:=` delimiter. A line
+    # starting with `|` is also valid inside a type, for example a multiline
+    # absolute value expression. Do not reject it here. `where`, `end`, and a
+    # second `example` still mean that the prefix is not a single interface.
+    if not sep or re.search(r"(?m)^\s*(?:where\b|end\b|example\b)", prefix):
         return None
     return prefix.strip()
 

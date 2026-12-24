@@ -202,6 +202,20 @@ class ProofTests(unittest.TestCase):
         self.assertIsNone(source_header(source + source, "A.step"))
         self.assertIsNone(source_header("theorem step : True\n" + source.splitlines()[1], "step"))
 
+    def test_interface_allows_line_initial_absolute_value_in_type(self):
+        source = (
+            "theorem Main.bound (x : ℝ) :\n"
+            "    |x| ≤ 1 := hiddenOldAnswer\n"
+        )
+        self.assertEqual(
+            source_header(source, "Main.bound"),
+            "theorem Main.bound (x : ℝ) :\n    |x| ≤ 1",
+        )
+
+    def test_interface_still_rejects_equation_declarations_without_assignment(self):
+        source = "def Main.f : Nat\n  | 0 => 0\n  | n + 1 => n\n"
+        self.assertIsNone(source_header(source, "Main.f"))
+
     def fixture(self):
         # A deliberately unrelated toy claim. The real case templates contain
         # no answer-bearing source, and never consume this test fixture.

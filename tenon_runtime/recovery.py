@@ -8,6 +8,7 @@ import sqlite3
 
 from tenon.plan import Plan
 from . import budget
+from .declarations import source_header
 from .proof import ProofError, ProofProject, inside, lake_root
 from .scope import document
 from .state import LIVE, RUN_ID, RunError, encode, now, record
@@ -26,6 +27,7 @@ _BROKEN = (
 )
 _ACTIVE = ("assigned", "delivered", "conditional", "applying")
 MISSING_MATHLIB = "unknown module prefix 'Mathlib'"
+_MAX_DECLARATION_SOURCE = 2 * 1024 * 1024
 
 
 def mathlib_block(detail):
@@ -71,6 +73,107 @@ def _candidate(text, conditional):
         )
     except _BROKEN:
         return False
+
+
+def _carried_declarations(project):
+    """Find verified plan bindings whose journal declaration events were lost.
+
+    A checkpoint or an older manual restore can retain the append-only
+    workspace inventory while dropping the live event ledger. Reconstruct only
+    declarations that are still bound by the plan, marked fully verified by
+    the workspace evidence, and readable from the exact project file. Pending
+    goals have no proof binding and therefore cannot enter this list.
+    """
+    plan = Plan.load(project.plan)
+    caches = {}
+    for workspace in project.workspaces:
+        state = project._workspace(workspace) / ".tenon/nodes.json"
+        try:
+            rows = json.loads(state.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError, TypeError):
+            rows = []
+        caches[workspace] = {
+            row.get("id"): row
+            for row in rows
+            if isinstance(row, dict) and isinstance(row.get("id"), str)
+        }
+
+    for key, item in plan.goals.items():
+        proof = item.get("proof")
+        if not isinstance(proof, str) or proof.count("#") != 1:
+            continue
+        workspace, node = proof.split("#")
+        entry = caches.get(workspace, {}).get(node, {})
+        if entry.get("status") != "fully_verified":
+            continue
+        file, decl = entry.get("lean_file"), entry.get("lean_decl_name")
+        if not isinstance(file, str) or not isinstance(decl, str):
+            continue
+        try:
+            path = inside(project._workspace(workspace), file)
+            if path.stat().st_size > _MAX_DECLARATION_SOURCE:
+                continue
+            header = source_header(path.read_text(encoding="utf-8"), decl)
+        except (OSError, UnicodeError, RuntimeError, ProofError):
+            continue
+        if not header:
+            continue
+        yield key, dict(
+            workspace=workspace,
+            file=file,
+            decl=decl,
+            proof=proof,
+            header_hash=entry.get("header_hash"),
+        )
+
+
+def restore_declaration_events(db):
+    """Restore declaration provenance for verified bindings carried by a run.
+
+    The synthetic events are marked ``recovered`` and are treated as
+    pre-existing by the monitor timeline. Repeated repair or checkpoint
+    restores are idempotent, and no unbound or pending goal is promoted.
+    """
+    try:
+        project = ProofProject.open(db.project, recover=False)
+        candidates = dict(_carried_declarations(project))
+    except (OSError, UnicodeError, ValueError, TypeError, KeyError, ProofError, RecursionError):
+        # Recovery must never turn a damaged checkpoint into a new failure.
+        # The normal health check remains responsible for reporting the bad
+        # plan or workspace to the caller.
+        return []
+    if not candidates:
+        return []
+    with db.connect(write=True) as conn:
+        existing = {
+            row[0]
+            for row in conn.execute(
+                """SELECT COALESCE(json_extract(data,'$.goal'), json_extract(data,'$.task')) FROM events
+                   WHERE kind IN ('declare','declare_bundle')
+                      OR (kind='tool_call' AND json_extract(data,'$.tool') IN ('proof.declare','plan.bind')
+                          AND json_extract(data,'$.outcome')='success')"""
+            )
+            if isinstance(row[0], str)
+        }
+        restored = []
+        for key, target in candidates.items():
+            if key in existing:
+                continue
+            record(
+                conn,
+                "declare",
+                "system:recovery",
+                goal=key,
+                workspace=target["workspace"],
+                file=target["file"],
+                decl=target["decl"],
+                proof=target["proof"],
+                header_hash=target.get("header_hash"),
+                recovered=True,
+                detail="从已核验工作区恢复声明事件",
+            )
+            restored.append(key)
+    return restored
 
 
 def _draft_ok(row):
@@ -479,6 +582,9 @@ def repair_run(db):
 
     health = inspect_run(db, repair=True)
     if health["ok"]:
+        recovered = restore_declaration_events(db)
+        if recovered:
+            health["repaired"].append(f"已恢复 {len(recovered)} 项声明事件")
         # A dead supervisor may have left busy markers. Owning the lock proves
         # this is not an active supervisor, even when its old PID is reused.
         if health["state"] in LIVE:

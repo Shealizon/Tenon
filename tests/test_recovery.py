@@ -16,7 +16,7 @@ from cases.prepare import prepare
 from tenon_runtime.checkpoints import list_checkpoints
 from tenon_runtime.monitor_data import snapshot
 from tenon_runtime.proof import ProofProject
-from tenon_runtime.recovery import auto_checkpoint, inspect_run, repair_run
+from tenon_runtime.recovery import auto_checkpoint, inspect_run, repair_run, restore_declaration_events
 from tenon_runtime.report import review, save_review
 from tenon_runtime.runtime import launch
 from tenon_runtime.state import BudgetExhausted, Journal, RunError
@@ -212,6 +212,87 @@ class RunHealthTests(unittest.TestCase):
         self.assertNotEqual(clone["id"], db.id)
         self.assertEqual(self.cli("doctor", "--run", clone["id"])["charged_turns"], 1)
         self.assertFalse(db.database.exists())
+
+    def test_recover_declarations_only_from_verified_workspace_bindings(self):
+        db = self.db
+        plan = {
+            "root": "root",
+            "validation": "lean",
+            "goals": {
+                "root": {
+                    "kind": "group",
+                    "statement": "根",
+                    "via": "分解",
+                    "children": ["nat", "pending"],
+                },
+                "nat": {
+                    "kind": "leaf",
+                    "statement": "已核验",
+                    "proof": "main#nat",
+                },
+                "pending": {"kind": "leaf", "statement": "待处理"},
+            },
+        }
+        (db.project / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        workspace = db.project / "main"
+        (workspace / ".tenon").mkdir()
+        (workspace / ".tenon/workspace.json").write_text(
+            json.dumps(
+                {
+                    "id": "main",
+                    "title": "测试工程",
+                    "lean_project_root": ".",
+                    "root_node_id": "nat",
+                }
+            ),
+            encoding="utf-8",
+        )
+        (workspace / ".tenon/operations.jsonl").write_text("", encoding="utf-8")
+        (workspace / ".tenon/verifications.jsonl").write_text("", encoding="utf-8")
+        (workspace / ".tenon/nodes.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "id": "nat",
+                        "kind": "theorem",
+                        "title": "已核验",
+                        "parent_id": None,
+                        "depends_on": [],
+                        "literal_statement": "已核验",
+                        "status": "fully_verified",
+                        "lean_file": "Demo/Main.lean",
+                        "lean_decl_name": "Demo.addZero",
+                        "header_hash": "abc",
+                    },
+                    {
+                        "id": "pending",
+                        "kind": "theorem",
+                        "title": "待处理",
+                        "parent_id": "nat",
+                        "depends_on": [],
+                        "literal_statement": "待处理",
+                        "status": "pending",
+                        "lean_file": "Demo/Pending.lean",
+                        "lean_decl_name": "Demo.pending",
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        (workspace / "Demo").mkdir()
+        (workspace / "Demo/Main.lean").write_text(
+            "theorem Demo.addZero (n : Nat) : n + 0 = n := by\n  exact Nat.add_zero n\n",
+            encoding="utf-8",
+        )
+        with db.lock():
+            self.assertEqual(restore_declaration_events(db), ["nat"])
+            self.assertEqual(restore_declaration_events(db), [])
+        rows = db.rows("SELECT kind,data FROM events WHERE kind='declare'")
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(json.loads(rows[0]["data"]).get("recovered"))
+        self.assertEqual(
+            db.rows("SELECT * FROM events WHERE kind='declare' AND json_extract(data,'$.goal')='pending'"), []
+        )
 
     def test_rebuild_exports_and_restore_missing_source(self):
         db = self.db
