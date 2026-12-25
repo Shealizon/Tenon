@@ -1336,17 +1336,6 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
         fixed = [k for k, v in goals.items() if v["decl"]] if source["kind"] == "case" else []
     fixed = [k for k in fixed if isinstance(k, str)]
     _timeline(goals, events, set(fixed), truncated)
-    inherited_delivery = config.get("inherited_delivery")
-    if not isinstance(inherited_delivery, dict) and RUN_ID.fullmatch(str(config.get("cloned_from", ""))):
-        source_delivery = _file(run_path(home, config["cloned_from"]), "delivery.json")
-        if source_delivery.get("state") == "completed" and source_delivery.get("accepted") is True:
-            inherited_delivery = {
-                "source_run": config["cloned_from"],
-                "state": "completed",
-                "accepted": True,
-                "counts": source_delivery.get("counts", {}),
-                "validation": source_delivery.get("validation", "lean"),
-            }
     receipt = _delivery(folder, row, commission)
     integrity = None
     if row["state"] == "completed":
@@ -1403,8 +1392,8 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
         run_clock=clock.snapshot(row["state"]),
         delivery=receipt,
         inherited_delivery=(
-            _fields(inherited_delivery, ("source_run", "state", "accepted", "counts", "validation"))
-            if isinstance(inherited_delivery, dict)
+            _fields(config["inherited_delivery"], ("source_run", "state", "accepted", "counts", "validation"))
+            if isinstance(config.get("inherited_delivery"), dict)
             else None
         ),
         integrity=integrity,
