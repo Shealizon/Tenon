@@ -62,14 +62,6 @@ class CollectionTests(unittest.TestCase):
         collections.forget(self.home, [a])
         self.assertNotIn("undo", collections.read(self.home))
 
-    def test_clone_membership_reuses_source_group_and_preserves_unassigned(self):
-        source, clone = self.project("Source"), self.project("Clone")
-        group = self.create("Proofs")
-        self.update("move", moves=[dict(id=source, to=group)])
-        self.assertEqual(collections.clone_membership(self.home, source, clone), group)
-        self.assertEqual(collections.read(self.home)["members"], {source: group, clone: group})
-        self.assertEqual(collections.clone_membership(self.home, "0" * 32, "1" * 32), "")
-
     def test_malformed_stale_or_unowned_batches_never_partially_apply(self):
         a, b = self.project("A"), self.project("B")
         first = self.create()

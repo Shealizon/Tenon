@@ -2008,23 +2008,18 @@ class _Request:
                     )
                 elif kind in ("revise", "reselect"):
                     if not task:
-                        # A normal project chat has no preset task context. Keep
-                        # the turn usable instead of failing on an over-eager
-                        # revise classification from the model.
-                        reply = reply or "这条消息需要预设整理对话才能直接改写证明计划，当前未修改项目。需要改写时请从预设整理入口打开。"
-                        card = None
-                    else:
-                        instruction = _visible(op["instruction"].strip(), 2400, boundary=None)
-                        if not instruction:
-                            raise RunError("请说明需要调整的内容")
-                        card = dict(
-                            type="action",
-                            action="revise",
-                            task=task["key"],
-                            run=self.run,
-                            proposal=uuid.uuid4().hex,
-                            params=dict(instruction=instruction, reselect=kind == "reselect"),
-                        )
+                        raise RunError("请先打开预设整理对话")
+                    instruction = _visible(op["instruction"].strip(), 2400, boundary=None)
+                    if not instruction:
+                        raise RunError("请说明需要调整的内容")
+                    card = dict(
+                        type="action",
+                        action="revise",
+                        task=task["key"],
+                        run=self.run,
+                        proposal=uuid.uuid4().hex,
+                        params=dict(instruction=instruction, reselect=kind == "reselect"),
+                    )
                 else:
                     card = tools.card(op)
                     if kind == "missing_feature" and card:

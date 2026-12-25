@@ -1391,11 +1391,6 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
         started_at=_visible(started_at),
         run_clock=clock.snapshot(row["state"]),
         delivery=receipt,
-        inherited_delivery=(
-            _fields(config["inherited_delivery"], ("source_run", "state", "accepted", "counts", "validation"))
-            if isinstance(config.get("inherited_delivery"), dict)
-            else None
-        ),
         integrity=integrity,
     )
     from .graph import project
