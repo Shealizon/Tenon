@@ -69,6 +69,18 @@ class CommissionTests(unittest.TestCase):
         self.assertEqual(result["cache"], "excluded")
         self.assertEqual(clone.rows("SELECT kind FROM events WHERE kind='duplicated'"), [{"kind": "duplicated"}])
 
+    def test_duplicate_retains_source_delivery_as_unaccepted_metadata(self):
+        source = self.prepare(problem="带交付快照的项目", title="已有结果")
+        (source.path / "delivery.json").write_text(json.dumps({
+            "state": "completed", "accepted": True, "counts": {"proved": 3}, "validation": "lean"
+        }), encoding="utf-8")
+        result = duplicate(self.home, source.id)
+        clone = Journal.select(self.home, result["id"])
+        inherited = clone.info()["config"].get("inherited_delivery")
+        self.assertEqual(inherited["source_run"], source.id)
+        self.assertTrue(inherited["accepted"])
+        self.assertEqual(inherited["counts"], {"proved": 3})
+
     def test_duplicate_rejects_a_live_project(self):
         source = self.prepare(problem="运行中不可复制")
         with source.lock():

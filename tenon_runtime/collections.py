@@ -122,6 +122,18 @@ def attach(home, key, dest):
             _bump(data)
 
 
+def clone_membership(home, source, dest):
+    """Copy a run's actual collection membership under one workspace lock."""
+    with _edit(home) as data:
+        group = data["members"].get(source)
+        if group and any(item["id"] == group for item in data["groups"]):
+            if run_path(home, dest).exists():
+                data["members"][dest] = group
+                _bump(data)
+                return group
+    return ""
+
+
 def _item(home, key):
     with monitor._read(home, key) as (folder, db, row):
         if not monitor._local_owner(folder, db):

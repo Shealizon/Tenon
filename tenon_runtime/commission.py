@@ -207,6 +207,20 @@ def duplicate(home, run_id):
             if current["state"] in LIVE:
                 raise RunError("项目正在运行，请先暂停项目再创建副本")
             snapshot = checkpoint(journal, automatic=False)
+        from . import collections
+        inherited_delivery = None
+        try:
+            candidate = json.loads((_folder / "delivery.json").read_text(encoding="utf-8"))
+            if candidate.get("state") == "completed" and candidate.get("accepted") is True:
+                inherited_delivery = {
+                    "source_run": run_id,
+                    "state": "completed",
+                    "accepted": True,
+                    "counts": candidate.get("counts", {}),
+                    "validation": candidate.get("validation", "lean"),
+                }
+        except (OSError, TypeError, ValueError):
+            pass
         result = restore(home, run_id, snapshot["checkpoint"])
         clone = Journal.select(home, result["id"])
         title = config.get("title") or row["goal"]
@@ -219,6 +233,7 @@ def duplicate(home, run_id):
                 cloned_from=run_id,
                 clone_checkpoint=snapshot["checkpoint"],
                 clone_mode="checkpoint",
+                **({"inherited_delivery": inherited_delivery} if inherited_delivery else {}),
             )
             conn.execute("UPDATE run SET config=?, updated=?", (encode(clone_config), now()))
             record(
@@ -228,6 +243,13 @@ def duplicate(home, run_id):
                 checkpoint=snapshot["checkpoint"],
                 compiled=False,
             )
+        collection_warning = ""
+        try:
+            collections.clone_membership(home, run_id, clone.id)
+        except RunError as exc:
+            # The copy is already a valid snapshot. Do not report a failed copy
+            # merely because collection metadata needs repair.
+            collection_warning = str(exc)
         return dict(
             result,
             title=clone_title,
@@ -236,6 +258,7 @@ def duplicate(home, run_id):
             bytes=snapshot["bytes"],
             compiled=False,
             cache="excluded",
+            collection_warning=collection_warning,
         )
     finally:
         lock.release()
