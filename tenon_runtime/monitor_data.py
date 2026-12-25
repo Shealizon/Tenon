@@ -1403,7 +1403,10 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
         run_clock=clock.snapshot(row["state"]),
         delivery=receipt,
         inherited_delivery=(
-            _fields(inherited_delivery, ("source_run", "state", "accepted", "counts", "validation"))
+            dict(
+                _fields(inherited_delivery, ("source_run", "state", "accepted", "validation")),
+                counts=(inherited_delivery.get("counts") if isinstance(inherited_delivery.get("counts"), dict) else {}),
+            )
             if isinstance(inherited_delivery, dict)
             else None
         ),
