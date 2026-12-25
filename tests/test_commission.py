@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from cases.prepare import small_workspace
 from tenon_runtime.checkpoints import checkpoint, restore
-from tenon_runtime.commission import create, duplicate, inspect_directory, template
+from tenon_runtime.commission import create, inspect_directory, template
 from tenon_runtime.proof import ProofProject
 from tenon_runtime.monitor_data import list_runs, snapshot
 from tenon_runtime.recovery import inspect_run
@@ -49,32 +49,6 @@ class CommissionTests(unittest.TestCase):
         self.assertTrue(Path(info["source"]).is_file())
         self.assertTrue(inspect_run(db)["ok"])
         return db
-
-    def test_duplicate_uses_one_checkpoint_without_starting_lean(self):
-        source = self.prepare(problem="保留证明数据的项目", title="原项目")
-        source_plan = (source.project / "plan.json").read_bytes()
-        source_input = sorted(p.name for p in (source.path / "input").iterdir())
-
-        result = duplicate(self.home, source.id)
-        clone = Journal.select(self.home, result["id"])
-        info = clone.info()
-
-        self.assertEqual(info["state"], "paused")
-        self.assertEqual(info["goal"], source.info()["goal"])
-        self.assertEqual(info["config"]["title"], "原项目 · 副本")
-        self.assertEqual(info["config"]["cloned_from"], source.id)
-        self.assertEqual((clone.project / "plan.json").read_bytes(), source_plan)
-        self.assertEqual(sorted(p.name for p in (clone.path / "input").iterdir()), source_input)
-        self.assertFalse(result["compiled"])
-        self.assertEqual(result["cache"], "excluded")
-        self.assertEqual(clone.rows("SELECT kind FROM events WHERE kind='duplicated'"), [{"kind": "duplicated"}])
-
-    def test_duplicate_rejects_a_live_project(self):
-        source = self.prepare(problem="运行中不可复制")
-        with source.lock():
-            source.state("running", pid=123)
-        with self.assertRaisesRegex(RunError, "先暂停"):
-            duplicate(self.home, source.id)
 
     def test_user_text_does_not_become_cli_options(self):
         text = "--owner human --codex unknown\n对任意自然数 n，证明 n + 0 = n。"

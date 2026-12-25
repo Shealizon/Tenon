@@ -18,7 +18,7 @@ from .proof import LAKE_FILES, ProofError, inside, lake_root, workspace_names
 from .report import save_review
 from .scheduling import MODES, DEFAULT_MODE
 from .slots import validate_slots
-from .state import LIVE, UNPREPARED, Journal, RUN_ID, RunError, encode, home_path, now, record, run_ids
+from .state import Journal, RUN_ID, RunError, encode, home_path, now, record, run_ids
 
 
 _EXTENSIONS = {".tex", ".txt", ".md", ".lean"}
@@ -171,74 +171,6 @@ def _owner(home, run_id):
         config = json.loads(row["config"])
         row["editable"] = editable(db, row, config)
     return folder, row, config
-
-
-def duplicate(home, run_id):
-    """Create a paused data copy from a stable, locally owned project.
-
-    The copy is made through the existing checkpoint and restore path. This
-    keeps the SQLite journal, attachments, proof state, references and event
-    history on one verified snapshot and never starts a model or Lean build.
-    Rebuildable ``.lake`` caches remain outside the snapshot by design.
-    """
-    from .checkpoints import checkpoint, restore
-    from .workspace import action_lock
-
-    home = home_path(home)
-    if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
-        raise RunError("请选择有效的项目")
-    lock = action_lock(run_id)
-    if not lock.acquire(blocking=False):
-        raise RunError("项目正在处理其他操作，请稍后重试")
-    try:
-        _folder, row, config = _owner(home, run_id)
-        state = row["state"]
-        if state in UNPREPARED:
-            raise RunError("工程尚未准备就绪，暂时无法创建副本")
-        if state in LIVE:
-            raise RunError("项目正在运行，请先暂停项目再创建副本")
-        journal = Journal.select(home, run_id)
-        # The journal lock prevents a detached owner from changing the source
-        # while its database and files are captured into the same checkpoint.
-        with journal.lock():
-            current = journal.info()
-            if current["state"] in UNPREPARED:
-                raise RunError("工程尚未准备就绪，暂时无法创建副本")
-            if current["state"] in LIVE:
-                raise RunError("项目正在运行，请先暂停项目再创建副本")
-            snapshot = checkpoint(journal, automatic=False)
-        result = restore(home, run_id, snapshot["checkpoint"])
-        clone = Journal.select(home, result["id"])
-        title = config.get("title") or row["goal"]
-        title = str(title).strip() or row["goal"]
-        clone_title = title if title.endswith("副本") else title + " · 副本"
-        with clone.connect(write=True) as conn:
-            clone_config = json.loads(conn.execute("SELECT config FROM run").fetchone()[0])
-            clone_config.update(
-                title=clone_title,
-                cloned_from=run_id,
-                clone_checkpoint=snapshot["checkpoint"],
-                clone_mode="checkpoint",
-            )
-            conn.execute("UPDATE run SET config=?, updated=?", (encode(clone_config), now()))
-            record(
-                conn,
-                "duplicated",
-                source_run=run_id,
-                checkpoint=snapshot["checkpoint"],
-                compiled=False,
-            )
-        return dict(
-            result,
-            title=clone_title,
-            source_run=run_id,
-            files=snapshot["files"],
-            bytes=snapshot["bytes"],
-            compiled=False,
-            cache="excluded",
-        )
-    finally:
-        lock.release()
 
 
 def _verified_environment(home, row, stage=None):
