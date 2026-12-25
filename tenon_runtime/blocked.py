@@ -231,7 +231,7 @@ def checkpoint_recovery(db, project, plan, fixed=(), *, repaired=()):
         report = wait["report"]
         if key in repaired and (
             report.get("obstacle") == "engineering"
-            or re.search(r"unknown module|模块名|作用域", wait["reason"])
+            or re.search(r"unknown module|模块名|作用域|TopologicalSpace", wait["reason"])
         ):
             recovered[key] = "已修正声明环境，请复用原草稿重新核验。"
             continue

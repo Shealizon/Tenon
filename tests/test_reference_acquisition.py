@@ -138,21 +138,21 @@ class PlanningTests(unittest.TestCase):
             self.assertEqual(s.agents.snapshot()["running"], 0)
             return READY
 
+        from tenon_runtime.state import Halt
+
         with (
             patch.object(
                 s.agents,
                 "turn",
                 side_effect=[
                     dict(message="need paper", action=dict(kind="reference.acquire", query="Key")),
-                    dict(message="done", action=dict(kind="pause")),
+                    Halt("paused", "user pause after fetch"),
                 ],
             ) as model,
             patch.object(reference_fetch, "prepare", return_value=PENDING),
             patch.object(reference_fetch, "fetch", side_effect=acquire),
         ):
-            from tenon_runtime.state import Halt
-
-            with self.assertRaises(Halt):
+            with self.assertRaisesRegex(Halt, "user pause after fetch"):
                 s._direct(report, [task], "a")
             self.assertIn('"article"', model.call_args.args[2][0])
 

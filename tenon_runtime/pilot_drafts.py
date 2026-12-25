@@ -177,7 +177,10 @@ def propose(home, run, op, preferences, previous, files, local=""):
         max_agents=op["max_agents"],
     )
     if op.get("collection") is not None:
-        data["collection"] = op["collection"]
+        from .collections import example_links, read
+
+        if not op["collection"] or op["collection"] != example_links(read(home))["group"]:
+            data["collection"] = op["collection"]
     if op.get("lean_slots") is not None:
         data["lean_slots"] = op["lean_slots"]
     if not previous:

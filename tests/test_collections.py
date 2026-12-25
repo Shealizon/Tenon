@@ -18,6 +18,15 @@ class CollectionTests(unittest.TestCase):
         self.home = Path(root.name).resolve()
         self.snapshot = collections.dispatch(self.home, {"action": "list"})
 
+    def test_examples_are_organizable_but_not_commission_suggestions(self):
+        group = dict(id="example", name="Examples", description="", icon="folder", color="blue")
+        state = dict(groups=[group], imports=dict(group="example", name="Examples"), members={})
+        with patch.object(collections, "read", return_value=state):
+            self.assertEqual(collections.context(self.home), {})
+            self.assertEqual(collections.context(self.home, organize=True)["groups"][0]["id"], "example")
+            group["name"] = "User collection"
+            self.assertEqual(collections.context(self.home)["groups"][0]["id"], "example")
+
     def project(self, title, **changes):
         j = Journal.new(self.home)
         config = dict(title=title, request="A theorem on primes", mode="economy")

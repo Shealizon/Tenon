@@ -14,7 +14,7 @@ from tenon_runtime.protocol import new_input
 from tenon_runtime.report import save_review
 from tenon_runtime.roles import Roles
 from tenon_runtime.runtime import Halt, Supervisor
-from tenon_runtime.scope import delivery, mandate, materialize
+from tenon_runtime.scope import delivery, digest, document, mandate, materialize
 from tenon_runtime.state import Journal
 
 
@@ -163,6 +163,34 @@ class OwnerTests(unittest.TestCase):
         self.assertEqual(delivery(db)["counts"], {"blocked": 2})
         with self.assertRaises(RunError):
             materialize(db, self.p, scope)
+
+    def test_zero_tex_spans_reuse_matching_archived_commission(self):
+        doc = self.home / "archived.tex"
+        doc.write_text("\\begin{lemma}\nA\n\\end{lemma}\n% gap\n\\begin{theorem}\nB\n\\end{theorem}\n")
+        db = self.create(paper=doc)
+        config = db.info()["config"]
+        request = config.get("request") or self.p.show()["goals"][self.p.goal]["statement"]
+        saved = dict(
+            document=document(db),
+            request_sha256=digest(request),
+            items=[
+                dict(goal="firstClaim", statement="Canonical A", start=1, end=3),
+                dict(goal="secondClaim", statement="Canonical B", start=5, end=7),
+            ],
+        )
+        archive = db.path / "revisions/v1"
+        archive.mkdir(parents=True)
+        (archive / "scope.json").write_text(json.dumps(saved), encoding="utf-8")
+        scope = self.assign(
+            [
+                dict(goal="first_claim", statement="Model wording A", start=0, end=0),
+                dict(goal="second_claim", statement="Model wording B", start=0, end=0),
+            ]
+        )
+        self.assertEqual(
+            [(item["goal"], item["statement"], item["start"], item["end"]) for item in scope["items"]],
+            [("firstClaim", "Canonical A", 1, 3), ("secondClaim", "Canonical B", 5, 7)],
+        )
 
     def test_short_label_does_not_replace_the_actual_statement(self):
         db = self.create()

@@ -659,11 +659,11 @@ class Journal:
         db.execute("DELETE FROM prover_threads")
         record(db, "threads_reset")
 
-    def reset_task(self, name):
+    def reset_task(self, name, *, if_present=False):
         with self.connect(write=True) as db:
-            self._reset_task(db, name)
+            self._reset_task(db, name, if_present=if_present)
 
-    def _reset_task(self, db, name):
+    def _reset_task(self, db, name, *, if_present=False):
         """A prover and its planner may share a goal, never a thread."""
         from .roles import planner
 
@@ -692,6 +692,8 @@ class Journal:
             changed = db.execute(
                 "UPDATE agents SET thread_id=NULL WHERE name=? AND thread_id IS NOT NULL", (name,)
             )
+        if not changed.rowcount and if_present:
+            return
         if changed.rowcount != 1:
             raise RunError(f"找不到可重建的任务会话 {name}")
         record(db, "thread_reset", name, target=name)

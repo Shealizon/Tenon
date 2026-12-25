@@ -49,6 +49,42 @@ class PreviewTests(unittest.TestCase):
         custom = dict(target, check=target["check"] + "\n#check Main.smooth")
         self.assertIs(with_notation_scopes(custom), custom)
 
+    def test_neighborhood_notation_in_narrow_mathlib_import(self):
+        sig = "(f : ℕ → ℝ) : Tendsto f atTop (𝓝 0)"
+        target = dynamic_target(claim("limit", sig, "Mathlib.MeasureTheory.Integral.DominatedConvergence"))
+        updated = with_notation_scopes(target)
+        for field in ("header", "check"):
+            self.assertIn("open Filter\nopen scoped Topology\n", updated[field])
+            self.assertIn("Tendsto f atTop (𝓝 0)", updated[field])
+        self.assertIs(with_notation_scopes(updated), updated)
+        custom = dict(target, check=target["check"] + "\n#check Main.limit")
+        self.assertIs(with_notation_scopes(custom), custom)
+
+    def test_generated_pseudometrizable_binder_uses_its_mathlib_namespace(self):
+        sig = "{E : Type*} [TopologicalSpace E] [PseudoMetrizableSpace E] : True"
+        target = dynamic_target(claim("space", sig, "Mathlib"))
+        updated = with_notation_scopes(target)
+        self.assertIn("[TopologicalSpace.PseudoMetrizableSpace E]", updated["header"])
+        self.assertTrue(generated_caller(updated))
+        self.assertIs(with_notation_scopes(updated), updated)
+
+    def test_only_generated_dependent_instances_and_no_extra_hypotheses(self):
+        sig = "{E : Type*} [MeasurableSpace E] [BorelSpace E] [NormedAddCommGroup E] : 𝓝 (0:E) = 𝓝 0"
+        target = dynamic_target(claim("borel", sig, "Mathlib"))
+        updated = with_notation_scopes(target)
+        self.assertIn(
+            sig.replace("[BorelSpace E] [NormedAddCommGroup E]", "[NormedAddCommGroup E] [BorelSpace E]"),
+            updated["header"],
+        )
+        self.assertTrue(generated_caller(updated))
+        self.assertFalse(conditional_supported(target, [updated]))
+        self.assertIs(with_notation_scopes(updated), updated)
+        for prior in ("[TopologicalSpace E]", "[top : TopologicalSpace E]"):
+            with self.subTest(prior=prior):
+                original = sig.replace("[MeasurableSpace E]", f"{prior} [MeasurableSpace E]")
+                explicit = dynamic_target(claim("borel", original, "Mathlib"))
+                self.assertIn(original, with_notation_scopes(explicit)["header"])
+
     def test_admitted_proof_is_not_an_interface_error(self):
         from tenon_runtime.session import _interface_error
 

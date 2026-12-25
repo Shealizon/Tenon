@@ -1537,7 +1537,7 @@ class ProofProject:
                 updates[key] = scoped
                 report[key] = sorted(set(aliases.values()))
                 if scoped != updated:
-                    report[key].append("open scoped")
+                    report[key].append("declaration environment")
         if updates:
             # New declarations are already in a transaction. At restart journal
             # the metadata only if it actually needs a change.
@@ -2435,7 +2435,7 @@ class ProofProject:
             self._recover()
             raise
 
-    def restore_packages(self):
+    def restore_packages(self, home=None):
         """A restored run excludes .lake. Rehydrate pinned checkouts before dispatch."""
         checked = {}
         for name in self.workspaces:
@@ -2445,6 +2445,21 @@ class ProofProject:
                 continue
             lock = folder / "lake-manifest.json"
             before = lock.read_bytes()
+            revision = packages.get("mathlib", {}).get("rev", "")
+            if home and not cache.exists() and re.fullmatch(r"[0-9a-f]{40}", revision):
+                from .protocol import mathlib_environment
+                from .state import RunError
+
+                # Checkpoints omit build trees. Reuse only an identical system preset,
+                # through the same independent checkout and artifact checks as a new run.
+                try:
+                    chain = (folder / "lean-toolchain").read_text(encoding="utf-8").strip()
+                    seed = mathlib_environment(home, chain, revision=revision)
+                    files = ("lakefile.toml", "lake-manifest.json", "lean-toolchain")
+                    if all((seed / f).read_bytes() == (folder / f).read_bytes() for f in files):
+                        copy_pinned_packages(seed, folder)
+                except (OSError, ValueError, RunError):
+                    pass  # Missing or unusable cache. Lake still has the original lock.
             try:
                 try:
                     self._run("lake", "env", "lean", "--version", cwd=folder)

@@ -288,7 +288,8 @@ def dispatch(home, data):
 def context(home, *, organize=False):
     """Bounded collection descriptions and sample titles. Never include files or chats."""
     data = read(home)
-    groups = data["groups"][-40:]
+    example = example_links(data)["group"]
+    groups = [g for g in data["groups"] if organize or g["id"] != example][-40:]
     if not groups and not organize:
         return {}
     rows = []

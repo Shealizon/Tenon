@@ -293,11 +293,13 @@ def generated_caller(target):
 
 
 def with_notation_scopes(target):
-    """Open only the scopes of explicit Mathlib notation in generated interfaces."""
+    """Resolve Mathlib notation and dependent instances in generated interfaces."""
     header = target["header"]
-    if "ℝ≥0" not in header and "∞" not in header:
+    if not any(symbol in header for symbol in ("ℝ≥0", "∞", "𝓝", "[BorelSpace ", "[PseudoMetrizableSpace ")):
         return target
-    if "Mathlib" not in module_imports(header) or not generated_caller(target):
+    if not any(m.partition(".")[0] == "Mathlib" for m in module_imports(header)) or not generated_caller(
+        target
+    ):
         return target
     command = _DECL.search(header)
     before, signature = header[: command.start()], _masked(header[command.end() :])
@@ -311,11 +313,43 @@ def with_notation_scopes(target):
         required.add("NNReal")
     if re.search(r"\bContDiff(?:At|On|WithinAt)?\s+\S+\s+∞", signature):
         required.add("ContDiff")
-    if not required - opened:
+    directive = ""
+    if "𝓝" in signature:
+        required.add("Topology")
+        if (
+            "Filter" not in opened
+            and re.search(r"(?<![.\w])Tendsto\b", signature)
+            and re.search(r"(?<![.\w])atTop\b", signature)
+        ):
+            directive = "open Filter\n"
+    if required - opened:
+        directive += "open scoped " + " ".join(sorted(required - opened)) + "\n"
+    declaration = header[command.start() :]
+    # Never substitute text inside a comment or string, or move a binder across one.
+    plain = signature == header[command.end() :]
+    if plain and "TopologicalSpace" not in opened and "[PseudoMetrizableSpace " in signature:
+        declaration = re.sub(
+            r"\[PseudoMetrizableSpace (\w+)\]", r"[TopologicalSpace.PseudoMetrizableSpace \1]", declaration
+        )
+    # BorelSpace consumes the topology supplied by the normed group. Only
+    # permute adjacent instances of the same type before the first value binder.
+    # A separate topology or a custom downstream caller must not be rewritten.
+    order = plain and re.match(
+        r"(?P<prior>[^()]*?)\[MeasurableSpace (?P<type>\w+)\]\s+"
+        r"(?P<borel>\[BorelSpace (?P=type)\])(?P<gap>\s+)(?P<norm>\[NormedAddCommGroup (?P=type)\])",
+        declaration,
+    )
+    if order and not re.search(r"\[[^\]]*\b" + re.escape(order["type"]) + r"\b", order["prior"]):
+        declaration = (
+            declaration[: order.start("borel")]
+            + order["norm"]
+            + order["gap"]
+            + order["borel"]
+            + declaration[order.end() :]
+        )
+    if not directive and declaration == header[command.start() :]:
         return target
-    directive = "open scoped " + " ".join(sorted(required - opened)) + "\n"
-    # Preserve the full original proposition, including every binder, on both sides.
-    return dynamic_target(dict(target, header=before + directive + header[command.start() :], check=None))
+    return dynamic_target(dict(target, header=before + directive + declaration, check=None))
 
 
 def negative_target(target):
@@ -745,10 +779,10 @@ def conditional_supported(target, premises):
     """Conservatively defer other signatures to ordinary composition."""
     try:
         # A global theorem with an inferred universe is polymorphic. A
-        # local proof parameter with the same text is monomorphic: Type _
+        # local proof parameter with the same text is monomorphic: Type _ or Type*
         # gets a fresh fixed level unrelated to the caller's. Wait for the
         # real import instead of reporting a spurious failure to the Prover.
-        if any(re.search(r"\b(?:Type|Sort)\s+_\b", _masked(item["header"])) for item in premises):
+        if any(re.search(r"\b(?:Type|Sort)(?:\s+_\b|\*)", _masked(item["header"])) for item in premises):
             return False
         _conditional_header(target, premises)
         # A quoted proof parameter can stand in for a theorem in tactics,

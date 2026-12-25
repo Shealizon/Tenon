@@ -38,6 +38,16 @@ class SchedulingProtocolTests(unittest.TestCase):
         self.assertIn("current-lean-error", prompt)
         self.assertEqual(len(history), 2)
 
+    def test_planner_cannot_pause_or_write_unselected_goal(self):
+        for ids in (["a"], ["one", "another"]):
+            ctx = {k: dict(task=dict(id=k, action="split"), manager=dict(level=1)) for k in ids}
+            _, shape = manager_request(dict(state="open"), ctx, [], [], [], None, "")
+            props = [item["properties"] for item in shape["properties"]["action"]["anyOf"]]
+            choices = {p["kind"]["enum"][0]: p for p in props}
+            self.assertNotIn("pause", choices)
+            for kind in ("declare", "declare_bundle", "route"):
+                self.assertEqual(choices[kind]["goal"]["enum"], ids)
+
     def test_strict_wire_shape(self):
         def check(shape):
             if shape.get("type") == "object":

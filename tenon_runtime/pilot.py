@@ -127,8 +127,9 @@ def _progress(home, row):
     if not token or not _TURN.fullmatch(token):
         return {}
     current = preview(_area(home) / token)
-    if current:
-        current["activity"][-1]["ms"] += int(max(0, time.monotonic() - current.pop("tick")) * 1000)
+    # Only the worker owns this clock. Old workers may publish a monotonic
+    # timestamp in another clock domain. Never subtract it in the reader.
+    current.pop("tick", None)
     return current
 
 
@@ -1598,7 +1599,13 @@ class _Request:
     def progress(self):
         # Offsets count Unicode scalars on the server;
         # browsers echo them without converting to UTF-16 indices.
-        return dict(activity=self._activity(), stream=self.stream, offset=len(self.preview))
+        steps = self._activity()
+        return dict(
+            activity=steps,
+            elapsed_ms=sum(s["ms"] for s in steps),
+            stream=self.stream,
+            offset=len(self.preview),
+        )
 
     def _phase(self, status, kind, text=""):
         if self._stage != kind:
@@ -1608,7 +1615,7 @@ class _Request:
             self.stream = uuid.uuid4().hex
         self.status, self.preview = status, text
         if self.output is not None:
-            publish(self.output, dict(self.progress(), tick=time.monotonic(), status=status, preview=text))
+            publish(self.output, dict(self.progress(), status=status, preview=text))
 
     def execute(self):
         error, reply, card, session = "", "", None, None

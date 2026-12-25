@@ -3,6 +3,7 @@
 from collections import Counter
 import hashlib
 import json
+from pathlib import Path
 import re
 
 from tenon.plan import ID, Plan
@@ -94,6 +95,8 @@ def _entries(entries, root, doc, require_all):
             or (not doc and (start, end) != (0, 0))
             or (doc and not 1 <= start <= end <= doc["lines"])
         ):
+            if doc and (start, end) == (0, 0):
+                raise RunError("提供了 TeX 原文，start 和 end 必须填写原文中的有效闭区间行号")
             raise RunError("原文行号越界，无 TeX 时 start 和 end 请填 0")
         source = f"paper.tex 第 {start}–{end} 行" if doc else "用户问题"
         items.append(dict(entry, statement=statement.strip(), source=source))
@@ -102,6 +105,70 @@ def _entries(entries, root, doc, require_all):
     if require_all and doc and set(doc["statements"]) - covered:
         raise RunError("委托清单漏掉原文结论的起始行 " + str(sorted(set(doc["statements"]) - covered)))
     return items
+
+
+def _goal_key(value):
+    """Compare stable claim IDs across the camelCase and snake_case forms."""
+    return re.sub(r"[^a-z0-9]", "", value.casefold()) if isinstance(value, str) else ""
+
+
+def _restore_zero_spans(db, entries, doc, request):
+    """Recover omitted TeX spans from an unchanged archived commission.
+
+    Owners occasionally return ``0, 0`` after reading a manuscript. Reusing a
+    matching, immutable commission keeps the original source coverage and
+    statement text. A new request or changed manuscript never takes this path.
+    """
+    if not doc or not isinstance(request, str):
+        return entries
+    missing = [
+        entry
+        for entry in entries
+        if isinstance(entry, dict) and entry.get("start") == 0 and entry.get("end") == 0
+    ]
+    if not missing:
+        return entries
+    root = Path(db.path) / "revisions"
+    if not root.is_dir():
+        return entries
+    claims = {_goal_key(value) for value in re.findall(r"\[\[claim:([A-Za-z0-9_-]+)\]\]", request)}
+    request_hash = digest(request)
+    archived = []
+    for path in sorted(root.glob("v*/scope.json"), reverse=True):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if data.get("document") != doc:
+            continue
+        saved = data.get("items", [])
+        saved_goals = {_goal_key(item.get("goal")) for item in saved if isinstance(item, dict)}
+        same_request = data.get("request_sha256") == request_hash
+        same_claims = bool(claims) and saved_goals and saved_goals <= claims
+        if not (same_request or same_claims):
+            continue
+        archived.extend(saved)
+    if not archived:
+        return entries
+    restored = []
+    for entry in entries:
+        if not isinstance(entry, dict) or (entry.get("start"), entry.get("end")) != (0, 0):
+            restored.append(entry)
+            continue
+        matches = [
+            item
+            for item in archived
+            if isinstance(item, dict)
+            and _goal_key(item.get("goal")) == _goal_key(entry.get("goal"))
+            and type(item.get("start")) is int
+            and type(item.get("end")) is int
+            and 1 <= item["start"] <= item["end"] <= doc["lines"]
+        ]
+        if len(matches) == 1:
+            restored.append(dict(matches[0]))
+        else:
+            restored.append(entry)
+    return restored
 
 
 def assign(db, project, actor, *, items, assumptions, instruction):
@@ -113,6 +180,8 @@ def assign(db, project, actor, *, items, assumptions, instruction):
         raise RunError("存在在途分工，不能更改委托")
     plan = Plan.load(project.plan)
     root = plan.goals[project.goal]
+    explicit_request = bool(config.get("request"))
+    request = config.get("request") or root["statement"]
     doc = document(db)
     if config.get("document", doc) != doc:
         raise RunError("本轮原文与启动时的副本不符")
@@ -120,7 +189,16 @@ def assign(db, project, actor, *, items, assumptions, instruction):
         kept = config.get("retained", [])
         if root.get("children", []) != [i["goal"] for i in kept] or root.get("kind") != "group":
             raise RunError("已有工作计划，禁止替换")
-        items = [] if kept and items == [] else _entries(items, project.goal, doc, not config.get("request"))
+        items = (
+            []
+            if kept and items == []
+            else _entries(
+                _restore_zero_spans(db, items, doc, request),
+                project.goal,
+                doc,
+                not explicit_request,
+            )
+        )
         if kept:
             claimed = {" ".join(i["statement"].split()) for i in kept}
             if any(i["goal"] in plan.goals or " ".join(i["statement"].split()) in claimed for i in items):
@@ -132,7 +210,6 @@ def assign(db, project, actor, *, items, assumptions, instruction):
         if items:
             raise RunError("已有计划按选定的原始目标交付，items 请填空数组")
         items = selected(plan, project.goal)
-    request = config.get("request") or root["statement"]
     scope = dict(
         version=1,
         root=project.goal,

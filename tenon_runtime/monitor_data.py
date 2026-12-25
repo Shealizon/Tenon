@@ -507,7 +507,15 @@ def _activity(events, agents, goal):
         if e["kind"] in ("start", "model_request", "model_result") or (
             e["kind"] == "tool_call"
             and data.get("tool")
-            in ("verify.run", "proof.submit", "lean.check", "lean.definition", "lean.types", "lean.goals")
+            in (
+                "verify.run",
+                "proof.submit",
+                "lean.check",
+                "lean.definition",
+                "lean.types",
+                "lean.goals",
+                "lean.search",
+            )
         ):
             break
     return ""

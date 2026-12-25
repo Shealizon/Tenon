@@ -223,6 +223,10 @@ class PresetTests(unittest.TestCase):
                 )
                 found = future.result(timeout=3)
                 self.assertEqual(found["results"][0]["matches"][0]["name"], "Sample.one")
+                self.assertEqual(
+                    [e["kind"] for e in self.db.events() if e["data"].get("tool") == "lean.search"],
+                    ["tool_started", "tool_call"],
+                )
                 self.db.job(job, "released")
                 with self.assertRaises(RunError):
                     s._model_call("lean.search", query="Sample.one", library="mathlib")

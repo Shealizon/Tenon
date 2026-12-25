@@ -484,7 +484,11 @@ class Agents:
             private_dir(directory, parents=True)
 
             def on_event(kind, data):
-                if not isolated and kind in ("thread_started", "thread_resumed"):
+                if (
+                    not isolated
+                    and not data.get("ephemeral")
+                    and kind in ("thread_started", "thread_resumed")
+                ):
                     self.db.thread(name, data["thread_id"], proof=proof)
                 if kind == "context_compacted" and not data.get("refreshed"):
                     self.compacted.add(name)
@@ -646,6 +650,7 @@ class Agents:
                             alternative=alternative,
                             refresh=refresh,
                             correction=correction,
+                            isolated_retry=repair == "isolate",
                             members=members,
                         )
                     except CodexError as exc:
@@ -659,13 +664,44 @@ class Agents:
                         timeouts = timeouts + 1 if category == "timeout" else 0
                         if review_timeouts and timeouts >= 2 and connections.is_api(lease[2]):
                             raise ReviewTimeout("模型连续两次请求超时，请复核任务粒度与证明路线。") from exc
+                        # Never resume a thread that attempted a native action. Retry only
+                        # known, recoverable violations, with normal admission and charging.
+                        unsafe = category in ("tool_violation", "unsubmitted_action", "unsupported_item")
+                        if unsafe:
+                            if repair != "isolate":
+                                self.db.reset_task(key, if_present=True)
+                            self.db.event(
+                                "response_rejected",
+                                name,
+                                category=category,
+                                diagnostic=getattr(exc, "diagnostic", category),
+                            )
+                            if (
+                                not rebuilt
+                                and category != "unsupported_item"
+                                and attempt < len(self.RETRY_DELAYS)
+                            ):
+                                repair = "isolate"
+                                rebuilt = True
+                                correction = "本轮操作未执行。请仅在最终 JSON 中提交一项 Tenon 操作，等待下一轮返回结果。"
+                                self.db.event(
+                                    "model_retry",
+                                    name,
+                                    category=category,
+                                    repair=repair,
+                                    retry=attempt + 1,
+                                    delay_ms=0,
+                                )
+                                continue
                         missing = category == "thread_missing" and not rebuilt
                         invalid = category == "invalid_output" and connections.is_api(lease[2])
                         fix = getattr(exc, "correction", "") if invalid else ""
                         # Keep the short turn for a precise correction. Rebuild only
                         # on a second miss, from the durable draft and tool result.
                         if attempt == len(self.RETRY_DELAYS) or not (
-                            missing or (fix and not rebuilt) or category in self.TRANSIENT
+                            missing
+                            or (fix and not rebuilt)
+                            or (category in self.TRANSIENT and repair != "isolate")
                         ):
                             if branch or proving:
                                 self.db.event(
@@ -791,6 +827,7 @@ class Agents:
         alternative=None,
         refresh=None,
         correction="",
+        isolated_retry=False,
         members=(),
     ):
         thread, slot, model, effort = lease
@@ -855,6 +892,11 @@ class Agents:
             else:
                 client = self._client(name, slot, task if proving else None, model)
             options = {}
+            if isolated_retry:
+                # This temporary thread is never entered in the durable thread map.
+                options["isolated"] = True
+                thread = None
+                self.compacted.add(name)
             if flash.selected(self.db.home, model):
                 if refresh and (proving or task == "plan"):
                     # A batch and its first member share a worker but have
@@ -1326,7 +1368,7 @@ class Supervisor:
                         n = self.db.decide(text, agent="owner")
                         self.db.reply(messages, text, agent="owner")
                         raise Halt("waiting", f"D-{n:03d} {text}")
-                    if kind == "pause":
+                    if kind == "pause" and phase == "steering" and messages:
                         self.db.reply(messages, text, agent="owner")
                         raise Halt("paused", text)
                     if phase == "intake" and kind == "scope.assign":
@@ -4227,7 +4269,7 @@ class Supervisor:
                 return
             raise Halt("blocked", text)
         elif kind == "pause":
-            raise Halt("paused", text)
+            raise RunError("规划不能暂停项目。请提交实际检索或规划操作，结果会在下一轮返回。")
         elif kind != "reply":
             args = {k: v for k, v in action.items() if k != "kind"}
             if kind == "lean.goals" and args["line"] == args["column"] == 0:
@@ -4758,7 +4800,7 @@ class Supervisor:
                     "system:verifier",
                     goal=key,
                     changes=changes,
-                    detail="已修正未发布的模块路径或记号作用域，等待重新核验",
+                    detail="已修正未发布的声明环境，等待重新核验",
                 )
             if not any(g.get("blocked") for g in plan.goals.values()):
                 return
@@ -5319,6 +5361,9 @@ class Supervisor:
                 previous_error = identity
                 invalid += 1
                 limit = self.config["attempts"]
+                if streak == 2 and streak < limit and not compact and scope:
+                    self.db.reset_task(name, if_present=True)
+                    continuation = False
                 if streak >= limit or invalid >= 3 * limit:
                     if self.layered and name.startswith("manager:"):
                         if scope and not diagnosed:
@@ -5378,7 +5423,7 @@ class Supervisor:
     def _cycle(self):
         self._open()
         self.control.checkpoint(boundary=not self.db.pending())
-        self.project.restore_packages()
+        self.project.restore_packages(self.db.home)
         if latest(self.db, "start").get("recheck"):
             self._skip_delivery = True
             self._partial(force=True)

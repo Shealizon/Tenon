@@ -134,6 +134,15 @@ for line in sys.stdin:
             notify("turn/completed", turn=dict(id=uid, status="completed", items=[]))
         elif msg == "tool":
             notify("item/started", turnId=uid, item=dict(type="commandExecution", command="TEST_SECRET"))
+        elif msg in ("collab", "unknown-item"):
+            notify("item/started", turnId=uid, item=dict(type="collabAgentToolCall" if msg=="collab" else "TEST_SECRET"))
+        elif msg == "proposal":
+            notify("item/completed", turnId=uid, item=dict(type="agentMessage", phase="commentary", text='{"action":{"kind":"lean.search"}}'))
+            done('{"message":"waiting","action":{"kind":"pause"}}')
+        elif msg == "context":
+            notify("item/started", turnId=uid, item=dict(type="todoList", items=["TEST_SECRET"]))
+            notify("item/completed", turnId=uid, item=dict(type="todoList", items=["TEST_SECRET"]))
+            done(json.dumps({"reply": "context accepted"}))
         elif msg.startswith("request "):
             send(method=msg[8:], id="op", params=dict(arguments="TEST_SECRET"))
         elif msg == "invalid":
@@ -476,6 +485,42 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(len(self.params("thread/memoryMode/set")), 1)
         self.assertEqual(web["config"]["mcp_servers"], {"private": {"enabled": False}})
         self.assertFalse(self.params("turn/start")[1]["sandboxPolicy"]["networkAccess"])
+
+    def test_informational_context_items_are_ignored(self):
+        with self.client() as worker:
+            _, result = worker.turn("context", SCHEMA)
+        self.assertEqual(result["reply"], "context accepted")
+        self.assertNotIn("TEST_SECRET", str(self.events))
+
+    def test_branch_rejects_untrusted_actions_retries_once_in_fresh_ephemeral_thread(self):
+        for msg in ("proposal", "collab"):
+            agents = self.agents("custom")
+            data = agents.turn("director:goal", "plan", (msg, SCHEMA), refresh=lambda: ("checkpoint", SCHEMA))
+            self.assertIn("checkpoint", data["reply"])
+            self.assertEqual(agents.db.info()["config"]["charged_turns"], 2)
+            self.assertFalse(agents.outage)
+            self.assertTrue(self.params("thread/start")[-1]["isolatedDynamicTools"])
+            self.assertTrue(self.params("thread/start")[-1]["ephemeral"])
+            self.assertFalse(self.params("thread/resume"))
+            self.assertEqual(sum(e["kind"] == "thread_reset" for e in agents.db.events()), 1)
+            self.assertNotIn("TEST_SECRET", str(agents.db.events()))
+            self.assertEqual(agents.turn("director:other", "plan", ("ok", SCHEMA))["reply"], "ok")
+
+    def test_unknown_item_does_not_retry_or_trigger_global_outage(self):
+        agents = self.agents("custom")
+        with self.assertRaises(CodexError) as caught:
+            agents.turn("director:goal", "plan", ("unknown-item", SCHEMA))
+        self.assertFalse(agents.outage)
+        self.assertEqual(caught.exception.category, "unsupported_item")
+        self.assertEqual(agents.db.info()["config"]["charged_turns"], 1)
+        self.assertNotIn("TEST_SECRET", str(agents.db.events()))
+
+    def test_unsupported_response_item_has_recoverable_protocol_category(self):
+        with self.client() as worker, self.assertRaises(CodexError) as caught:
+            worker.turn("tool", SCHEMA)
+        self.assertEqual(caught.exception.category, "tool_violation")
+        self.assertEqual(caught.exception.diagnostic, "response_item:commandExecution")
+        self.assertNotIn("TEST_SECRET", str(caught.exception))
 
     def test_unavailable_web_search_fails_before_turn(self):
         self.mode.write_text("offline")

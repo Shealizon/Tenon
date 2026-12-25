@@ -143,6 +143,50 @@ _CONFIG = (
     "computer_use=false,browser_use=false,image_generation=false,view_image=false,"
     "goals=false,sleep_tool=false,code_mode_host=false,skill_mcp_dependency_install=false}",
 )
+
+# App-server versions add informational context items over time.  These items
+# do not contain an action Tenon is allowed to execute and can safely be
+# ignored.  Keeping the list explicit avoids silently accepting a new tool
+# invocation when the local CLI changes its wire format.
+_IGNORABLE_CONTEXT_ITEMS = frozenset(
+    {
+        "userMessage",
+        "reasoning",
+        "plan",
+        "contextCompaction",
+        "todoList",
+        "enteredReviewMode",
+        "exitedReviewMode",
+        "agentStatus",
+        "reasoningSummary",
+    }
+)
+
+
+def _unsupported_item(kind):
+    """Return a safe, actionable error for a new protocol item type."""
+    # Only log known protocol labels. Unknown strings can contain user data.
+    tools = {
+        "collabAgentToolCall",
+        "commandExecution",
+        "fileChange",
+        "mcpToolCall",
+        "dynamicToolCall",
+        "webSearch",
+        "imageGeneration",
+        "imageView",
+        "serverRequest",
+    }
+    value = kind if kind in tools else "unknown"
+    error = (
+        CodexError("已拦截未授权的原生工具调用", "tool_violation")
+        if kind in tools
+        else CodexError("当前会话返回了无法识别的事件，已保留任务进度", "unsupported_item")
+    )
+    error.diagnostic = "response_item:" + value
+    return error
+
+
 _INSTRUCTIONS = (
     "You are a reasoning worker for Tenon. Use only the task data in this thread. "
     "Return one JSON object satisfying the supplied schema. You may request "
@@ -558,7 +602,7 @@ class Codex:
             else:
                 reply["error"] = {"code": -32601, "message": "Request not supported"}
             self._send(reply)
-            raise CodexError("Blocked server request")
+            raise _unsupported_item("serverRequest")
         return obj
 
     def _rpc(self, method, params, early=None):
@@ -633,10 +677,15 @@ class Codex:
         )
         self._send({"method": "initialized"})
 
-    def _open_thread(self, thread_id):
+    def _open_thread(self, thread_id, *, isolated=False):
         # TOML tables merge: mcp_servers={} does not erase existing entries.
         config = self._rpc("config/read", {"cwd": str(self.cwd), "includeLayers": False})["config"]
         web = bool(self.on_search)
+        features = config.get("features") or {}
+        if any(
+            features.get(k) is True for k in ("multi_agent", "multi_agent_v2", "shell_tool", "code_mode_host")
+        ):
+            raise CodexError("Codex 未应用工具隔离设置，请检查 CLI 版本", "isolation_failed")
         if web and (
             config.get("web_search") != "live"
             or not self._rpc("modelProvider/capabilities/read", {}).get("webSearch")
@@ -651,13 +700,22 @@ class Codex:
             "approvalPolicy": "never",
             "runtimeWorkspaceRoots": [],
             "config": {"mcp_servers": servers},
+            "useSearchMcp": False,
         }
         if self.model is not None:
             params["model"] = self.model
         if thread_id is None:
+            if isolated:
+                params["isolatedDynamicTools"] = True
             result = self._rpc(
                 "thread/start",
-                dict(params, ephemeral=web, dynamicTools=[], environments=[], selectedCapabilityRoots=[]),
+                dict(
+                    params,
+                    ephemeral=web or isolated,
+                    dynamicTools=[],
+                    environments=[],
+                    selectedCapabilityRoots=[],
+                ),
             )
         else:
             # Check provenance before resuming, so even a mistaken id cannot
@@ -679,7 +737,7 @@ class Codex:
             or thread.get("parentThreadId")
             or thread.get("forkedFromId")
             or thread.get("attachedToThreadId")
-            or bool(thread.get("ephemeral")) != web
+            or bool(thread.get("ephemeral")) != (web or isolated)
             or thread.get("status", {}).get("type") != "idle"
         ):
             raise CodexError("Expected a standalone idle Tenon thread")
@@ -698,7 +756,7 @@ class Codex:
         ):
             raise CodexError("Codex thread isolation check failed")
         # Ephemeral threads cannot persist memories or accept memoryMode/set.
-        if not web:
+        if not (web or isolated):
             self._rpc("thread/memoryMode/set", {"threadId": actual, "mode": "disabled"})
         page = {"threadId": actual}
         while True:
@@ -710,7 +768,10 @@ class Codex:
             page["cursor"] = status["nextCursor"]
         self._loaded.add(actual)
         self._thread = actual
-        self._event("thread_started" if thread_id is None else "thread_resumed")
+        self._event(
+            "thread_started" if thread_id is None else "thread_resumed",
+            **({"ephemeral": True} if isolated else {}),
+        )
 
     def _run_turn(self, prompt, schema, steer, effort, on_message=None, images=()):
         if os.environ.get("TENON_PRACTICE") == "1":
@@ -738,6 +799,7 @@ class Codex:
         template = [_SEARCH_INSTRUCTIONS if self.on_search else _INSTRUCTIONS, schema]
         self._event("turn_started", template=hashlib.sha256(json.dumps(template).encode()).hexdigest()[:16])
         answer = None
+        proposed = False
         steering = None
         next_poll = 0
         failure = None
@@ -807,12 +869,23 @@ class Codex:
             else:
                 continue
             for item in items:
-                kind = item["type"]
+                if not isinstance(item, dict):
+                    raise _unsupported_item(type(item).__name__)
+                kind = item.get("type")
+                if not isinstance(kind, str) or not kind:
+                    raise _unsupported_item("missing_type")
                 if kind == "agentMessage":
                     if method == "item/started" and item.get("phase") in (None, "final_answer"):
                         streaming_id, partial, next_preview = item.get("id"), "", 0
                     if method != "item/started" and item.get("phase") in (None, "final_answer"):
                         answer = item["text"]
+                    elif method != "item/started" and item.get("phase") == "commentary":
+                        # No intermediate message is executable, even if it looks like an action.
+                        try:
+                            draft = json.loads(item.get("text", ""))
+                            proposed |= isinstance(draft, dict) and isinstance(draft.get("action"), dict)
+                        except (ValueError, TypeError):
+                            pass
                         streaming_id = None
                 elif kind == "contextCompaction":
                     if method != "item/started":
@@ -820,18 +893,33 @@ class Codex:
                 elif kind == "webSearch" and self.on_search:
                     if method != "item/started":
                         self.on_search(item)
-                elif kind not in ("userMessage", "reasoning", "plan"):
-                    raise CodexError("Unexpected tool or context item")
+                elif kind in _IGNORABLE_CONTEXT_ITEMS:
+                    # Newer app-server builds may replay these informational
+                    # items on every turn.  They are not model output and do
+                    # not represent an executable action.
+                    continue
+                else:
+                    raise _unsupported_item(kind)
             if method == "turn/completed":
                 break
         if steering is not None:
             raise CodexError("Turn ended before steering was confirmed")
         if answer is None:
+            if proposed:
+                raise CodexError("未提交最终操作", "unsubmitted_action")
             raise CodexError("Codex returned no final message")
         try:
             value = json.loads(answer)
         except ValueError:
             raise CodexError("Codex did not return JSON") from None
+        if isinstance(value, dict) and isinstance(value.get("action"), dict):
+            op = value["action"].get("kind")
+            if (op == "pause" and not _matches(value, schema)) or (
+                proposed and op in ("pause", "blocked", "reply", "task.block")
+            ):
+                raise CodexError(
+                    "过程消息中的操作没有执行，请在最终答复中提交一个有效操作", "unsubmitted_action"
+                )
         if not isinstance(value, dict) or not _matches(value, schema):
             raise CodexError("Codex response does not match the requested object schema")
         self._event("turn_completed")
@@ -859,8 +947,11 @@ class Codex:
         effort=None,
         on_message=None,
         images=(),
+        isolated=False,
     ):
         """Return (thread_id, object). Omitting thread_id always starts a fresh thread."""
+        if isolated and (thread_id is not None or self.on_search):
+            raise CodexError("Isolated retry requires a fresh non-search thread")
         if self.on_search and (thread_id is not None or steer is not None or images):
             raise CodexError("Search requires a fresh, isolated question")
         if self.on_search:
@@ -875,7 +966,7 @@ class Codex:
             try:
                 self._connect(cancel)
                 if thread_id not in self._loaded:
-                    self._open_thread(thread_id)
+                    self._open_thread(thread_id, isolated=isolated)
             except CodexError as exc:
                 # After turn/start the same error can no longer establish that no request was sent.
                 if exc.category == "unsupported_protocol" or (thread_id and exc.category == "thread_missing"):

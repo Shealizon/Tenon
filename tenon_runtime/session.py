@@ -469,7 +469,7 @@ class Session:
                 op = project.operation(**trace) if project else nullcontext({})
                 with attributed(**trace, **details), op as receipt:
                     checking = name == "proof.edit" and args.get("check")
-                    if name in ("verify.run", "proof.submit") or name in _LEAN or checking:
+                    if name in ("verify.run", "proof.submit", "lean.search") or name in _LEAN or checking:
                         self.db.event("tool_started", actor.name)
                     executing = monotonic()
                     try:
