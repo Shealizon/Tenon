@@ -1,0 +1,16 @@
+{
+  "incremental": {
+    "arguments": 3100,
+    "bytes": 548954,
+    "axiom_checks": 3150,
+    "sha256": "0447f91dde889378050a45d7e67358537895df94367bcd7a9d7411c18eb9c274",
+    "equal": true
+  },
+  "full": {
+    "arguments": 3100,
+    "bytes": 399090,
+    "axiom_checks": 3150,
+    "sha256": "a7e34ba01d5785da26af9408ff4cd048f86c08d36fd05d5cf16f9f19abe1ffe6",
+    "equal": true
+  }
+}

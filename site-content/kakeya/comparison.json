@@ -1,0 +1,333 @@
+{
+  "before": {
+    "audits": {
+      "wall_s": {
+        "mean": 154.702,
+        "median": 154.702,
+        "maximum": 169.2
+      },
+      "observed_cpu_s": {
+        "mean": 120.645,
+        "median": 120.645,
+        "maximum": 123.13
+      },
+      "peak_rss_kib": {
+        "mean": 5650184,
+        "median": 5650184.0,
+        "maximum": 6948992
+      }
+    },
+    "editor": {
+      "wall_s": {
+        "mean": 67.9413,
+        "median": 65.121,
+        "maximum": 77.13
+      },
+      "observed_cpu_s": {
+        "mean": 101.9667,
+        "median": 108.58,
+        "maximum": 108.99
+      },
+      "peak_rss_kib": {
+        "mean": 6538096,
+        "median": 6528992,
+        "maximum": 6613872
+      }
+    },
+    "assess": {
+      "wall_s": {
+        "mean": 6.3893,
+        "median": 6.3659,
+        "maximum": 6.6309
+      },
+      "cpu_s": {
+        "mean": 6.2936,
+        "median": 6.1493,
+        "maximum": 6.5962
+      }
+    },
+    "bases": {
+      "wall_s": {
+        "mean": 1.4684,
+        "median": 1.4683,
+        "maximum": 1.4923
+      },
+      "cpu_s": {
+        "mean": 1.4522,
+        "median": 1.4514,
+        "maximum": 1.4698
+      },
+      "rss_kib": {
+        "mean": 165738.6667,
+        "median": 167280,
+        "maximum": 195136
+      }
+    }
+  },
+  "after": {
+    "audits": {
+      "wall_s": {
+        "mean": 159.837,
+        "median": 159.837,
+        "maximum": 168.711
+      },
+      "observed_cpu_s": {
+        "mean": 136.31,
+        "median": 136.31,
+        "maximum": 149.83
+      },
+      "peak_rss_kib": {
+        "mean": 6539800,
+        "median": 6539800.0,
+        "maximum": 6551616
+      }
+    },
+    "editor": {
+      "wall_s": {
+        "mean": 26.064,
+        "median": 24.105,
+        "maximum": 33.488
+      },
+      "observed_cpu_s": {
+        "mean": 39.09,
+        "median": 38.49,
+        "maximum": 41.09
+      },
+      "peak_rss_kib": {
+        "mean": 6320469.3333,
+        "median": 6495856,
+        "maximum": 6558640
+      }
+    },
+    "assess": {
+      "wall_s": {
+        "mean": 1.4552,
+        "median": 1.4157,
+        "maximum": 1.5414
+      },
+      "cpu_s": {
+        "mean": 1.4477,
+        "median": 1.413,
+        "maximum": 1.5324
+      }
+    },
+    "bases": {
+      "wall_s": {
+        "mean": 0.9301,
+        "median": 0.9158,
+        "maximum": 0.9888
+      },
+      "cpu_s": {
+        "mean": 0.8758,
+        "median": 0.8352,
+        "maximum": 0.9717
+      },
+      "rss_kib": {
+        "mean": 168576,
+        "median": 170256,
+        "maximum": 197552
+      }
+    }
+  },
+  "sessions": {
+    "graph": {
+      "interfaces": 1197,
+      "changed": 1026,
+      "chars": [
+        2576912,
+        2284342
+      ]
+    },
+    "full": {
+      "responses": 6,
+      "wall_s": 30.108,
+      "observed_cpu_s": 1.83,
+      "recovery_s": 18.467,
+      "max_sample_rss_kib": 139792,
+      "seed": {
+        "tokens": 43055,
+        "uncached_input": 43010,
+        "cached_input": 0,
+        "output": 45,
+        "cache_hit_pct": 0.0,
+        "standard_credits": 8.647
+      },
+      "answer": {
+        "tokens": 45600,
+        "uncached_input": 2308,
+        "cached_input": 43049,
+        "output": 243,
+        "cache_hit_pct": 94.911,
+        "standard_credits": 1.13509
+      },
+      "recovery": {
+        "tokens": 45600,
+        "uncached_input": 2308,
+        "cached_input": 43049,
+        "output": 243,
+        "cache_hit_pct": 94.911,
+        "standard_credits": 1.13509
+      },
+      "total": {
+        "tokens": 88655,
+        "uncached_input": 45318,
+        "cached_input": 43049,
+        "output": 288,
+        "cache_hit_pct": 48.716,
+        "standard_credits": 9.78209
+      }
+    },
+    "slim": {
+      "responses": 6,
+      "wall_s": 32.388,
+      "observed_cpu_s": 1.95,
+      "recovery_s": 19.131,
+      "max_sample_rss_kib": 139712,
+      "seed": {
+        "tokens": 39320,
+        "uncached_input": 35947,
+        "cached_input": 3328,
+        "output": 45,
+        "cache_hit_pct": 8.474,
+        "standard_credits": 7.26768
+      },
+      "answer": {
+        "tokens": 41343,
+        "uncached_input": 1786,
+        "cached_input": 39314,
+        "output": 243,
+        "cache_hit_pct": 95.655,
+        "standard_credits": 0.99334
+      },
+      "recovery": {
+        "tokens": 41343,
+        "uncached_input": 1786,
+        "cached_input": 39314,
+        "output": 243,
+        "cache_hit_pct": 95.655,
+        "standard_credits": 0.99334
+      },
+      "total": {
+        "tokens": 80663,
+        "uncached_input": 37733,
+        "cached_input": 42642,
+        "output": 288,
+        "cache_hit_pct": 53.054,
+        "standard_credits": 8.26102
+      }
+    },
+    "native": {
+      "responses": 9,
+      "wall_s": 71.704,
+      "observed_cpu_s": 2.07,
+      "recovery_s": 59.63,
+      "max_sample_rss_kib": 133264,
+      "seed": {
+        "tokens": 39320,
+        "uncached_input": 39275,
+        "cached_input": 0,
+        "output": 45,
+        "cache_hit_pct": 0.0,
+        "standard_credits": 7.9
+      },
+      "answer": {
+        "tokens": 43464,
+        "uncached_input": 43221,
+        "cached_input": 0,
+        "output": 243,
+        "cache_hit_pct": 0.0,
+        "standard_credits": 8.8872
+      },
+      "recovery": {
+        "tokens": 84161,
+        "uncached_input": 43317,
+        "cached_input": 39179,
+        "output": 1665,
+        "cache_hit_pct": 47.492,
+        "standard_credits": 10.72019
+      },
+      "total": {
+        "tokens": 123481,
+        "uncached_input": 82592,
+        "cached_input": 39179,
+        "output": 1710,
+        "cache_hit_pct": 32.174,
+        "standard_credits": 18.62019
+      }
+    }
+  },
+  "owner": {
+    "wall_s": 7.157,
+    "usage": {
+      "tokens": 6252,
+      "uncached_input": 6106,
+      "cached_input": 0,
+      "output": 146,
+      "cache_hit_pct": 0.0,
+      "standard_credits": 1.3672
+    },
+    "prompt_chars": 2851,
+    "note": "本轮列出的 7 项 Lean 声明均已通过核验，包括黏性挂谷定理、全尺度体积下界、全尺度重数上界、管族体积主定理，以及三维挂谷集的豪斯多夫维数、下闵可夫斯基维数和上闵可夫斯基维数均为 3 的结论。\n\n全部列明目标均已证明，无未完成项，也无反例报告。本次核验仅针对 Lean 声明，未另行检查自然语言表述与形式化声明是否完全一致。"
+  },
+  "verification": {
+    "label": "full-final",
+    "phases": {
+      "build": 6679,
+      "audit": 201647
+    },
+    "count": 3150,
+    "reused": 0,
+    "evidence": "a45acb379abd7248cde2cfdf247409c1f1ae17a0820b400790c8327b8ef0f7e3",
+    "assess_s": 2.435,
+    "wall_s": 211.042,
+    "interval_s": 3,
+    "sample_count": 70,
+    "sample_failures": 0,
+    "supervisors": 1,
+    "peak_rss_kib": 6886736,
+    "observed_cpu_s": 200.19,
+    "peak_journal_bytes": 138502144
+  },
+  "experiment": {
+    "standard_credits": 38.0305,
+    "tokens": 299051
+  },
+  "isolated_audit": {
+    "before": {
+      "label": "before3",
+      "phases": {
+        "build": 6802,
+        "audit": 106829
+      },
+      "count": 3150,
+      "reused": 3150,
+      "evidence": "a45acb379abd7248cde2cfdf247409c1f1ae17a0820b400790c8327b8ef0f7e3",
+      "assess_s": 6.197,
+      "wall_s": 121.375,
+      "interval_s": 3,
+      "sample_count": 41,
+      "sample_failures": 0,
+      "peak_rss_kib": 6631296,
+      "observed_cpu_s": 106.05
+    },
+    "after": {
+      "label": "after3",
+      "phases": {
+        "build": 7578,
+        "audit": 113955
+      },
+      "count": 3150,
+      "reused": 3150,
+      "evidence": "a45acb379abd7248cde2cfdf247409c1f1ae17a0820b400790c8327b8ef0f7e3",
+      "assess_s": 1.833,
+      "wall_s": 125.035,
+      "interval_s": 3,
+      "sample_count": 42,
+      "sample_failures": 0,
+      "supervisors": 1,
+      "peak_rss_kib": 6573680,
+      "observed_cpu_s": 103.31,
+      "peak_journal_bytes": 138502144
+    }
+  }
+}

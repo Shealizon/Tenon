@@ -1,0 +1,13 @@
+{
+  "verified": {
+    "runtime.sqlite3": "40ee27c31987932c21667ce73ca8fd29851bb6a0c4b567fc09141819613e1002",
+    "delivery.json": "2a0eb724508af580477f0d17ceac0cd97eb08671cd8b8f3958a37a8c6099138a",
+    "scope.json": "cf6d79a219c2014be1c5dd9381365531ac61fc315a429c12d82b2b0261800404",
+    "project/plan.json": "abcf043e599ca6feca616e2dde7e8bb1187008c11a0826c121bdbce7258cbb15",
+    "project/main/.tenon/nodes.json": "28ad3ff8016c70422b72f0ae89d59553debc015898a67c3179285c2416629772",
+    "project/main/.tenon/verifications.jsonl": "71607a671bdc89236b5c74ad0c6c742b4334fa39df06e6f19a0db1d2ad8bb1ec"
+  },
+  "revision": "sha256:9d1be207b12ff281c3cffcd3793007789ac6a6f14fabe727ee75e3f9894a4f22",
+  "source_files": 3102,
+  "declarations": 3150
+}

@@ -1,0 +1,95 @@
+{
+  "checkpoints": 581,
+  "histogram": {
+    "1": 78,
+    "2": 205,
+    "4": 57,
+    "3": 66,
+    "8": 101,
+    "5": 30,
+    "6": 17,
+    "7": 27
+  },
+  "outcomes": {
+    "success": 509,
+    "failed": 72
+  },
+  "p95_tools": 70.9,
+  "p95_batches": 34.203,
+  "tools": 5017,
+  "reasons": {
+    "unspecified": 719,
+    "capacity": 317,
+    "limit": 66,
+    "pressure": 3,
+    "lookup_switch": 3,
+    "verification": 12,
+    "document_switch": 3
+  },
+  "by_size": {
+    "1": {
+      "n": 78,
+      "failed": 13,
+      "median_ms": 67945.5
+    },
+    "2": {
+      "n": 205,
+      "failed": 15,
+      "median_ms": 83781
+    },
+    "3": {
+      "n": 66,
+      "failed": 7,
+      "median_ms": 85265.0
+    },
+    "4": {
+      "n": 57,
+      "failed": 19,
+      "median_ms": 81677
+    },
+    "5": {
+      "n": 30,
+      "failed": 5,
+      "median_ms": 136577.0
+    },
+    "6": {
+      "n": 17,
+      "failed": 2,
+      "median_ms": 111256
+    },
+    "7": {
+      "n": 27,
+      "failed": 0,
+      "median_ms": 158997
+    },
+    "8": {
+      "n": 101,
+      "failed": 11,
+      "median_ms": 132570
+    }
+  },
+  "no_conflict": [
+    [
+      "stickyKT",
+      "wzTwistedAreaLower",
+      "hausdorff",
+      "separatedSegmentThickening"
+    ],
+    [
+      "stickyKT",
+      "wzTwistedAreaLower",
+      "hausdorff",
+      "separatedSegmentThickening"
+    ]
+  ],
+  "stale_peer": [
+    [
+      "stickyKT"
+    ],
+    [
+      "stickyKT",
+      "hausdorff",
+      "separatedSegmentThickening"
+    ]
+  ]
+}

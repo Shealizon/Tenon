@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="用单侧 Hardy 论文的真实依赖记录，演示 Tenon 如何检查跨工程引用。单文件离线演示，无需模型或 Lean 环境。">
+<title>Tenon · 多智能体证明系统 | 引用实验</title>
+<style>
+:root{
+  --ink:#112447;--sub:#445a79;--blue:#2448d6;--light:#eff4ff;--line:#d9e2f1;
+  --green:#006950;--warm:#9c4311;--mono:Menlo,Consolas,monospace;
+  font:16px/1.65 "Helvetica Neue","PingFang SC","Microsoft YaHei",sans-serif;
+  color:var(--ink);background:#fff;font-synthesis:weight
+}
+*{box-sizing:border-box}
+body,h1,h2,h3,p,figure,ol,ul{margin:0}
+a{color:inherit;text-decoration:none}
+a:focus-visible,summary:focus-visible{outline:3px solid #5271ff;outline-offset:4px}
+a:hover{color:var(--blue)}
+svg{display:block}
+code{font: .9em/1.5 var(--mono);overflow-wrap:anywhere}
+strong,b,h1,h2,h3{font-weight:650}
+main>section,header>div,footer{width:min(1140px,90%);margin:auto}
+header>div,nav,.brand,.chart-head,.receipt-head,.section-head,footer{display:flex;align-items:center}
+header>div,.chart-head,.receipt-head,.section-head,footer{justify-content:space-between}
+header{border-bottom:1px solid var(--line)}
+header>div{height:78px}
+.brand{gap:9px}
+.brand svg{width:34px;height:34px}
+.brand b{font:700 25px/1 "Helvetica Neue",Arial,sans-serif;letter-spacing:-.9px}
+.brand span{font-size:14px;margin-left:6px;color:var(--sub)}
+nav{gap:34px;font-size:15px;font-weight:500}
+nav a{padding:9px 0}
+#trial{display:grid;grid-template-columns: .86fr 1.14fr;gap:6%;padding:clamp(54px,6vw,90px) 0 64px}
+.question{align-self:start;padding-top:14px}
+h1{font-size:clamp(39px,4.2vw,56px);letter-spacing:-.04em;line-height:1.22;font-weight:700}
+.lead{font-size:17px;color:var(--sub);margin:22px 0 31px;line-height:1.85;max-width:27em}
+fieldset{padding:0;margin:0;border:none;min-inline-size:0}
+legend{padding:0;margin:0 0 11px;font-weight:600}
+.options{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.options label{position:relative;cursor:pointer}
+.options input{margin:0;opacity:0;position:absolute}
+.options span{display:flex;align-items:center;gap:10px;padding:13px 10px 13px 16px;border:1px solid #cfd9e7;border-radius:8px;font-size:15px;line-height:1.5}
+.options span::before{content:"";flex-shrink:0;width:13px;height:13px;border-radius:100%;border:1.5px solid #8694b0}
+.options label:hover span{background:#f6f9ff;border-color:#889fdc}
+.options input:checked+span{background:#eef2ff;color:var(--blue);border-color:var(--blue);box-shadow:inset 0 0 0 .4px var(--blue);font-weight:600}
+.options input:checked+span::before{background:var(--blue);box-shadow:inset 0 0 0 3px white;border-color:var(--blue)}
+.options input:focus-visible+span{outline:3px solid #95abf7;outline-offset:3px}
+.caption{font-size:13px;line-height:1.75;color:#576b87}
+.question>.caption{margin-top:17px;max-width:33em}
+.experiment{min-width:0;--lit:var(--blue);--result:var(--green);--wash:#e4f6ed}
+.experiment[data-view="repair"]{--lit:#b74c15;--result:var(--warm);--wash:#fff0df}
+.experiment[data-view="need"]{--lit:#69779b;--result:#495880;--wash:#edf0f8}
+.diagram{background-color:#f0f5ff;background-image:radial-gradient(#d7e1f6 .8px,transparent .8px);background-size:14px 14px;
+  padding:23px clamp(18px,2.5vw,36px) 28px;border:1px solid #d7e3fc;border-radius:15px 15px 0 0}
+.chart-head{gap:10px;font-size:14px;font-weight:600;margin-bottom:29px}
+.chart-head small{font-size:13px;color:var(--green);display:flex;align-items:center;gap:5px;font-weight:500}
+.check{color:var(--green);display:inline-block;width:17px;height:17px;flex-shrink:0}
+.deps{display:grid;grid-template-columns:46% 46%;justify-content:space-between}
+.node{border:1px solid #c4d2ec;background:#fff;border-radius:8px;text-align:left;padding:16px 17px 14px}
+.node b{font-size:17px;display:flex;gap:7px;align-items:center}
+.node code{display:block;font-size:12px;color:var(--sub);padding-top:3px}
+.dep-lines{height:97px;position:relative;color:var(--blue)}
+.dep-lines>svg{width:100%;height:100%;overflow:visible}
+.dep-lines path{fill:none;stroke:currentColor;stroke-width:2;vector-effect:non-scaling-stroke}
+.dep-lines .upstream{color:var(--lit)}
+.experiment:not([data-view="good"]) .upstream{stroke-dasharray:5 5}
+.dep-lines span{position:absolute;top:10px;transform:translateX(-50%);font-size:12px;font-weight:500;
+  line-height:1.6;padding:1px 7px;border-radius:4px;background:#f0f5ff;white-space:nowrap}
+.dep-lines .left{left:23%;color:var(--lit)}
+.dep-lines .right{left:77%}
+.conclusion{width:55%;min-width:220px;margin:auto;border-color:var(--lit)}
+.conclusion b{font-size:18px}
+.receipt{border:1px solid #d7e3fc;border-top:0;border-radius:0 0 15px 15px;padding:19px clamp(18px,2.5vw,36px) 17px;background:white}
+.receipt-head{gap:14px}
+.receipt-head strong{font-size:19px;color:var(--result)}
+.state{background:var(--wash);color:var(--result);font-size:13px;padding:3px 10px;border-radius:5px}
+#meaning{color:var(--sub);margin-top:6px;font-size:15px;min-height:3.3em}
+details{margin-top:12px}
+summary{list-style:none;cursor:pointer;color:var(--blue);font-size:14px;width:fit-content;line-height:1.7;font-weight:500}
+summary::-webkit-details-marker{display:none}
+summary::after{content:"";width:6px;height:6px;border-bottom:1.5px solid;border-right:1.5px solid;display:inline-block;transform:translateY(-3px) rotate(45deg);margin-left:9px}
+details[open] summary::after{transform:rotate(225deg) translate(-1px,-1px)}
+.audit{margin-top:13px;font-size:13px;overflow-wrap:anywhere}
+.audit>div{display:flex;gap:14px;justify-content:space-between;border-top:1px solid var(--line);padding:8px 0}
+.audit code{text-align:right}
+#found{color:var(--result)}
+.audit p{color:var(--sub);margin-top:8px}
+.section-head{align-items:baseline;gap:14px;margin-bottom:32px}
+.section-head h2{font-size:32px;line-height:1.4;letter-spacing:-.02em}
+.section-head p{color:var(--sub);font-size:14px}
+.below{border-top:1px solid var(--line);padding:55px 0 62px}
+.process{display:grid;grid-template-columns:repeat(4,1fr);gap:36px;list-style:none;padding:0;counter-reset:step}
+.process li{counter-increment:step;position:relative}
+.process li::before{content:counter(step);font:600 15px/27px "Helvetica Neue",Arial,sans-serif;background:var(--blue);color:white;text-align:center;width:27px;border-radius:50%;display:block;margin-bottom:15px}
+.process li:not(:last-child)::after{content:"";height:1px;position:absolute;background:#becff8;top:13px;left:38px;right:-25px}
+h3{font-size:18px;margin-bottom:8px}
+.process p,.finding p{font-size:15px;color:var(--sub);line-height:1.8}
+.findings{display:grid;grid-template-columns:1fr 1fr;gap:7%}
+.finding h3{font-size:21px}
+.finding p+p{margin-top:13px}
+.workspaces{display:flex;gap:14px;flex-wrap:wrap;margin:22px 0 17px}
+.workspaces span{font-size:14px;color:var(--sub)}
+.workspaces b{font-size:15px;color:var(--ink);margin-left:3px}
+.bar{height:10px;margin-top:18px;background:#eaf0f9;border-radius:2px}
+.bar i{display:block;height:100%;background:var(--blue);border-radius:2px}
+.bar .old{background:#94a7c8}
+.times{display:flex;justify-content:space-between;margin-top:5px;font-size:14px}
+.finding .caption{font-size:13px;margin-top:20px}
+footer{padding:25px 0 32px;border-top:1px solid var(--line);gap:20px;font-size:13px;color:var(--sub)}
+footer a{white-space:nowrap}
+@media(max-width:1000px){
+  #trial{gap:4%;grid-template-columns:.9fr 1.1fr}
+  .lead{font-size:16px}
+  .options span{font-size:14px;gap:7px;padding:12px 9px}
+  .node{padding:13px 11px}
+  .node b{font-size:16px}
+  .node code{font-size:11px}
+  .process{gap:24px}
+  .process li:not(:last-child)::after{right:-12px}
+}
+@media(max-width:810px){
+  .question{padding-top:0}
+  main>section,header>div,footer{width:min(92%,620px)}
+  header>div{height:65px}
+  nav{gap:18px;font-size:14px}
+  .brand span{display:none}
+  #trial{grid-template-columns:1fr;padding:35px 0 44px;gap:24px}
+  h1{font-size:36px}
+  h1 br{display:none}
+  .lead{max-width:none;line-height:1.65;margin:14px 0 20px;font-size:15px}
+  .question>.caption{max-width:none;margin-top:12px}
+  .options span{padding-left:15px}
+  .process{grid-template-columns:1fr 1fr;gap:25px}
+  .process li::after{display:none}
+  .process li::before{margin-bottom:8px}
+  .below{padding:35px 0 40px}
+  .section-head{display:block;margin-bottom:20px}
+  .section-head h2{font-size:27px}
+  .section-head p{margin-top:8px}
+  .findings{grid-template-columns:1fr;gap:35px}
+}
+@media(max-width:520px){
+  h1 br{display:block}
+  .brand{gap:5px}
+  .brand b{font-size:21px}
+  .brand svg{height:28px;width:28px}
+  nav{gap:12px;font-size:13px}
+  .diagram{padding:15px 12px 18px}
+  .chart-head{font-size:13px;margin-bottom:16px}
+  .chart-head small{font-size:12px}
+  .deps{grid-template-columns:48% 48%}
+  .dep-lines{height:71px}
+  .dep-lines span{top:6px}
+  .node b,.conclusion b{font-size:15px;gap:4px}
+  .node{padding:11px 8px}
+  .node code{font-size:10.5px}
+  .receipt{padding:16px}
+  #meaning{font-size:14px}
+  .process{grid-template-columns:1fr}
+  .process li{padding-left:40px}
+  .process li::before{position:absolute;left:0;top:0}
+  .workspaces{gap:12px}
+  footer{align-items:flex-start}
+}
+@media(max-width:375px){
+ .options span{gap:4px;font-size:13px;padding-left:7px}
+ .chart-head{display:grid;gap:5px}
+ .node code{font-size:10px}
+ nav{font-size:12px;gap:10px}
+}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="ok" viewBox="0 0 20 20"><circle cx="10" cy="10" r="9" fill="#d5f4e8"/>
+    <path d="m5.5 10 3.2 3.2 5.9-6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  </symbol>
+</svg>
+<header id="start"><div>
+  <div class="brand">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36">
+<path fill="#1836ba" d="M2 9.5 18 1l16 8.5v7.3l-16-8.3L2 16.8z"/>
+<path fill="#547dff" d="M2 9.5 18 1l16 8.5-7 3.7-9-4.7-9 4.7z"/>
+<path fill="#294be4" d="m11 17 7-3.8 7 3.8-.1 14.1-7 3.8-6.9-3.8z"/>
+<path fill="#7cacff" d="m11 17 7-3.8 7 3.8-7 3.8z"/>
+<path fill="#1836ba" d="M18 20.8 25 17v14l-7 3.8z"/></svg>
+    <b>Tenon</b><span>多智能体证明系统</span>
+  </div>
+  <nav aria-label="演示导航">
+    <a href="#trial">引用实验</a><a href="#design">系统架构</a><a href="#results">实测结果</a>
+  </nav>
+</div></header>
+<main>
+<section id="trial" aria-labelledby="headline">
+  <div class="question">
+    <h1 id="headline">Lean 核验通过，<br>任务就完成了吗？</h1>
+    <p class="lead">单侧 Hardy 论文的半线性推论依赖两个前提。即使三个声明都通过了 Lean，Tenon 仍会检查证明实际用了哪些前提。</p>
+    <fieldset>
+      <legend>切换跨工程引用记录</legend>
+      <div class="options">
+        <label><input type="radio" name="entry" value="original" checked><span>使用原始记录</span></label>
+        <label><input type="radio" name="entry" value="missing"><span>移除指定引用</span></label>
+        <label><input type="radio" name="entry" value="mismatch"><span>模拟签名不符</span></label>
+        <label><input type="radio" name="entry" value="unaudited"><span>清除审计字段</span></label>
+      </div>
+    </fieldset>
+    <p class="caption">离线演示基于真实核验记录。切换选项只模拟证据的变化，页面不会启动 Lean、调用模型或改写工程。</p>
+    <noscript>浏览器启用 JavaScript 后可以切换这四种记录。</noscript>
+  </div>
+  <figure class="experiment" id="experiment" data-view="good" aria-label="半线性推论依赖图及计划验收结果">
+    <div class="diagram">
+      <div class="chart-head">半线性推论的两个前提<small><svg class="check" aria-hidden="true"><use href="#ok"/></svg>3 条声明通过 Lean</small></div>
+      <div class="deps">
+        <div class="node"><b><svg class="check" aria-hidden="true"><use href="#ok"/></svg>严格唯一性</b><code>hardy#strict</code></div>
+        <div class="node"><b><svg class="check" aria-hidden="true"><use href="#ok"/></svg>差的线性方程</b><code>results#difference</code></div>
+      </div>
+      <div class="dep-lines">
+        <svg aria-hidden="true" viewBox="0 0 500 100" preserveAspectRatio="none">
+          <path class="upstream" d="M115 0 V40 Q115 54 129 54 H250"/>
+          <path d="M385 0 V40 Q385 54 371 54 H250 V96 M243 88 L250 96 L257 88"/>
+        </svg>
+        <span class="left" id="linkLabel">跨工程引用</span><span class="right">本工程引用</span>
+      </div>
+      <div class="node conclusion"><b><svg class="check" aria-hidden="true"><use href="#ok"/></svg>半线性推论</b><code>results#nonlinear</code></div>
+    </div>
+    <figcaption class="receipt">
+      <div role="status" aria-live="polite" aria-atomic="true">
+        <div class="receipt-head"><strong id="verdict">计划验收通过</strong><code id="state" class="state">done</code></div>
+        <p id="meaning">父证明用到了本工程中差的线性方程，也引用了另一个工程中签名一致的严格唯一性定理。</p>
+      </div>
+      <details>
+        <summary>查看核验依据</summary>
+        <div class="audit">
+          <div>本工程引用<code>OneSided.difference</code></div>
+          <div>跨工程前提<code>OneSided.strict_uniqueness</code></div>
+          <div>上游类型摘要<code id="expected">461c2e848436…</code></div>
+          <div>本次导入记录<code id="found">461c2e848436…</code></div>
+          <p>在 <code>Results/Difference.lean</code> 第 261 行，半线性推论调用了 <code>Hardy/Sharp.lean</code> 中的严格唯一性定理。Tenon 从编译后的声明中读取引用，核对全名和类型摘要。</p>
+        </div>
+      </details>
+    </figcaption>
+  </figure>
+</section>
+<section class="below" id="design">
+  <div class="section-head"><h2>从论文到可复查的证明</h2><p>Python 调度 · Lean 4 与 Mathlib 核验 · SQLite 记录进度</p></div>
+  <ol class="process">
+    <li><h3>固定原题</h3><p>Owner 从题面或 TeX 中提取交付清单，记录前提和出处。后续新增的引理单独计数。</p></li>
+    <li><h3>拆分依赖</h3><p>Manager 从结论倒推，多个分支可复用同一引理。每个父命题仍须给出自己的证明。</p></li>
+    <li><h3>并行试证</h3><p>Prover 各自编辑草稿。子命题的类型确定后，可先把它作为参数检查父证明，及早发现接口问题。</p></li>
+    <li><h3>合入与复验</h3><p>真实前提齐备后，程序在副本中核验引用、公理和下游调用。发布时加锁复查版本，交付前独立复验。</p></li>
+  </ol>
+</section>
+<section class="below" id="results">
+  <div class="section-head"><h2>项目规模与调度实测</h2><p>论文工程与性能实验采用不同样本</p></div>
+  <div class="findings">
+    <article class="finding">
+      <h3>4 个工程核验了 1,387 条声明</h3>
+      <p>单侧 Hardy 论文的定理一、定理二和半线性推论均通过 Lean 核验。工作区共登记 489 条定理、565 条引理和 333 条定义。</p>
+      <div class="workspaces"><span>Hardy <b>595</b></span><span>Appell <b>371</b></span><span>Shift <b>279</b></span><span>Results <b>142</b></span></div>
+      <p>热方程分支中，维数至少为二时，有界复势下的一个反例否定了两项全称断言。反例已独立核验，原目标保留为受阻。</p>
+      <p class="caption">全文仍有未完成分支。Lean 核验以形式化声明为准，原文语义另行复核。</p>
+    </article>
+    <article class="finding">
+      <h3>减少重复规划后，13 题仍全部通过</h3>
+      <p>对声明已固定、指引明确的任务直接派工。3 组同题对照中，模型请求从 24 次降至 20 次，Token 消耗减少 22.6%。</p>
+      <div class="bar" aria-hidden="true"><i class="old" style="width:100%"></i></div>
+      <div class="times"><span>优化前总活跃时间</span><b>146.78 秒</b></div>
+      <div class="bar" aria-hidden="true"><i style="width:75.65%"></i></div>
+      <div class="times"><span>优化后总活跃时间</span><b>111.04 秒</b></div>
+      <p class="caption">每组每版各测一次，扣除暂停时间。峰值 RSS 从 1.97 增至 2.33 GiB。结果仅适用于这组样本。</p>
+    </article>
+  </div>
+</section>
+</main>
+<footer><span>Tenon 0.17.0　取自 2026 年 12 月 19 日的工作区与项目实验记录</span><a href="#start">回到顶部</a></footer>
+<script>
+const digest = '461c2e848436af5660a9078b4ef71f72e08a99ca11c26ba746f649f8525ddc7c';
+const required = 'OneSided.strict_uniqueness';
+const samples = {
+  original: {[required]:digest},
+  missing: {},
+  mismatch: {[required]:'0'.repeat(64)},
+  unaudited: null
+};
+const get = id => document.getElementById(id);
+function display(mode) {
+  const imported = samples[mode];
+  const value = imported?.[required];
+  const match = value === digest;
+  const state = match ? 'done' : imported === null ? 'verify' : 'connect';
+  get('experiment').dataset.view = match ? 'good' : imported === null ? 'need' : 'repair';
+  get('state').textContent = state;
+  get('found').textContent = match ? digest.slice(0,12)+'…' : !imported ? '无审计字段' : value ? '000000000000…（模拟）' : '未找到指定引用';
+  get('linkLabel').textContent = match ? '跨工程引用' : !imported ? '未审计' : value ? '签名不符' : '缺少引用';
+  get('verdict').textContent = match ? '计划验收通过' : !imported ? '需要重新核验' : value ? '需要核对版本' : '需要补齐引用';
+  get('meaning').textContent = match
+    ? '父证明用到了本工程中差的线性方程，也引用了另一个工程中签名一致的严格唯一性定理。'
+    : !imported
+    ? '现有记录没有跨工程审计字段，无法判断是否使用了严格唯一性定理。需要带上证明计划重新核验。'
+    : value
+    ? '定理名称相同，但类型摘要与当前上游声明不符。需要核对导入的版本，再复验父证明。'
+    : '审计记录里找不到严格唯一性定理。即使三个声明各自通过 Lean，这条计划依赖仍缺少证据。';
+}
+document.querySelectorAll('input[name="entry"]').forEach(input=>input.addEventListener('change',()=>display(input.value)));
+window.addEventListener('pageshow',()=>display(document.querySelector('input[name="entry"]:checked').value));
+</script>
+</body>
+</html>
