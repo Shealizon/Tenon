@@ -29,7 +29,7 @@ def _blocks(db, project, plan, fixed):
         return {}
     blocks, reports, conflicts = {}, {}, {}
     rows = db.rows("""SELECT id,time,kind,agent,data FROM events WHERE
-        kind IN ('progress_report','invalid_action','issue_resolved','reference_wait','doctor_applied')
+        kind IN ('progress_report','invalid_action','issue_handled','issue_resolved','reference_wait','doctor_applied')
         OR (kind='tool_call' AND json_extract(data,'$.tool') IN ('task.block','task.resume'))
         ORDER BY id""")
     for row in rows:
@@ -82,7 +82,7 @@ def _blocks(db, project, plan, fixed):
             conflicts[key] = match[1].split("、") if match else None
         elif (
             manager
-            and kind == "issue_resolved"
+            and kind in ("issue_handled", "issue_resolved")
             and key in blocks
             and event.get("action") in ("task.block", "blocked")
         ):
@@ -223,17 +223,21 @@ def _papers(db, reason, since):
     return ""
 
 
-def checkpoint_recovery(db, project, plan, fixed=(), *, repaired=()):
+def checkpoint_recovery(db, project, plan, fixed=(), *, repaired=(), duplicates=None):
     """Map goal to new planning evidence, or '' for its propagated parents."""
     blocks = _blocks(db, project, plan, fixed)
     recovered = {}
     for key, wait in blocks.items():
         report = wait["report"]
-        if key in repaired and (
-            report.get("obstacle") == "engineering"
-            or re.search(r"unknown module|模块名|作用域|TopologicalSpace", wait["reason"])
-        ):
+        # _blocks already excludes manual holds, fixed and active work.
+        # A committed interface change is stronger evidence than report prose.
+        if key in repaired:
             recovered[key] = "已修正声明环境，请复用原草稿重新核验。"
+            continue
+        if duplicates and key in duplicates and not wait.get("watched"):
+            recovered[key] = (
+                f"与上级 {duplicates[key]} 的声明类型相同。请直接证明本项，或改用更小的子命题，不能引用上级。"
+            )
             continue
         if wait.get("watched") or report.get("recommendation") != "wait":
             continue

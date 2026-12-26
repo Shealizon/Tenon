@@ -37,12 +37,15 @@ from .declarations import (
     MODULE,
     ProofError,
     StaleCandidate,
+    _DECL,
+    _masked,
     block_file,
     caller_source,
     check_signature,
     dynamic_target,
     extend_target,
     generated_caller,
+    lake_libraries,
     module_imports,
     module_name,
     module_nodes,
@@ -748,6 +751,15 @@ def _support_nodes(goal, target):
     return nodes
 
 
+def _block_library(target):
+    """A Block-like name alone is not evidence that Tenon owns the module."""
+    path = target["file"]
+    if "/Block" in path:
+        library = module_name(path).rpartition(".")[0]
+        if library and path == block_file(library, target["decl"]):
+            return library
+
+
 def _parts(target):
     yield target
     yield from support_modules(target)
@@ -1162,19 +1174,83 @@ class ProofProject:
             )
             return self._ready(revised.report(self.goal))
 
+    @staticmethod
+    def _ancestors(plan, goal):
+        parents, seen = list(plan.parents.get(goal, [])), set()
+        for key in parents:
+            if key not in seen:
+                seen.add(key)
+                yield key
+                parents.extend(plan.parents.get(key, ()))
+
+    def repeated_ancestors(self, plan, keys, *, fixed=()):
+        """Only match identical pending generated claims, never logical equivalence."""
+        signatures = {}
+
+        def signature(key):
+            t = self.targets.get(key)
+            if (
+                not t
+                or key in fixed
+                or key in plan.detached
+                or key in plan.retired
+                or plan.items[key].get("proof")
+                or t.get("kind") == "definition"
+                or t.get("modules")
+                or t.get("refutes")
+                or key + "-refutation" in self.targets
+                or not _block_library(t)
+            ):
+                return None
+            header = t["header"]
+            command = _DECL.search(header)
+            if not command or "«" in header or _masked(header) != header:
+                return None  # Whitespace inside a literal can change the statement.
+            # Ignore auto-imported premise files. Preserve external imports,
+            # namespaces, opened scopes, variables, every binder and result.
+            inputs = {
+                "import " + module_name(self.targets[c]["file"])
+                for c in plan.premises(key)
+                if c in self.targets and self.targets[c].get("kind") != "definition"
+            }
+            lines = map(str.strip, header[: command.start()].splitlines())
+            context = tuple(line for line in lines if line and line not in inputs)
+            return t["workspace"], context, header[command.end() :].split()
+
+        matches = {}
+        for key in keys:
+            claim = signature(key)
+            if not claim:
+                continue
+            for parent in self._ancestors(plan, key):
+                if parent not in signatures:
+                    signatures[parent] = signature(parent)
+                if claim == signatures[parent] and all(
+                    generated_caller(self.targets[k]) for k in (key, parent)
+                ):
+                    matches[key] = parent
+                    break
+        return matches
+
+    def _check_progress(self, plan, new):
+        # Check upward from new claims and any predeclared direct inputs.
+        # An existing repetition must not prevent a genuinely smaller split.
+        candidates = set(new)
+        for key in new:
+            candidates.update(plan.premises(key))
+        for key, parent in self.repeated_ancestors(plan, sorted(candidates)).items():
+            if key in new or parent in new:
+                raise ProofError(
+                    f"{key} 与未完成的上级目标 {parent} 的 Lean 声明类型相同。"
+                    "请直接证明原目标或拆分出更小的步骤，不能反向依赖上级。"
+                )
+
     def route_info(self, goal, plan=None):
         """Return the active scope and its consumers, not retired branches."""
         plan = plan or Plan.load(self.plan)
         if goal not in plan.goals or goal in plan.detached:
             raise ProofError(f"目标不在当前路线中 {goal}")
         item = plan.goals[goal]
-        parents, seen = list(plan.parents.get(goal, [])), set()
-        affected = []
-        for key in parents:
-            if key not in seen:
-                seen.add(key)
-                affected.append(key)
-                parents.extend(plan.parents.get(key, ()))
         history = item.get("routes", [])
         return dict(
             version=len(history) + 1,
@@ -1182,7 +1258,7 @@ class ProofProject:
             via=item.get("via", ""),
             children=item.get("children", []),
             steps=item.get("steps", []),
-            affected=affected,
+            affected=list(self._ancestors(plan, goal)),
             descendants=[k for k, _, used in plan.walk(goal) if not used and k != goal],
         )
 
@@ -1381,12 +1457,32 @@ class ProofProject:
             caller = self.targets.get(goal, target)
             header = caller.get("header") if isinstance(caller, dict) else None
             refs = signature_refs(header) if isinstance(header, str) else set()
+
+            # The plan may omit real edges (e.g. a helper introduced in
+            # another branch). A verified active consumer still preserves
+            # that evidence even when the redundant planning edge goes.
+            def still_used(key):
+                ref = plan.items[key].get("proof")
+                if not ref or plan.states[key] != "done" or not reason.strip():
+                    return False
+                workspace, _, node = ref.partition("#")
+                evidence = plan.projects.get(workspace)
+                if not evidence or plan.items[key].get("children"):
+                    return False
+                for other in current & scope:
+                    source = plan.items[other].get("proof", "")
+                    if plan.states[other] == "done" and source.startswith(workspace + "#"):
+                        caller = source.partition("#")[2]
+                        if caller != node and node in evidence.closure(caller, actual=True):
+                            return True
+                return False
+
             required = [
                 k
                 for k in removed
                 if (plan.items[k].get("proof") or plan.states[k] == "done")
                 and (
-                    k in detached
+                    (k in detached and not still_used(k))
                     or k not in self.targets
                     or plan.states[k] != "done"
                     or self.targets[k]["decl"] in refs
@@ -1421,6 +1517,7 @@ class ProofProject:
                     self.targets[key] = parsed
                 self._normalize_interfaces(revised, new)
                 self._route_imports(revised, goal, *restored, *declarations)
+                self._check_progress(revised, new)
                 self._check_blocks([*declarations, *(k for k in restored if "proof" not in plan.items[k])])
                 revised.save()
                 self._save()
@@ -1482,6 +1579,7 @@ class ProofProject:
             plan = Plan.load(self.plan)
             self._normalize_interfaces(plan, {goal})
             self._route_imports(plan, goal)
+            self._check_progress(plan, {goal})
             self._check_blocks([goal])
             self._save()
 
@@ -1489,30 +1587,42 @@ class ProofProject:
         """Align generated blocks with an unambiguous Lake root, including their callers."""
         if not keys:
             return {}
-        libraries = {}
-        for workspace in {self.targets[k]["workspace"] for k in keys}:
-            root = self._workspace(workspace)
-            config = root / "lakefile.toml"
-            if not config.is_file() or config.is_symlink() or (root / "lakefile.lean").exists():
-                continue
-            text = config.read_text(encoding="utf-8")
-            match = re.search(r'(?m)^\[\[lean_lib\]\]\s+name\s*=\s*"([\w.]+)"', text)
-            if match and text.count("[[lean_lib]]") == 1 and MODULE.fullmatch(match[1]):
-                libraries[workspace] = match[1]
-        # Only modules whose filename Tenon derives from this exact declaration
-        # may be renamed. Never case-fold arbitrary Lean imports or edit sources.
+        workspaces = {self.targets[k]["workspace"] for k in keys}
+        libraries = {w: lake_libraries(self._workspace(w)) for w in workspaces}
+        # Only Tenon's own file/caller pair may move. Track the exact old
+        # module as well as its canonical spelling for dependent imports.
         paths, known = {}, {}
         for k, t in self.targets.items():
-            library = libraries.get(t["workspace"])
-            if not library or "/Block" not in t["file"]:
+            workspace = t["workspace"]
+            roots = libraries.get(workspace)
+            if not roots or not (library := _block_library(t)):
                 continue
-            canonical = block_file(library, t["decl"])
-            if canonical != t["file"]:
-                if k not in keys or canonical.casefold() != t["file"].casefold() or not generated_caller(t):
+            module = module_name(t["file"])
+            if library not in roots:
+                if k not in keys or not generated_caller(t):
                     continue
-                paths[k] = canonical
-            module = module_name(canonical)
-            known[t["workspace"], module.casefold()] = module
+                if len(roots) != 1:
+                    if persist:
+                        continue  # No unambiguous repair for an old checkpoint.
+                    raise ProofError(f"{k} 的 library 应选择当前工程的 Lean 库 " + "、".join(roots))
+                if persist and inside(self._workspace(workspace), t["file"]).exists():
+                    continue
+                paths[k] = block_file(roots[0], t["decl"])
+                known[workspace, module.casefold()] = module_name(paths[k])
+                module = module_name(paths[k])
+            if len(roots) == 1:
+                known[workspace, module.casefold()] = module
+
+        if persist and paths:
+            # Moving a child must not strand a frozen or hand-written caller.
+            moved = {(self.targets[k]["workspace"], module_name(self.targets[k]["file"])): k for k in paths}
+            for key, t in self.targets.items():
+                imports = module_imports(t["header"]) | module_imports(t["check"])
+                used = [name for name in imports if (t["workspace"], name) in moved]
+                if used and (key not in keys or not generated_caller(t)):
+                    for name in used:
+                        paths.pop(moved.pop((t["workspace"], name)))
+                        known.pop((t["workspace"], name.casefold()), None)
 
         updates, report = {}, {}
         for key in sorted(keys):
@@ -1523,6 +1633,8 @@ class ProofProject:
                 for name in module_imports(target["header"]) | module_imports(target["check"])
                 if (canonical := known.get((workspace, name.casefold()))) and name != canonical
             }
+            if aliases and not generated_caller(target):
+                continue
             updated = target
             if aliases or key in paths:
                 updated = dict(

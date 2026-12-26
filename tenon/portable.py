@@ -141,6 +141,26 @@ def file_lock(fd, *, shared=False, blocking=True):
     fcntl.flock(fd, flags if blocking else flags | fcntl.LOCK_NB)
 
 
+def _hold_managed_core():
+    """Keep a shared lease across panels and detached workers using this managed build."""
+    root = Path(__file__).resolve().parents[1]
+    if root.parent.name != "core" or len(root.name) != 20:
+        return None
+    try:
+        lease = os.fdopen(open_local(root / ".lease", os.O_RDONLY), "rb")
+    except FileNotFoundError:
+        return None  # A pre-lease installation is never collected.
+    try:
+        file_lock(lease, shared=True, blocking=False)
+        return lease
+    except BaseException:
+        lease.close()
+        raise
+
+
+_managed_core_lease = _hold_managed_core()
+
+
 def directory_fd(path):
     """Use an explicit lock file where directories cannot take advisory locks."""
     if os.name == "nt":

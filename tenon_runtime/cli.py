@@ -687,7 +687,9 @@ def main(argv=None):
     for name, default in (("run", None), ("home", None), ("json", False)):
         if not hasattr(args, name):
             setattr(args, name, default)
+    configured = "TENON_FEEDBACK_HOME" in os.environ
     try:
+        feedback.configure()
         if getattr(args, "session_key", False):
             with connections.session_key(home_path(args.home), _read_key):
                 return command(args)
@@ -713,3 +715,6 @@ def main(argv=None):
         else:
             print("tenon:", exc, file=sys.stderr)
         return 2
+    finally:
+        if not configured:
+            os.environ.pop("TENON_FEEDBACK_HOME", None)

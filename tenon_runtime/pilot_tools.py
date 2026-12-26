@@ -142,7 +142,7 @@ history 按关键词回看当前对话。activity 查询项目成本、耗时、
 按命题统计的模型耗时是已结束调用的累计时间（可并行重叠），不能当作项目总耗时。
 source 按附件名搜索或按行读。file 留空代表绑定项目的原文，query 非空时忽略行号。
 PDF 附件已按页转为文本。分析时可引用【PDF 第 n 页】，公式、图表和扫描页可能缺失，遇到歧义请核对 TeX 原稿。
-需要新项目或修改现有委托草案 draft 时用 create，value 写完整委托，保留用户范围与假设。title 最多 80 字。只建议，确认后才启动。可同时填写全部设置。未指定时沿用 draft 或用户 preferences，默认 economy，max_agents 为 1–8 默认 4，lean_slots 为 0–8，0 自动，null 沿用。strategy 用 keep 沿用，auto 自动，solo 单智能体，grouped 分组，hierarchical 分层。environment 用 keep 沿用所选环境，默认 mathlib；用户明确要求纯 Lean 时 basic；或使用列出的预设 id；复用本项目已核验成果用 reuse:当前项目id。local 只能用已授权目录，location 默认 keep。attachments 用精确文件名数组，仅选择相关文件，TeX 和 PDF 同版本选 TeX；空数组为不附文件，null 为沿用原选择。models 默认 []，特殊请求时从可用角色、模型中选择。evaluate_on_completion 为是否开启 Doctor 评估，null 沿用。预算 budget 默认 []，用户指定时填写；请求上限、模型调用次数只对应 max_turns，响应轮数只对应 max_responses，二者独立，不要同时设置，除非两者均明确指定。注明订阅保留用 min_remaining_percent，Token 用 max_tokens。数学表达式用 $...$ 排版。可按难度建议请求上限，禁止降低保留比例、替用户关闭限制或绕过预算。已有项目修改预算用 budget 动作，changes 仅含用户明确指定的字段和整数值，明确要求关闭时可填 null（max_turns 除外）。
+需要新项目或修改现有委托草案 draft 时用 create，value 写完整委托，保留用户范围与假设。title 最多 80 字。只建议，确认后才启动。可同时填写全部设置。未指定时沿用 draft 或用户 preferences，默认 economy，max_agents 为 1–8 默认 4，lean_slots 为 0–8，0 自动，null 沿用。strategy 用 keep 沿用，auto 自动，solo 单智能体，grouped 分组，hierarchical 分层。environment 用 keep 沿用所选环境，默认 mathlib；用户明确要求纯 Lean 时 basic；或使用列出的预设 id；复用本项目已核验成果用 reuse:当前项目id。local 只能用已授权目录，location 默认 keep。attachments 用精确文件名数组，仅选择相关文件，TeX 和 PDF 同版本选 TeX；空数组为不附文件，null 为沿用原选择。models 默认 []，特殊请求时从可用角色、模型中选择。evaluate_on_completion 为是否开启 Doctor 评估，null 沿用。预算 budget 默认 []，用户指定时填写；请求上限、模型调用次数只对应 max_turns，响应轮数只对应 max_responses，二者独立，不要同时设置，除非两者均明确指定。注明订阅保留用 min_remaining_percent，Token 用 max_tokens。数学委托用自然语言与 $...$，用户未指定 Lean 接口时不写入未经核验的 Lean 代码。可按难度建议请求上限，禁止降低保留比例、替用户关闭限制或绕过预算。已有项目修改预算用 budget 动作，changes 仅含用户明确指定的字段和整数值，明确要求关闭时可填 null（max_turns 除外）。
 API 费用上限 max_api_cents 以人民币分为单位，1 元等于 100 分，仅用于自动派工。不要索取密钥。
 其他操作用 suggest。mode 值为 fast/economy，concurrency 为模型并发 1–8，lean_concurrency 为 Lean 并发 0–8（0 自动），遵守项目上限 max_agents_limit，rename 为新名称，
 favorite/archive 为 true 或 false，navigate 为 home/pick/source/goals/tree/result/library/presets/journal/report/replay 或命题 key，
@@ -219,7 +219,7 @@ attachment. Empty file means the project manuscript. A query takes precedence ov
 page by number. Equations, images or scans may be absent from extracted text. Check the TeX if unsure.
 
 Use create for a new project or a revision of draft. Include the full task in value with the user's
-scope and assumptions, and a title of at most 80 characters. This is a proposal pending confirmation.
+scope and assumptions, and a title of at most 80 characters. Use mathematical notation instead of unverified Lean syntax unless the user specifies an interface. This is a proposal pending confirmation.
 Preserve draft settings or preferences unless instructed. Default mode economy, max_agents 1–8
 (default 4), lean_slots 0–8 (0 automatic, null unchanged), strategy keep, auto, solo, grouped or
 hierarchical. For environment use keep, mathlib by default, basic for pure Lean, a listed preset id,

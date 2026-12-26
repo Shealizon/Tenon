@@ -40,6 +40,20 @@ class DispatchWait(RunError):
     """Another job still occupies a resource. Return to the live frontier."""
 
 
+# Stable, located elaboration errors. Missing modules, timeouts and resource
+# failures may disappear without any edit to the candidate.
+ELABORATION_ERRORS = (
+    "unexpected token",
+    "unexpected identifier",
+    "failed to synthesize",
+    "Type mismatch",
+    "Application type mismatch",
+    "Function expected",
+    "Unknown identifier",
+    "Unknown constant",
+)
+
+
 def _interface_error(project, task, target, premises, text, first_line, check):
     """Map the actual preview's first error back to the registered declaration."""
     first = min(
@@ -1080,16 +1094,7 @@ class Session:
         if (
             issue
             and issue["location"].get("decl") == target["decl"]
-            and issue["error"].startswith(
-                (
-                    "failed to synthesize",
-                    "Type mismatch",
-                    "Application type mismatch",
-                    "Function expected",
-                    "Unknown identifier",
-                    "Unknown constant",
-                )
-            )
+            and issue["error"].startswith(ELABORATION_ERRORS)
         ):
             return issue["error"]
 

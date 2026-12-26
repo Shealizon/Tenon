@@ -3,10 +3,13 @@
 from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
+import os
+from pathlib import Path
 import sqlite3
 
-from tenon.portable import owned, private_dir
-from .state import RUN_ID, RunError, check_database, encode, home_path, now
+from tenon.portable import owned, private_dir, write_private
+from . import pilot_images
+from .state import RUN_ID, RunError, check_database, default_home, encode, home_path, now
 
 
 SOURCES = ("doctor", "assessment", "manual", "pilot")
@@ -31,13 +34,53 @@ def _status(value):
     return next((key for key, label in STATUSES.items() if label == value), value)
 
 
+def configure():
+    """Opt real CLI/desktop processes into user feedback, including detached workers."""
+    if "TENON_FEEDBACK_HOME" not in os.environ:
+        # No user profile in embedded or isolated test environments.
+        known = any(os.environ.get(k) for k in ("HOME", "USERPROFILE", "XDG_STATE_HOME"))
+        os.environ["TENON_FEEDBACK_HOME"] = str(default_home().expanduser().resolve()) if known else "local"
+
+
+def _root(home):
+    root = os.environ.get("TENON_FEEDBACK_HOME")
+    if not root or root == "local" or os.environ.get("TENON_PRACTICE") == "1":
+        return home_path(home)
+    path = Path(root).expanduser()
+    if not path.is_absolute():
+        raise RunError("TENON_FEEDBACK_HOME 需为绝对目录或 local")
+    return path.resolve()
+
+
+def _scope(home):
+    # Preserve the primary database and its IDs. Other workspaces may have
+    # identical run IDs, even for different projects restored from a snapshot.
+    path = home_path(home)
+    if path == _root(home):
+        return ""
+    return sha256(os.fsencode(os.path.normcase(path))).hexdigest()
+
+
+def _key(home, run):
+    _run(run)
+    return f"{scope}:{run}" if (scope := _scope(home)) else run
+
+
+def _public(row):
+    result = dict(row)
+    scope, _, result["run"] = result["run"].rpartition(":")
+    if scope:
+        result["workspace"] = scope
+    return result
+
+
 @contextmanager
-def _store(home, *, write=False, table="reports"):
+def _store(home, *, write=False, table="reports", local=False):
     # No dependency on a healthy run journal or a mounted project workspace.
-    folder = home_path(home) / "feedback"
+    folder = (home_path(home) if local else _root(home)) / "feedback"
     if write:
         private_dir(folder, parents=True)
-    if folder.is_symlink() or folder.exists() and (not folder.is_dir() or not owned(folder)):
+    if folder.resolve() != folder or folder.exists() and (not folder.is_dir() or not owned(folder)):
         raise RunError("反馈目录不可用")
     path = folder / "history.sqlite3"
     if not check_database(path, "反馈日志不可用", create=write):
@@ -89,7 +132,7 @@ def _run(value):
 
 def save_assessment(home, run, data):
     """Keep the latest Doctor assessment for each run, even if it produced no findings."""
-    _run(run)
+    run = _key(home, run)
     if not (
         isinstance(data, dict)
         and isinstance(data.get("metrics"), dict)
@@ -106,7 +149,7 @@ def save_assessment(home, run, data):
 
 
 def read_assessment(home, run):
-    _run(run)
+    run = _key(home, run)
     with _store(home, table="assessments") as db:
         row = db.execute("SELECT data FROM assessments WHERE run=?", (run,)).fetchone() if db else None
         return json.loads(row["data"]) if row else None
@@ -116,9 +159,9 @@ def _get(db, number, run=None):
     if type(number) is not int or not 0 < number < 2**63:
         raise RunError("反馈编号无效")
     row = db.execute("SELECT * FROM reports WHERE id=?", (number,)).fetchone() if db else None
-    if not row or (run is not None and row["run"] != _run(run)):
+    if not row or (run is not None and row["run"] != run):
         raise RunError("未找到对应反馈")
-    return dict(row)
+    return _public(row)
 
 
 def _event(db, row, actor, before=None, note=""):
@@ -140,6 +183,24 @@ def _event(db, row, actor, before=None, note=""):
     )
 
 
+def _save_images(db, home, number, images):
+    if not images:
+        return
+    root = _root(home)
+    local = home_path(home)
+    if root != local:
+        # Publish only the images approved with this report. Never open the
+        # primary workspace's Pilot store or retain links into another workspace.
+        for key in images:
+            data = pilot_images.read_bytes(local, key)
+            path = pilot_images.image_path(root, key, section="feedback", create=True)
+            if path.exists() or path.is_symlink():
+                pilot_images.read_bytes(root, key, section="feedback")
+            else:
+                write_private(path, data)
+    db.executemany("INSERT INTO images VALUES(?,?)", ((number, key) for key in images))
+
+
 def submit(
     home,
     *,
@@ -156,7 +217,7 @@ def submit(
     images=(),
 ):
     """Return the original report on a retry, preserving operator decisions."""
-    _run(run)
+    run = _key(home, run)
     if source not in SOURCES or category not in CATEGORIES or priority not in PRIORITIES:
         raise RunError("反馈来源、类别或优先级无效")
     title = _text(title, "标题", 256)
@@ -197,7 +258,7 @@ def submit(
             ),
         )
         if not result.rowcount:
-            return dict(
+            return _public(
                 db.execute(
                     """SELECT * FROM reports
                 WHERE run=? AND source=? AND goal=? AND fingerprint=?""",
@@ -205,7 +266,7 @@ def submit(
                 ).fetchone()
             )
         row = _get(db, result.lastrowid)
-        db.executemany("INSERT INTO images VALUES(?,?)", ((row["id"], key) for key in images))
+        _save_images(db, home, row["id"], images)
         _event(db, row, source)
         return row
 
@@ -232,8 +293,68 @@ def update(home, number, *, run=None, status=None, priority=None, note=""):
     ):
         raise RunError("反馈状态或优先级无效")
     with _store(home, write=True) as db:
-        old = _get(db, number, run)
+        old = _get(db, number, _key(home, run) if run is not None else None)
         return _change(db, old, status or old["status"], priority or old["priority"], note)
+
+
+def import_history(home):
+    """Copy a legacy workspace ledger once, without editing its receipts or projects."""
+    if home_path(home) == _root(home):
+        raise RunError("当前工作区已使用本地反馈库，无需导入")
+    ids, added, assessments = {}, 0, 0
+    with _store(home, local=True) as src:
+        if src is None:
+            raise RunError("当前工作区没有旧反馈库")
+        src.execute("BEGIN")
+        tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        with _store(home, write=True) as dest:
+            # Only legacy run IDs belong to this workspace. Never re-import
+            # another workspace's reports from a former shared center.
+            for row in src.execute("SELECT * FROM reports WHERE instr(run, ':')=0 ORDER BY id"):
+                key = _key(home, row["run"])
+                existing = dest.execute(
+                    "SELECT id FROM reports WHERE run=? AND source=? AND goal=? AND fingerprint=?",
+                    (key, row["source"], row["goal"], row["fingerprint"]),
+                ).fetchone()
+                old = row["id"]
+                if existing:
+                    ids[old] = existing[0]
+                    continue
+                ids[old] = dest.execute(
+                    """INSERT INTO reports
+                    (run,goal,source,category,priority,status,title,detail,evidence,suggestion,fingerprint,created,updated)
+                    VALUES (:run,:goal,:source,:category,:priority,:status,:title,:detail,:evidence,
+                            :suggestion,:fingerprint,:created,:updated)""",
+                    dict(row, run=key),
+                ).lastrowid
+                added += 1
+                if "events" in tables:
+                    dest.executemany(
+                        """INSERT INTO events
+                        (feedback_id,time,actor,previous_status,status,previous_priority,priority,note)
+                        VALUES (?,?,?,?,?,?,?,?)""",
+                        src.execute(
+                            """SELECT ?,time,actor,previous_status,status,previous_priority,priority,note
+                            FROM events WHERE feedback_id=? ORDER BY id""",
+                            (ids[old], old),
+                        ),
+                    )
+                if (
+                    "images" in tables
+                    and row["source"] == "pilot"
+                    and row["fingerprint"].startswith("pilot:")
+                ):
+                    images = src.execute("SELECT digest FROM images WHERE feedback_id=?", (old,))
+                    _save_images(dest, home, ids[old], [r[0] for r in images])
+            if "assessments" in tables:
+                for row in src.execute("SELECT run,data FROM assessments WHERE instr(run, ':')=0"):
+                    data = json.loads(row["data"])
+                    data["feedback_ids"] = [ids[number] for number in data["feedback_ids"]]
+                    assessments += dest.execute(
+                        "INSERT OR IGNORE INTO assessments VALUES(?,?)",
+                        (_key(home, row["run"]), encode(data)),
+                    ).rowcount
+    return dict(added=added, existing=len(ids) - added, ids=ids, assessments=assessments)
 
 
 def add_commands(parent, base):
@@ -242,6 +363,7 @@ def add_commands(parent, base):
     def add(name, label):
         return commands.add_parser(name, parents=[base], help=label, description=label)
 
+    add("import", "从当前工作区旧反馈库导入用户反馈中心，保留原库")
     create = add("add", "为 --run 指定的项目登记反馈")
     create.add_argument("--category", choices=CATEGORIES, required=True)
     create.add_argument("--priority", type=str.upper, choices=PRIORITIES, required=True)
@@ -277,19 +399,18 @@ def add_commands(parent, base):
         query.add_argument("--priority", type=str.upper, choices=PRIORITIES)
 
 
-def _rows(db, args):
+def _rows(db, args, home):
     log = args.feedback_action == "log"
     latest = getattr(args, "latest", None)
     where, values = [], []
-    if args.run is not None:
-        _run(args.run)
+    run = _key(home, args.run) if args.run is not None else None
     if latest is not None and not 0 < latest < 2**63:
         raise RunError("--latest 需为正整数")
     if log:
         if not 0 <= args.after < 2**63:
             raise RunError("请使用有效的日志序号")
         if args.number is not None:
-            _get(db, args.number, args.run)
+            _get(db, args.number, run)
             where.append("r.id=?")
             values.append(args.number)
         where.append("e.id>?")
@@ -297,7 +418,7 @@ def _rows(db, args):
     if not db:
         return []
     for key in ("run", "goal", "source", "category", "priority", "status"):
-        value = getattr(args, key)
+        value = run if key == "run" else getattr(args, key)
         if value is not None:
             prefix = "e" if log and key in ("priority", "status") else "r"
             if key == "status" and value in UNREAD:
@@ -320,13 +441,17 @@ def _rows(db, args):
         values.append(latest)
     else:
         sql += " ORDER BY priority,updated DESC,id DESC"
-    return [dict(row) for row in db.execute(sql, values)]
+    return [_public(row) for row in db.execute(sql, values)]
+
+
+def _origin(row):
+    return (row["workspace"][:12] + "/" if "workspace" in row else "") + row["run"]
 
 
 def _summary(row):
     return (
         f"#{row['id']}  {row['priority']}  {STATUSES[row['status']]}  {row['category']}  "
-        f"{row['source']}  {row['run']}  {row['goal'] or '-'}  {row['title']}"
+        f"{row['source']}  {_origin(row)}  {row['goal'] or '-'}  {row['title']}"
     )
 
 
@@ -336,7 +461,7 @@ def _line(event):
         status = f"{event['previous_priority']} {STATUSES[event['previous_status']]} → {status}"
     return (
         f"{event['id']}  {event['time']}  #{event['feedback_id']}  {event['actor']}  "
-        f"{event['run']}  {status}  {event['title']}  {event['note']}"
+        f"{_origin(event)}  {status}  {event['title']}  {event['note']}"
     ).rstrip()
 
 
@@ -463,6 +588,7 @@ def _followup(home, row):
         "manager_state": "已脱离主线",
         "doctor_applied": "再次受阻",
         "issue_opened": "待重新规划",
+        "issue_handled": "问题来源",
         "issue_resolved": "问题来源",
     }
     try:
@@ -485,7 +611,7 @@ def _followup(home, row):
                 AND (kind!='manager_state' OR json_extract(data,'$.status')='abandoned')
                 AND (kind!='doctor_applied' OR json_extract(data,'$.decision')='stop')
                 AND (kind!='issue_opened' OR json_extract(data,'$.reopened')=1)
-                AND (kind!='issue_resolved' OR (json_extract(data,'$.action')='stop'
+                AND (kind NOT IN ('issue_handled','issue_resolved') OR (json_extract(data,'$.action')='stop'
                      AND json_type(data,'$.source')='text' AND source NOT IN ('',?)
                      AND NOT EXISTS (SELECT 1 FROM events boundary WHERE boundary.id>? AND boundary.id<events.id
                         AND boundary.kind IN ('doctor_applied','task_finished','issue_opened')
@@ -497,7 +623,7 @@ def _followup(home, row):
             for e in events:
                 kind = e["kind"]
                 item = dict(event=e["id"], kind=kind, label=labels[kind])
-                if kind == "issue_resolved":
+                if kind in ("issue_handled", "issue_resolved"):
                     item.update(source=e["source"], label=f"{labels[kind]} {e['source']}")
                 elif kind == "manager_state":
                     for change in _replacement_events(db, row["goal"], stop, e, labels):
@@ -510,6 +636,14 @@ def _followup(home, row):
 
 def command(home, args):
     action = args.feedback_action
+    if action == "import":
+        if args.run is not None:
+            raise RunError("按整个工作区导入，请省略 --run")
+        data = import_history(home)
+        return (
+            data,
+            f"导入反馈 {data['added']} 条，跳过已有 {data['existing']} 条，导入评估 {data['assessments']} 份",
+        )
     if action == "report":
         data = read_assessment(home, args.run)
         if data is None:
@@ -539,15 +673,19 @@ def command(home, args):
             mark_read = action == "show" and not getattr(args, "json", True)
         with _store(home, write=mark_read) as db:
             if action in ("list", "log"):
-                rows = _rows(db, args)
+                rows = _rows(db, args, home)
                 render = _summary if action == "list" else _line
                 return rows, "\n".join(_terminal(render(r)) for r in rows) or "暂无反馈记录"
-            row = _get(db, args.number, args.run)
+            row = _get(db, args.number, _key(home, args.run) if args.run is not None else None)
             if mark_read and row["status"] in UNREAD:
                 row = _change(db, row, "read", row["priority"])
             if row["source"] == "pilot":
                 row["images"] = [
-                    str(home_path(home) / "pilot" / "images" / (img[0] + ".png"))
+                    str(
+                        pilot_images.image_path(
+                            _root(home), img[0], section="feedback" if "workspace" in row else "pilot"
+                        )
+                    )
                     for img in db.execute("SELECT digest FROM images WHERE feedback_id=?", (row["id"],))
                 ]
     text = _summary(row)
@@ -557,7 +695,12 @@ def command(home, args):
             text += "\n建议  " + row["suggestion"]
         for image in row.get("images", []):
             text += "\n截图  " + image
-        if row["source"] == "doctor" and row["goal"] and row["fingerprint"].startswith("stop:"):
+        if (
+            row["source"] == "doctor"
+            and row["goal"]
+            and row["fingerprint"].startswith("stop:")
+            and row.get("workspace", "") == _scope(home)
+        ):
             if later := _followup(home, row):
                 row["followup"] = later
                 text += "\n后续  " + " → ".join(f"#{e['event']} {e['label']}" for e in later)

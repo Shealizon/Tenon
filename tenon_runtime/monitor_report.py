@@ -62,7 +62,8 @@ def _metrics(db, state, slots):
     for row in db.execute("""SELECT kind,data FROM events WHERE kind IN
                           ('tool_call','batch_checked','issue_opened','issue_resolved','replanned')"""):
         if row["kind"] not in ("tool_call", "batch_checked"):
-            changes[row["kind"]] += 1
+            if row["kind"] != "issue_resolved" or _json(row["data"]).get("action") == "verified":
+                changes[row["kind"]] += 1
             continue
         data = _json(row["data"])
         if data.get("tool") in ("verify.run", "proof.submit"):

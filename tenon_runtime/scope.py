@@ -437,21 +437,38 @@ def managed_scopes(plan, root):
     return scopes
 
 
-def management_log(db):
+def management_log(db, *, verified=None):
     """Resume from the journal, even when no model sessions are resident."""
-    scopes, issues = {}, {}
+    scopes, issues, handled = {}, {}, set()
     for row in db.rows("""SELECT kind,data FROM events
-            WHERE kind IN ('manager_state','issue_opened','issue_resolved') ORDER BY id"""):
+            WHERE kind IN ('manager_state','issue_opened','issue_handled','issue_resolved') ORDER BY id"""):
         item = json.loads(row["data"])
         goal = item["goal"]
         if row["kind"] == "manager_state":
             scopes[goal] = {k: item[k] for k in ("goal", "level", "version", "parent", "parents", "status")}
         elif row["kind"] == "issue_opened":
+            handled.discard((goal, item["source"]))
             issues[goal, item["source"]] = {
                 k: item[k] for k in ("goal", "source", "detail", "reopened") if k in item
             }
         else:
-            issues.pop((goal, item["source"]), None)
+            key = goal, item["source"]
+            issues.pop(key, None)
+            if row["kind"] == "issue_handled":
+                handled.add(key)
+            else:
+                handled.discard(key)
+    if verified is not None:
+        for goal, source in sorted(handled):
+            if (
+                goal not in verified.detached
+                and source not in verified.detached
+                and goal not in verified.retired
+                and source not in verified.retired
+                and verified.states.get(source) == "done"
+                and verified.states.get(goal) == "done"
+            ):
+                db.event("issue_resolved", "system:verifier", goal=goal, source=source, action="verified")
     return scopes, list(issues.values())
 
 
@@ -519,7 +536,7 @@ def layered_frontier(db, project, report, pending, held, fixed, *, plan=None, sl
     """Keep breadth priority, filling spare slots from frozen direct premises."""
     plan = plan or Plan.load(project.plan)
     scopes = managed_scopes(plan, project.goal)
-    old, issues = management_log(db)
+    old, issues = management_log(db, verified=plan)
     parked = {j["goal"] for j in held}
     working = {j["goal"]: j["state"] for j in pending}
     ready = {t["id"]: t for t in report["ready"]}
@@ -536,7 +553,10 @@ def layered_frontier(db, project, report, pending, held, fixed, *, plan=None, sl
                 and (source not in plan.premises(goal) or not plan.items[source].get("blocked"))
             )
         ):
-            db.event("issue_resolved", **issue)
+            if goal in scopes and plan.states[goal] == "done" and plan.states.get(source) == "done":
+                db.event("issue_resolved", "system:verifier", **issue, action="verified")
+            else:
+                db.event("issue_handled", **issue, action="route")
         elif goal not in fixed and not plan.goals[goal].get("blocked"):
             revisions.add(goal)
             if goal not in ready:

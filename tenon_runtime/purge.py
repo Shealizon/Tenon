@@ -168,9 +168,14 @@ def _remove_threads(home, db, ids, projects, moves):
         return
     # Branches copy message references, and submitted feedback has its own image ledger.
     images.difference_update(_images(db.execute("SELECT names,card FROM messages")))
-    with feedback._store(home, table="images") as reports:
+    with feedback._store(home, table="images", local=True) as reports:
         if reports:
-            images.difference_update(row[0] for row in reports.execute("SELECT digest FROM images"))
+            # Other workspaces publish independent files under feedback/images.
+            rows = reports.execute(
+                """SELECT digest FROM images LEFT JOIN reports ON reports.id=images.feedback_id
+                   WHERE reports.run IS NULL OR instr(reports.run, ':')=0"""
+            )
+            images.difference_update(row[0] for row in rows)
     for digest in images:
         path = home / "pilot" / "images" / (digest + ".png")
         if not path.exists():

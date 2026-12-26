@@ -22,7 +22,7 @@ class WorkspaceTests(TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
-        env = patch.dict(os.environ, TENON_CODEX=sys.executable)
+        env = patch.dict(os.environ, TENON_CODEX=sys.executable, TENON_FEEDBACK_HOME="local")
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop("TENON_TOKEN_FILE", None)

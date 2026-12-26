@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import signal
 import sqlite3
@@ -36,6 +37,7 @@ from .declarations import (
     dynamic_target,
     exact_problem,
     generated_caller,
+    lake_libraries,
     module_imports,
     module_name,
     outputs,
@@ -98,8 +100,8 @@ from .scheduling import (
     effective_mode,
     review_errors,
 )
-from .scope import delivery, latest, layered_frontier, managed_scopes, mandate, materialize
-from .session import DispatchWait, DraftChanged, Session, probe_status
+from .scope import delivery, latest, layered_frontier, managed_scopes, management_log, mandate, materialize
+from .session import ELABORATION_ERRORS, DispatchWait, DraftChanged, Session, probe_status
 from .state import (
     BudgetExhausted,
     Halt,
@@ -985,6 +987,28 @@ def assignments(items, contexts, workers):
     return jobs
 
 
+def _block_file(project, action, decl):
+    library = action.get("library", "")
+    if not library:
+        roots = lake_libraries(project._workspace(action["workspace"]))
+        if len(roots) == 1:
+            library = roots[0]
+    return block_file(library, decl)
+
+
+def header_error(detail, draft):
+    """Only a hint to run the ordinary header probe, never a diagnosis."""
+    first = next(lean_errors(detail or ""), None)
+    if not first:
+        return False
+    file, line, message = first
+    return (
+        file.removeprefix("./") == draft.get("file")
+        and 0 < line < draft["first_proof_line"]
+        and message.startswith(ELABORATION_ERRORS)
+    )
+
+
 def message_of(result):
     text = result.get("message")
     if not isinstance(text, str) or not text.strip():
@@ -1530,6 +1554,27 @@ class Supervisor:
     def _plain(draft):
         return not any(draft.get(k) for k in ("modules", "parts", "reuse", "stale"))
 
+    @classmethod
+    def _same_rejection(cls, rejected, detail, draft, proof):
+        """A negative shortcut only for identical, self-contained inputs."""
+        if not (
+            proof.strip()
+            and proof == rejected.get("proof")
+            and draft.get("base")
+            and draft["base"] == rejected.get("base")
+            and not rejected.get("premises")
+            and cls._plain(rejected)
+            and cls._plain(draft)
+        ):
+            return False
+        first = next(lean_errors(detail or ""), None)
+        return bool(
+            first
+            and first[0].removeprefix("./") == draft.get("file")
+            and first[1] > 0
+            and first[2].startswith((*ELABORATION_ERRORS, "unsolved goals"))
+        )
+
     def _explore(self, job, context, draft, progress):
         hint = job.get("scheduling")
         pool = self._pool
@@ -1685,12 +1730,9 @@ class Supervisor:
                 or rejected.get("outcome") == "interface"
                 or (changed and context["task"].get("premises"))
             )
-            # Adding a def inside the proof will not install a type class
-            # instance needed by the statement. Confirm against the unchanged
-            # header before sending another Flash worker to edit the body.
+            # Only probe after a located error on an unchanged interface.
             if (
                 not probe
-                and compact
                 and rejected.get("proof")
                 and rejected.get("base") == draft["base"]
                 and job["goal"] not in self.fixed
@@ -1698,7 +1740,7 @@ class Supervisor:
                 and self._plain(rejected)
                 and self._plain(draft)
             ):
-                probe = flash.header_instance_error(previous[0]["detail"], draft)
+                probe = header_error(previous[0]["detail"], draft)
             if probe and not (draft["parts"] or context["target"].get("modules")):
                 try:
                     failure = self._preflight(session, draft)
@@ -2037,6 +2079,22 @@ class Supervisor:
             or backup["proof"].strip() == candidate.strip()
         ):
             backup = None
+        if (
+            rejected
+            and not parts
+            and not context["task"].get("premises")
+            and self._same_rejection(rejected, previous[0]["detail"], draft, candidate)
+        ):
+            self.db.event(
+                "candidate_skipped",
+                "system:verifier",
+                goal=job["goal"],
+                job=job["id"],
+                previous=previous[0]["id"],
+                detail="同一输入下的相同草稿已被拒绝",
+            )
+            candidate, saved, outcome = "", False, "stalled"
+            message = "相同草稿已被拒绝，请调整证明或依赖。\n" + previous[0]["detail"][-3600:]
         if backup and not candidate.strip():
             candidate, message, proposed_by = backup["proof"], backup["message"], backup["proposed_by"]
             backup = None
@@ -2724,6 +2782,15 @@ class Supervisor:
         # Import warnings mention even healthy siblings. Matching those can
         # repeatedly pair the same broken candidate with every new arrival.
         files = {file.removeprefix("./") for file, _, _ in lean_errors(str(error))}
+        if not files:
+            # Only identify an exact local producer, never a module prefix.
+            missing = set(re.findall(r"^(?:error: )?unknown module [`']([\w.]+)[`']", str(error), re.M))
+            if missing:
+                for j in batch:
+                    target = self.project.targets[j["goal"]]
+                    for output in outputs(target) + ([target["core"]] if target.get("core") else []):
+                        if module_name(output["file"]) in missing:
+                            files.add(target["file"])
         failed = next(
             (
                 j
@@ -4016,7 +4083,7 @@ class Supervisor:
                         workspace=action["workspace"],
                         decl=decl,
                         header=header,
-                        file=block_file(action["library"], decl),
+                        file=_block_file(self.project, action, decl),
                     )
                 )
 
@@ -4173,7 +4240,7 @@ class Supervisor:
                     raise RunError("已有固定声明，不允许改写")
                 target = {k: action[k] for k in ("workspace", "decl", "header")}
                 if kind == "declare":
-                    target["file"] = block_file(action["library"], target["decl"])
+                    target["file"] = _block_file(self.project, action, target["decl"])
                     modules = {
                         module_name(t["file"])
                         for t in contexts[goal]["task"].get("inputs", [])
@@ -4613,7 +4680,7 @@ class Supervisor:
                     return True
                 return "Doctor 诊断建议（仅供参考，保留原命题与已核验成果） " + text
             for issue in issues:
-                self.db.event("issue_resolved", session.actor.name, **issue, action=decision, job=job_id)
+                self.db.event("issue_handled", session.actor.name, **issue, action=decision, job=job_id)
         if decision == "stop":
             self._notify_doctor(key)
         return True
@@ -4782,8 +4849,7 @@ class Supervisor:
     def _restore_branches(self):
         """Reconcile old checkpoints once, after submission recovery and before dispatch."""
         if (
-            not self.layered
-            or self.project.reopened_scopes
+            self.project.reopened_scopes
             or self.db.has_messages()
             or any(d["state"] == "pending" for d in self.db.decisions())
         ):
@@ -4802,7 +4868,7 @@ class Supervisor:
                     changes=changes,
                     detail="已修正未发布的声明环境，等待重新核验",
                 )
-            if not any(g.get("blocked") for g in plan.goals.values()):
+            if not self.layered or not any(g.get("blocked") for g in plan.goals.values()):
                 return
             for key, parent in self.project.reconnect_refutations().items():
                 self.db.event(
@@ -4825,10 +4891,47 @@ class Supervisor:
                         detail="恢复未完成的否定检验。可用 route 拆分辅助项，否定声明固定，"
                         "本层 decl、header 留空。" + (rows[0]["detail"] or "")[:1800],
                     )
+            plan = self.project.load_plan()
+            matches = self.project.repeated_ancestors(
+                plan,
+                (k for k, v in plan.goals.items() if v.get("blocked") and k not in repaired),
+                fixed=self.fixed | set(self.given),
+            )
+            unseen = {}
+            for key, parent in matches.items():
+                fp = self._signature(
+                    [
+                        key,
+                        parent,
+                        self.project.targets[key]["header"],
+                        self.project.targets[parent]["header"],
+                        plan.items[key].get("children", []),
+                    ]
+                )
+                if not self.db.rows(
+                    "SELECT 1 FROM events WHERE kind='duplicate_ancestor' AND json_extract(data,'$.fingerprint')=? LIMIT 1",
+                    (fp,),
+                ):
+                    unseen[key] = fp
             changes = checkpoint_recovery(
-                self.db, self.project, self.project.load_plan(), self.fixed, repaired=repaired
+                self.db,
+                self.project,
+                plan,
+                self.fixed,
+                repaired=repaired,
+                duplicates={k: matches[k] for k in unseen},
             )
             self._reopen(changes, "checkpoint")
+            for key in unseen:
+                if changes.get(key):
+                    self.db.event(
+                        "duplicate_ancestor",
+                        "system:scheduler",
+                        goal=key,
+                        parent=matches[key],
+                        fingerprint=unseen[key],
+                        detail=changes[key],
+                    )
 
     def _retry_changed(self, running):
         """Reopen a specific block once, only on observable new evidence."""
@@ -5013,7 +5116,7 @@ class Supervisor:
             feedback = bounded_result("reference.acquire", result)
         return feedback
 
-    def _retry_flash_header(self, session, key):
+    def _retry_header(self, session, key, *, incident=None):
         """Return a model's own unpublished, unusable signature to its Manager
         once. The Owner's statement, plan and proven inputs never change."""
         if (
@@ -5026,25 +5129,37 @@ class Supervisor:
         states = {r["state"] for r in self.db.rows("SELECT DISTINCT state FROM jobs WHERE goal=?", (key,))}
         if "rejected" not in states or states.intersection(("accepted", "conditional", "invalidated")):
             return False
-        # A restart between Doctor and Manager must not lose a replan. Check
-        # both the decision and its application against the exact same base.
-        doctor = self.db.rows(
-            """SELECT kind, data FROM events WHERE agent=?
-            AND kind IN ('doctor_decision','doctor_applied') ORDER BY id DESC LIMIT 2""",
-            ("doctor:" + key,),
-        )
-        if [r["kind"] for r in doctor] != ["doctor_applied", "doctor_decision"]:
-            return False
-        applied, advised = (json.loads(r["data"]) for r in doctor)
-        version = advised.get("version")
+        # A current, located draft error can trigger an independent
+        # probe even in solo mode. Never trust agent prose as evidence.
         if (
-            not version
-            or not applied.get("fingerprint")
-            or applied["fingerprint"] != advised.get("fingerprint")
-            or applied.get("decision") != "replan"
-            or advised.get("decision") != "replan"
+            incident
+            and key in self.project.targets
+            and incident.get("location", {}).get("decl") == self.project.targets[key]["decl"]
         ):
-            return False
+            version = self._diagnosis_version(key, Plan.load(self.project.plan))
+            if not version or self.project.premises(key):
+                return False
+            advised = {}
+        else:
+            # A restart between Doctor and Manager must not lose a replan. Check
+            # both the decision and its application against the exact same base.
+            doctor = self.db.rows(
+                """SELECT kind, data FROM events WHERE agent=?
+                AND kind IN ('doctor_decision','doctor_applied') ORDER BY id DESC LIMIT 2""",
+                ("doctor:" + key,),
+            )
+            if [r["kind"] for r in doctor] != ["doctor_applied", "doctor_decision"]:
+                return False
+            applied, advised = (json.loads(r["data"]) for r in doctor)
+            version = advised.get("version")
+            if (
+                not version
+                or not applied.get("fingerprint")
+                or applied["fingerprint"] != advised.get("fingerprint")
+                or applied.get("decision") != "replan"
+                or advised.get("decision") != "replan"
+            ):
+                return False
         if self.db.rows(
             """SELECT 1 FROM events WHERE kind IN ('accepted','conditional')
                            AND json_extract(data,'$.goal')=? LIMIT 1""",
@@ -5178,13 +5293,26 @@ class Supervisor:
         previous_error = None
         scope = next(iter(contexts)) if len(contexts) == 1 and name.startswith("manager:") else None
         diagnosed = False
+        incident = own_failure.get(scope, {}).get("incident") or {}
         if scope in own_failure:
+            if (
+                incident.get("location", {}).get("decl")
+                and contexts[scope].get("target")
+                and self._retry_header(session, scope, incident=incident)
+            ):
+                return
             advice = self._rescue(session, scope, contexts[scope], own_failure[scope]["detail"])
             if advice is True:
                 return
             if advice:
                 feedback, diagnosed = advice, True
-        if compact and scope and contexts[scope].get("target") and self._retry_flash_header(session, scope):
+        if (
+            scope
+            and (compact or scope in own_failure)
+            and not incident.get("location", {}).get("decl")
+            and contexts[scope].get("target")
+            and self._retry_header(session, scope)
+        ):
             return
 
         brief = latest(self.db, "brief")
@@ -5254,7 +5382,7 @@ class Supervisor:
                         with self.queue.commit():
                             self.control.checkpoint()
                             for issue in issues:
-                                self.db.event("issue_resolved", name, **issue, action="wait")
+                                self.db.event("issue_handled", name, **issue, action="wait")
                         return
                     advice = self._rescue(
                         session,
@@ -5315,7 +5443,7 @@ class Supervisor:
                             self._watch_papers(scope, contexts[scope].get("missing_papers"))
                         for context in contexts.values():
                             for issue in context.get("manager", {}).get("issues", []):
-                                self.db.event("issue_resolved", name, **issue, action=action["kind"])
+                                self.db.event("issue_handled", name, **issue, action=action["kind"])
                 # Network and extraction run after releasing both the model
                 # slot and the writer gate. Only this planning dialogue waits.
                 if acquiring:
@@ -5501,6 +5629,8 @@ class Supervisor:
                     continue
                 for job in self.db.rows("SELECT * FROM jobs WHERE state='awaiting_review'"):
                     self.db.job(job, "accepted", job["detail"])
+                if self.layered:
+                    management_log(self.db, verified=self.project.load_plan())
                 self.db.event(
                     "verified",
                     "system:verifier",
@@ -5700,7 +5830,7 @@ def launch(db, extra_turns=0, *, fresh=False, fresh_task=None, plan_task=None, r
         db.start(
             extra_turns=extra_turns, fresh=fresh, fresh_task=fresh_task, plan_task=plan_task, recheck=recheck
         )
-        inherited = {"TENON_BACKGROUND_CACHE", "TENON_PRACTICE"}
+        inherited = {"TENON_BACKGROUND_CACHE", "TENON_PRACTICE", "TENON_FEEDBACK_HOME"}
         env = {
             k: v
             for k, v in worker_environment().items()
