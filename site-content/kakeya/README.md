@@ -1,6 +1,6 @@
 # 三维挂谷 · 五阶段验收
 
-[交互对比](index.html) · [指标明细](comparison.json) · [原始复盘](../20261222-kakeya-retro/README.md) · [Lean 源码包](Kakeya.lean.zip) · [原项目完整性](integrity.json)
+[交互式证明回放](https://shealizon.github.io/Tenon-Panel/examples/kakeya/?opening=home&play=1&lang=zh-CN) · [指标明细](comparison.json) · [Lean 源码包](Kakeya.lean.zip) · [原项目完整性](integrity.json)
 
 2026 年 12 月 22 日。项目 `20261218-195504-230625c998`。旧版取调整前留存的代码，新旧测试使用原工程的独立副本。发布、故障注入及预设导入均隔离。原项目数据库、交付清单、范围、计划、节点、核验记录的摘要与试验前一致。3,102 份源码及工程配置与 3,150 条声明的绑定共同重算，修订指纹与最终核验记录一致。
 
