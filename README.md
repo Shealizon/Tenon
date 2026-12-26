@@ -165,8 +165,7 @@ Use `--environment` with the path to an existing Lake project in place of `--sys
 
 ## FAQ
 
-<details open>
-<summary>Q: Why formalize a proof?</summary>
+### Q: Why formalize a proof?
 
 A: First and foremost, to check that it’s correct. Formalizing a mathematical proof in Lean amounts to writing out a rigorous proof in computer code. If the statement and hypotheses match the paper and Lean verifies the complete proof, the theorem holds under those hypotheses. Even papers in the best journals occasionally have minor errors, typos or missing hypotheses. Formalizing the argument means sorting these out. A referee might find it useful to check a proof this way. (With AI now so widely used in writing mathematics papers, I think the quality of the writing and the way the argument is presented matter just as much.)
 
@@ -174,41 +173,27 @@ Formalization can sometimes help generalize a result. Suppose, for instance, tha
 
 Tenon also shows which lemmas a theorem actually uses. I find this quite helpful when I want to look something up or change part of a proof. When working through a course or a paper, following these dependencies in the panel and discussing the argument with the assistant can lead to a better understanding of the material.
 
-</details>
-
-<details>
-<summary>Q: Why not just ask the same AI model directly?</summary>
+### Q: Why not just ask the same AI model directly?
 
 A: The reason is simple. On many tasks, Tenon is faster, has a higher success rate and uses fewer tokens. When I started the project, my aim was to outperform a single agent (which was allowed to start subagents). On some tasks, Tenon ended up outperforming a single agent by a wide margin. It also outperformed several similar agent architectures in comparative trials. It displays the dependencies between proofs as a directed acyclic graph (DAG). Project management and proof reuse help avoid repeating work.
 
-</details>
-
-<details>
-<summary>Q: How large a project can Tenon handle?</summary>
+### Q: How large a project can Tenon handle?
 
 A: I used Tenon to formalize the proof of the three-dimensional Kakeya conjecture. My main reference was the [49-page streamlined proof by Guth, Wang and Zahl](https://arxiv.org/abs/2601.14411v2). Several key estimates come from two earlier papers by Wang and Zahl. The formalization also includes proofs of the results needed from those papers. [The run](https://shealizon.github.io/Tenon-Panel/examples/kakeya/?opening=home&play=1&lang=en) took 37 hours and 32 minutes, excluding pauses. Four estimates for families of tubes and three dimension results passed Lean’s checks. The published [main and supplementary Lean libraries](https://github.com/Shealizon/Kakeya-Lean/tree/0a7ddbf37d0f396c23ef3a04b94c9d6b361b4fb7) total 176,302 lines.
 
-</details>
-
-<details>
-<summary>Q: Can I use it for original mathematical research?</summary>
+### Q: Can I use it for original mathematical research?
 
 A: I think it has that potential. Halfway through writing a paper, I sometimes find myself thinking that the main theorem should follow if only I could get a certain estimate. There are really two questions here. Can I prove the estimate? And how strong an estimate do I actually need for the main theorem? In Tenon, some agents can work on the estimate while others assume it holds for the time being and carry on with the proof. For instance, a factor of $\log N$ that’s been hard to remove might be absorbed by a spare factor of $N^{-\delta}$ with $\delta>0$ later in the argument. In that case the bound I already have is enough.
 
 Even if the main theorem is still out of reach, a rigorous reduction to one or two precise lemmas is progress in its own right. It’s easy enough to write “It suffices to prove the following lemma” in a draft. Sometimes it takes another fifteen pages to justify the word “suffices.”
 
-</details>
-
-<details>
-<summary>Q: Do I have to prove everything from first principles every time?</summary>
+### Q: Do I have to prove everything from first principles every time?
 
 A: For a complete proof, the first time around, yes. A proof can rely on many elementary results, and Lean needs proofs of those as well. Taking even one false lemma for granted can lead to a completely wrong conclusion. How far back I need to go depends a good deal on what’s already in the libraries for that field. I can cite a theorem from Mathlib directly. But there are still gaps in Lean’s libraries in many areas, so even a simple theorem may take quite a bit of groundwork.
 
 Tenon lets me collect results into a preset and use them in later projects in the same field without writing the Lean proofs again. For instance, I can use the [volume estimate for families of tubes](https://github.com/Shealizon/Kakeya-Lean/blob/0a7ddbf37d0f396c23ef3a04b94c9d6b361b4fb7/KakeyaTest.lean#L27-L36) from the Kakeya project on its own. The longer I work in one area, the more results I have to draw on, which often simplifies later proofs. In that sense, a preset is an asset that grows more useful as I add to it.
 
 Sometimes I’m only interested in how the main results of a paper depend on one another. In principle, I can ask Tenon to take a few elementary theorems as given and check whether the remaining conclusions follow from them. There’s no standard procedure for this yet. I may add explicit support for it in a future version.
-
-</details>
 
 ## Architecture and agent APIs
 
