@@ -288,7 +288,8 @@ def claim_index(home, key):
     with _read(home, key) as (folder, db, row):
         if not _local_owner(folder, db):
             raise RunError("无法查阅此项目")
-        plan = _json(row.get("config")).get("plan")
+        config = _json(row.get("config"))
+        plan = config.get("plan")
         scope = db.execute(
             "SELECT id,time,data FROM events WHERE kind='commission' ORDER BY id LIMIT 1"
         ).fetchone()
@@ -313,6 +314,15 @@ def claim_index(home, key):
     )
     number(view)
     view["goals"] = {k: {field: g.get(field) for field in (*fields, "display_id")} for k, g in goals.items()}
+    if (config.get("prior_proofs") or {}).keys() - {g.get("proof") for g in goals.values()}:
+        prior = snapshot(home, key).get("proof_dependencies", {}).get("nodes", {})
+        if prior:
+            view["proof_dependencies"] = dict(
+                nodes={
+                    k: _fields(g, (*fields, "display_id", "version", "short_name", "verified"))
+                    for k, g in prior.items()
+                }
+            )
     return view
 
 
@@ -1397,12 +1407,13 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
     _timeline(goals, events, set(fixed), truncated)
     receipt = _delivery(folder, row, commission)
     integrity = None
+    checked = {}
     if row["state"] == "completed":
         from .monitor_library import delivery_current
 
         if not receipt or not receipt.get("accepted"):
             integrity = "missing"
-        elif not delivery_current(folder, config, meta, commission):
+        elif not delivery_current(folder, config, meta, commission, checked=checked):
             integrity = "changed"
             receipt = None
     view = dict(
@@ -1454,9 +1465,10 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
         delivery=receipt,
         integrity=integrity,
     )
-    from .graph import project
+    from .graph import add_reuse, project
 
     # A delta has no split prefix. Its recipient already has the original order.
+    add_reuse(folder, config, meta, view, checked)
     project(view, meta.get("targets", {}), held, numbered=not recent)
     return view
 
@@ -1721,13 +1733,17 @@ def _read_definitions(base, workspaces, header, decl, module, templates):
 def definitions(home, run_id, goal):
     """Resolve only definitions reachable from one visible declaration."""
     with _read(Path(home).expanduser().resolve(), run_id) as (folder, _, row):
-        plan = _json(row.get("config")).get("plan")
+        config = _json(row.get("config"))
+        plan = config.get("plan")
         root = row["goal"]
     project = folder / "project"
     meta = _file(project, ".proof-project.json")
     if not plan or meta.get("plan") != plan:
         raise RunError("未找到目标计划")
     entry = _goals(folder, plan, root, meta).get(goal)
+    if entry is None and config.get("prior_proofs"):
+        dependencies = snapshot(home, run_id).get("proof_dependencies", {})
+        entry = dependencies.get("nodes", {}).get(goal)
     workspaces = meta.get("workspaces", [])
     if not entry or not entry["header"] or entry["workspace"] not in workspaces:
         raise RunError("未找到目标声明")

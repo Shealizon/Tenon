@@ -281,8 +281,12 @@ def _evidence(root, run_id, hashes):
         checks, _ = _ledger(state / "operations.jsonl")
     except (OSError, RunError):
         return nodes, {}
+    return nodes, _verified(state, run_id, hashes, nodes, _digest(raw), audits, checks)
+
+
+def _verified(state, run_id, hashes, nodes, nodes_hash, audits, checks):
+    """Tie the current declaration, its source bytes and the verifier operation together."""
     verified, manifests = {}, {}
-    nodes_hash = _digest(raw)
     for key, node in nodes.items():
         name, file = node.get("lean_decl_name"), node.get("lean_file")
         audit = audits.get(key, {})
@@ -316,7 +320,7 @@ def _evidence(root, run_id, hashes):
         manifest = manifests[snapshot]
         if manifest.get(".tenon/nodes.json") == nodes_hash and manifest.get(file) == hashes[file]:
             verified[key] = check["tool"]
-    return nodes, verified
+    return verified
 
 
 @lru_cache(maxsize=4)
@@ -331,7 +335,7 @@ def _document_hash(path, stamp):
     return digest.hexdigest()
 
 
-def delivery_current(folder, config, meta, commission=None):
+def delivery_current(folder, config, meta, commission=None, *, checked=None):
     """Compare the last checked source snapshots without launching Lean or writing locks."""
     from .scope import matches_rules
 
@@ -388,10 +392,13 @@ def delivery_current(folder, config, meta, commission=None):
                 if not (_safe_name(relative) or relative in (".tenon/nodes.json", ".tenon/workspace.json")):
                     return False
                 path = root / relative
-                if not _stamp(path) or _digest(_bytes(path)) != digest:
+                stamp = _stamp(path)
+                if not stamp or _digest(_read_bytes(path, stamp)) != digest:
                     return False
             if any(path.relative_to(root).as_posix() not in manifest for path in _files(root)):
                 return False
+            if checked is not None:
+                checked[name] = manifest
         return bool(spaces)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RunError):
         return False

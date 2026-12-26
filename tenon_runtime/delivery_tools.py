@@ -45,20 +45,23 @@ def _project(home, run):
     return folder, config, data, goals, roots
 
 
-def _records(root, run):
+def _records(root, run, *, checked=None, verified_only=False):
     # Identical source and declaration bindings to kernel_gate.revision. A stale
     # successful line or an old workspace copied into the project is not evidence.
-    manifest = _manifest(root)
+    # The monitor may already have checked this exact manifest in delivery_current.
+    manifest = checked if checked is not None else _manifest(root)
     if ".tenon/nodes.json" not in manifest:
         raise RunError(STALE)
     sources = {}
     for path, digest in manifest.items():
         if path in (".tenon/nodes.json", ".tenon/workspace.json"):
             continue
-        if not library._safe_name(path) or library._digest(library._bytes(root / path)) != digest:
+        if not library._safe_name(path) or (
+            checked is None and library._digest(library._bytes(root / path)) != digest
+        ):
             raise RunError(STALE)
         sources[path] = digest
-    if any(p.relative_to(root).as_posix() not in sources for p in library._files(root)):
+    if checked is None and any(p.relative_to(root).as_posix() not in sources for p in library._files(root)):
         raise RunError(STALE)
     raw = library._bytes(root / ".tenon/nodes.json")
     if library._digest(raw) != manifest[".tenon/nodes.json"]:
@@ -74,6 +77,12 @@ def _records(root, run):
     }
     revision = "sha256:" + kernel_gate.fingerprint([sources, bindings])
     entries, _ = library._ledger(root / ".tenon/verifications.jsonl")
+    if verified_only:
+        checks, _ = library._ledger(root / ".tenon/operations.jsonl")
+        verified = library._verified(
+            root / ".tenon", run, sources, nodes, manifest[".tenon/nodes.json"], entries, checks
+        )
+        nodes = {key: nodes[key] for key in verified if isinstance(entries[key]["direct_refs"], list)}
     records = {}
     for key, n in nodes.items():
         entry = entries.get(key, {})
@@ -89,7 +98,7 @@ def _records(root, run):
             or entry.get("has_sorry") is not ("sorryAx" in axs)
         ):
             continue
-        records[key] = dict(entry, node=key, decl=decl, file=n["lean_file"])
+        records[key] = dict(entry, node=key, decl=decl, file=n["lean_file"], binding=n)
     return records
 
 
@@ -109,26 +118,38 @@ def _path(records, ref, axiom):
     return path + [axiom]
 
 
-def axiom_audit(home, run, *, goal=None, axiom=None, fingerprint=None):
-    """Only explicit path requests need Lean. Summary uses the existing kernel evidence."""
-    folder, _, data, goals, roots = _project(home, run)
-    if fingerprint is not None and fingerprint != data.get("fingerprint"):
-        raise RunError(STALE)
+def proof_calls(roots, run, *, checked=None, verified_only=True):
+    """Resolve direct kernel calls by workspace and node, or by unique external signature."""
     records, by_name = {}, defaultdict(list)
     for workspace, root in roots.items():
         if not (root / ".tenon/verifications.jsonl").exists():
             continue
-        for key, item in _records(root, run).items():
+        rows = _records(root, run, checked=(checked or {}).get(workspace), verified_only=verified_only)
+        for key, item in rows.items():
             ref = workspace + "#" + key
             records[ref] = item
             by_name[item["decl"]].append(ref)
     for ref, item in records.items():
         space = ref.partition("#")[0]
         calls = [space + "#" + key for key in item["direct_refs"] or ()]
-        for name in item["external_refs"] or {}:
-            if len(by_name[name]) == 1:
-                calls.extend(by_name[name])
-        item["calls"] = sorted(c for c in calls if c in records)
+        for name, signature in (item["external_refs"] or {}).items():
+            matches = by_name.get(name, ())
+            if (
+                len(matches) == 1
+                and signature
+                and records[matches[0]]["binding"].get("header_hash") == signature
+            ):
+                calls.append(matches[0])
+        item["calls"] = sorted({c for c in calls if c in records})
+    return records
+
+
+def axiom_audit(home, run, *, goal=None, axiom=None, fingerprint=None):
+    """Only explicit path requests need Lean. Summary uses the existing kernel evidence."""
+    folder, _, data, goals, roots = _project(home, run)
+    if fingerprint is not None and fingerprint != data.get("fingerprint"):
+        raise RunError(STALE)
+    records = proof_calls(roots, run, verified_only=False)
     rows, seen, targets = [], set(), {}
     for entry in data["items"]:
         key = entry["goal"]

@@ -7,6 +7,8 @@ import unittest
 from unittest.mock import patch
 
 from tenon_runtime import commission, revisions, scope
+from tenon_runtime.graph import graph
+from tenon_runtime.monitor_data import claim_index, snapshot
 from tenon_runtime.proof import ProofProject, ProofError
 from tenon_runtime.runtime import Supervisor
 from tenon_runtime.state import Journal, RunError
@@ -148,6 +150,11 @@ class RevisionLeanTests(unittest.TestCase):
         self.assertEqual(
             [i["evidence"]["calls"] for i in receipt["items"]], [[], ["nat_zero"], ["nat_zero"], []]
         )
+        view = snapshot(self.home, self.db.id)
+        self.assertEqual(list(view["proof_dependencies"]["nodes"]), ["nat_zero"])
+        self.assertEqual(
+            view["proof_dependencies"]["edges"], {"successors": ["nat_zero"], "boundary": ["nat_zero"]}
+        )
         # Editing one statement invalidates its receipt, not the other goals.
         import json
 
@@ -236,13 +243,49 @@ class RevisionLeanTests(unittest.TestCase):
         self.extend("required", "Main.nat_add_zero")
         result = self.verify()
         self.assertEqual(result["reuse"][0]["usage"], "direct")
-        from tenon_runtime.monitor_data import snapshot
         from tenon_runtime.monitor_report import verified_sources
         import json
 
         view = snapshot(self.home, self.db.id, interactive=True)
         self.assertFalse(view.get("integrity"))
         self.assertEqual(view["delivery"]["reuse"], result["reuse"])
+        self.assertNotIn("nat_add_zero", view["goals"])
+        self.assertEqual(view["goals"]["add_m"]["children"], [])
+        prior = view["proof_dependencies"]["nodes"]["nat_add_zero"]
+        self.assertEqual((prior["version"], prior["display_id"]), (1, "T02"))
+        self.assertIn("theorem Main.nat_add_zero", prior["header"])
+        self.assertNotIn("exact", prior["header"])
+        self.assertEqual(graph(view, node="T02", dependents=True, depth=1)["nodes"][0]["id"], "add_m")
+        self.assertEqual(graph(view, node="T01", dependencies=True)["nodes"][-1]["id"], "nat_add_zero")
+        self.assertEqual(view["goals"]["add_m"]["children"], [])
+        catalog = claim_index(self.home, self.db.id)
+        self.assertEqual(catalog["proof_dependencies"]["nodes"]["nat_add_zero"]["display_id"], "T02")
+        self.assertNotIn("header", catalog["proof_dependencies"]["nodes"]["nat_add_zero"])
+        # An optional archive supplies only the display title. A missing
+        # kernel call or a source from another run must remove the edge itself.
+        archive = self.db.path / "revisions/v1/history.json"
+        saved = archive.read_bytes()
+        archive.unlink()
+        detached = snapshot(self.home, self.db.id)["proof_dependencies"]["nodes"]["nat_add_zero"]
+        self.assertEqual(detached["display_id"], prior["display_id"])
+        self.assertEqual(detached["version"], 1)
+        archive.write_bytes(saved)
+        log = self.db.project / "main/.tenon/verifications.jsonl"
+        original_log = log.read_bytes()
+        lines = original_log.splitlines()
+        for key, field, invalid in (
+            ("nat_add_zero", "call_id", "missing"),
+            ("nat_add_zero", "run_id", "another-run"),
+            ("nat_add_zero", "has_sorry", True),
+            ("add_m", "direct_refs", []),
+        ):
+            with self.subTest(goal=key, field=field):
+                latest = next(r for r in map(json.loads, reversed(lines)) if r["node_id"] == key)
+                latest[field] = invalid
+                log.write_bytes(original_log + json.dumps(latest).encode() + b"\n")
+                self.assertNotIn("proof_dependencies", snapshot(self.home, self.db.id))
+        log.write_bytes(original_log)
+        self.assertIn("proof_dependencies", snapshot(self.home, self.db.id))
         self.assertTrue(verified_sources(self.home, self.db.id)[1])
         # Source snapshots stay byte-identical when only the plan's rules change.
         # The UI and project exporter must invalidate that receipt as well.
@@ -273,12 +316,14 @@ class RevisionLeanTests(unittest.TestCase):
         self.assertFalse(verified_sources(self.home, self.db.id)[1])
         file.write_bytes(original)
         (self.db.project / "main/Main/nat_add_zero.lean").unlink()
+        self.assertNotIn("proof_dependencies", snapshot(self.home, self.db.id))
         self.assertFalse(scope.delivery(self.db)["accepted"])
         self.assertFalse(verified_sources(self.home, self.db.id)[1])
 
     def test_preference_allows_fallback_but_records_it_as_unused(self):
         self.extend("prefer", "Nat.add_zero")
         self.assertEqual(self.verify()["reuse"][0]["usage"], "unused")
+        self.assertNotIn("proof_dependencies", snapshot(self.home, self.db.id))
 
     def test_exclusion_rejects_actual_call_despite_lean_success(self):
         self.extend("exclude", "Main.nat_add_zero")
@@ -305,6 +350,13 @@ class RevisionLeanTests(unittest.TestCase):
             "import Main.alias_zero",
         )
         self.assertEqual(self.verify("blocked")["reuse"][0]["usage"], "indirect")
+        view = snapshot(self.home, self.db.id)
+        self.assertEqual(
+            view["proof_dependencies"]["edges"], {"add_m": ["alias_zero"], "alias_zero": ["nat_add_zero"]}
+        )
+        self.assertEqual(len(graph(view, node="nat_add_zero", dependents=True, depth=1)["nodes"]), 2)
+        self.assertEqual(len(graph(view, node="nat_add_zero", dependents=True, depth=2)["nodes"]), 3)
+        self.assertEqual(view["state"], "blocked")
 
     def test_combined_statement_preserves_separate_hypotheses_and_all_three_calls(self):
         old = {
@@ -336,6 +388,9 @@ class RevisionLeanTests(unittest.TestCase):
         self.assertEqual([e["goal"] for e in result["items"]], ["combined"])
         self.assertIn(total, result["items"][0]["header"])
         self.assertEqual({r["goal"]: r["usage"] for r in result["reuse"]}, reuse)
+        view = snapshot(self.home, self.db.id)
+        self.assertEqual(set(view["proof_dependencies"]["edges"]["combined"]), set(old))
+        self.assertEqual(view["delivery"]["counts"], {"proved": 1})
 
     def test_stale_source_or_toolchain_is_not_eligible_for_reuse(self):
         self.add_zero()

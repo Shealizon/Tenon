@@ -139,3 +139,28 @@ class WorkspaceTests(TestCase):
         self.assertEqual(verdict("a", goals, {}, "refuted", {}, None), "pending")
         goals["b"]["proof"] = "main#b"
         self.assertEqual(verdict("b", goals, {}, None, {}, "changed"), "pending")
+
+    def test_reuse_does_not_rebind_or_duplicate_current_goals(self):
+        from tenon_runtime.graph import _trace
+
+        goals = {
+            "root": dict(children=["new", "old"]),
+            "new": dict(proof="main#new", decl="Main.new", workspace="main", file="New.lean", children=[]),
+            "old": dict(proof="main#kept", decl="Main.kept", workspace="main", file="Kept.lean", children=[]),
+        }
+        records = {
+            "main#new": dict(decl="Main.new", file="New.lean", calls=["main#before", "main#kept"]),
+            "main#kept": dict(decl="Main.kept", file="Kept.lean", calls=[]),
+            "main#before": dict(decl="Main.before", node="before", calls=["main#kept"]),
+        }
+        args = (goals, "root", {"main#before": "Main.before"}, {"old"}, {"main#before": "old"}, records)
+        extra, edges = _trace(*args)
+        self.assertEqual(extra, {"prior-old": ("main#before", "old")})
+        self.assertEqual(edges, {"new": ["prior-old", "old"], "prior-old": ["old"]})
+        goals["new"]["children"].append("old")
+        self.assertEqual(_trace(*args)[1]["new"], ["prior-old"])
+        records["main#before"]["calls"] = ["main#new"]
+        with self.assertRaises(ValueError):
+            _trace(*args)
+        goals["new"]["file"] = "Other.lean"
+        self.assertEqual(_trace(*args), ({}, {}))
