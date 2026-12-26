@@ -15,6 +15,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from .graph import verdict
 from .monitor_data import (
+    _commission,
     _conditional_results,
     _json,
     _matches_commission,
@@ -291,9 +292,7 @@ def _inspect(home, run_id, *, evidence_only=False, document=False):
         latest = db.execute(
             "SELECT data FROM events WHERE kind='checkpoint' ORDER BY id DESC LIMIT 1"
         ).fetchone()
-        scope = db.execute(
-            "SELECT data FROM events WHERE kind='commission' ORDER BY id DESC LIMIT 1"
-        ).fetchone()
+        scope = _commission(db)
     meta, goals, roots = _layout(folder, config)
     path = _primary(meta, roots)
     report = _json(_bytes(folder / "delivery.json"))
@@ -318,7 +317,7 @@ def _inspect(home, run_id, *, evidence_only=False, document=False):
             integrity = "missing"
             export_error = "缺少完整的验收记录，仅可导出报告"
         elif (
-            not delivery_current(folder, config, meta)
+            not delivery_current(folder, config, meta, scope)
             or not _matches_commission(report, scope)
             or any(
                 item["status"] != "proved"
@@ -350,6 +349,14 @@ def _inspect(home, run_id, *, evidence_only=False, document=False):
         export_error = "尚未通过整体验收，仅可导出阶段报告"
     if evidence_only:
         return (path if files else None), files
+    if not integrity and report.get("reuse") and isinstance(report["reuse"], list):
+        result["reuse"] = [
+            {key: _visible(check.get(key)) for key in ("goal", "decl", "mode", "usage")}
+            for check in report["reuse"]
+            if isinstance(check, dict)
+        ]
+    if not integrity and report.get("reuse_error"):
+        result["reuse_error"] = _visible(report["reuse_error"])
     profile = _json(_bytes(folder / "profile.json"))
     resources = (
         profile.get("resources")
@@ -469,6 +476,21 @@ def _reports(result, items, *, document=False):
     ]
     if result["export_error"]:
         lines += ["", result["export_error"]]
+    if result.get("reuse"):
+        lines += ["", "## 旧证明复用", ""]
+        modes = {
+            "prefer": "优先复用",
+            "required": "必须复用",
+            "direct": "必须直接调用",
+            "exclude": "禁止复用",
+        }
+        used = {"direct": "直接调用", "indirect": "间接调用", "unused": "未调用"}
+        for check in result["reuse"]:
+            lines.append(
+                f"- `{check['decl']}`　{modes.get(check['mode'], '')} · {used.get(check['usage'], '待核对')}"
+            )
+    if result.get("reuse_error"):
+        lines += ["", result["reuse_error"]]
     lines += ["", "## 目标与依赖", ""]
     names = {"proved": "已证明", "refuted": "已证伪", "blocked": "受阻", "pending": "未完成"}
     for item in items:

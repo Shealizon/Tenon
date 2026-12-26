@@ -26,6 +26,7 @@ _KEY = re.compile(r"[0-9a-f]{64}")
 _KEEP_AUTO = 3
 _DB = "runtime.sqlite3"
 _CACHES = {".lake", ".git"}
+_ARCHIVE = re.compile(r"revisions/v[1-9][0-9]*(?:-[a-f0-9]{64})?/(?:history|delivery|scope)\.json")
 
 
 def _repository(home, run_id):
@@ -126,7 +127,7 @@ def _capture(journal, stage, previous, automatic):
         src.backup(backup)
         if backup.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
             raise RunError("数据库备份校验失败")
-        rows = backup.execute("SELECT id,state FROM run").fetchall()
+        rows = backup.execute("SELECT id,state,config FROM run").fetchall()
         if len(rows) != 1 or rows[0][0] != journal.id:
             raise RunError("来源数据库与目录不一致")
     data = dict(
@@ -171,6 +172,15 @@ def _capture(journal, stage, previous, automatic):
         for path in _files(folder):
             if path != journal.project / ".proof.lock":
                 save(path, path.relative_to(journal.path).as_posix())
+    # Follow only committed revisions. Old sessions and credentials are never portable.
+    for entry in json.loads(rows[0][2]).get("revisions", []):
+        for kind in ("history", "scope", "delivery"):
+            name = f"revisions/v{entry['version']}{entry.get('archive', '')}/{kind}.json"
+            if not _ARCHIVE.fullmatch(name):
+                raise RunError("历史委托路径无效")
+            path = inside(journal.path, name)
+            if path.exists():
+                save(path, name)
     return data
 
 
@@ -218,6 +228,7 @@ def _extract(folder, data, journal):
             or path.as_posix() != name
             or ".." in path.parts
             or name != _DB
+            and not _ARCHIVE.fullmatch(name)
             and (len(path.parts) < 2 or path.parts[0] not in ("input", "project"))
         ):
             raise RunError("检查点包含无效路径或内容标识")

@@ -9,7 +9,7 @@ from unittest.mock import patch
 from tenon_runtime.codex import _matches
 from tenon_runtime.proof import ProofError, ProofProject
 from tenon_runtime.protocol import manager_request, new_input
-from tenon_runtime.runtime import Supervisor
+from tenon_runtime.runtime import Supervisor, _direct_body
 from tenon_runtime.scope import delivery, materialize
 from tenon_runtime.state import Journal, RunError
 
@@ -169,6 +169,33 @@ class DirectCandidateTests(unittest.TestCase):
             (event["actor"], event["submitter"], event["revision"]), ("manager:problem", "prover:problem", 1)
         )
         self.assertEqual(delivery(self.db)["items"][0]["evidence"]["decl"], "Main.identity")
+
+    @requires_lean
+    def test_direct_candidate_removes_only_outer_by_and_still_verifies(self):
+        self.create()
+        proof = "by\n  have h : n = n := by\n    rfl\n  exact h"
+        calls = self.execute(dict(message="try", action=dict(self.action, proof=proof)))
+        self.assertEqual(
+            [c["tool"] for c in calls if c["tool"] in ("proof.submit", "verify.run")],
+            ["proof.submit", "verify.run"],
+        )
+        (draft,) = self.db.rows("SELECT proof FROM drafts WHERE task='problem'")
+        self.assertEqual(draft["proof"], "have h : n = n := by\n  rfl\nexact h")
+
+    def test_ambiguous_or_inline_by_is_not_rewritten(self):
+        for proof in (
+            "by",
+            "by rfl",
+            "by\n  ",
+            "by\nrfl",
+            "by -- note\n  rfl",
+            "by\n  /- note -/ rfl",
+            'by\n  trace "by"\n  rfl',
+            "by\n  rfl\nend Main",
+            "exact (by rfl)",
+        ):
+            with self.subTest(proof=proof):
+                self.assertEqual(_direct_body(proof), proof)
 
     @requires_lean
     def test_bad_candidate_fails_lean_and_retries_the_fixed_statement(self):

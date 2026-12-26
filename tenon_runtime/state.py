@@ -363,6 +363,12 @@ class Journal:
             or journal.path.parent.is_symlink()
         ):
             raise RunError(f"找不到运行 {name}")
+        if (journal.path / "revision.pending").exists():
+            from .commission import _owner
+            from .revisions import recover_pending
+
+            _owner(home, name)
+            recover_pending(journal)
         return journal
 
     def init(self, project, source, config):

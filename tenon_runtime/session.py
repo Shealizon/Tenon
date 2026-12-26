@@ -187,6 +187,7 @@ class Session:
         self._channel = channel
         self._closed = False
         config = self.db.info()["config"]
+        self._revision = config.get("revision", 1)
         self._timeout = config.get("lean_timeout", 300)
         self._paper = config.get("input") == "paper"
         self._lean = LeanTools(timeout=self._timeout, cancel=cancel)
@@ -427,6 +428,8 @@ class Session:
                 else nullcontext()
             )
             with guard, self.db.lock() if external and exclusive else nullcontext():
+                if external and spec.writes and self.db.info()["config"].get("revision", 1) != self._revision:
+                    raise RunError("委托版本已变更，请重新打开会话")
                 admitted = monotonic()
                 details["queue_ms"] = round((admitted - started) * 1000)
                 needs_project = name != "role.revoke" and (

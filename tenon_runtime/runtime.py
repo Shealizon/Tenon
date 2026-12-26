@@ -13,6 +13,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 
@@ -1016,6 +1017,33 @@ def message_of(result):
     return text.strip()
 
 
+_READ_METADATA = frozenset(
+    "query cursor next_cursor cached existing shared timestamp created updated duration_ms queue_ms usage".split()
+)
+
+
+def _intake_evidence(value):
+    """Keep document identities, versions and page content, not transport metadata."""
+    if isinstance(value, dict):
+        return {k: _intake_evidence(v) for k, v in value.items() if k not in _READ_METADATA}
+    if isinstance(value, list):
+        return [_intake_evidence(v) for v in value]
+    return value
+
+
+def _direct_body(proof):
+    """The declaration already ends in := by. Only unwrap an unambiguous tactics block."""
+    head, _, body = proof.partition("\n")
+    if (
+        head == "by"
+        and body.strip()
+        and not any(s in body for s in ("--", "/-", '"', "«", "\t", "\r"))
+        and all(not line or line.startswith(" ") for line in body.split("\n"))
+    ):
+        return textwrap.dedent(body)
+    return proof
+
+
 class Supervisor:
     def __init__(self, journal, *, launched=False):
         self.db = journal
@@ -1349,10 +1377,30 @@ class Supervisor:
             root = dict(info["progress"], id=self.project.goal)
             messages = owner_messages(self.db.project, self.config, self.db.messages())
             feedback, invalid = None, 0
+            intake = phase == "intake"
+            config = self.config
+            seen, repeated = set(), 0
+            polls = ("plan.next", "verify.status", "delivery.show", "log.query")
+            if intake:
+                if config.get("revision", 1) > 1:
+                    from .scope import revision_contract
+
+                    config = dict(config, revision_contract=revision_contract(self.db, config))
+                # Older checkpoints can contain an Owner convinced the handoff
+                # succeeded. Forget only that thread, never the proof or meter.
+                recent = self.db.rows(
+                    """SELECT json_extract(data,'$.tool') AS tool FROM events
+                    WHERE agent='owner' AND kind='tool_call'
+                    AND json_extract(data,'$.task_id')='owner:intake' ORDER BY id DESC LIMIT 3"""
+                )
+                if len(recent) == 3 and all(row["tool"] in polls for row in recent):
+                    self.db.reset_task("owner", if_present=True)
+                    feedback = "上次未登记委托，尚未交给 Manager。"
+                    self.db.event("intake_stalled", "owner", count=len(recent), reason=feedback)
 
             def request():
                 return owner_request(
-                    self.config,
+                    config,
                     root,
                     self.agents.manuscript("owner", self.paper),
                     self.scope,
@@ -1361,6 +1409,7 @@ class Supervisor:
                     feedback,
                     phase=phase,
                     detail=detail,
+                    finish=repeated >= 3,
                 )
 
             while True:
@@ -1372,14 +1421,15 @@ class Supervisor:
                     action = result["action"]
                     kind = action["kind"]
                     params = {k: v for k, v in action.items() if k != "kind"}
+                    if repeated >= 3 and kind not in ("scope.assign", "decision"):
+                        raise Halt("blocked", "委托尚未交接，重复查询未获得新证据")
+                    if intake and kind in polls:
+                        raise RunError("委托尚未交接，需先提交 scope.assign 或 decision")
                     if kind.startswith("reference.") or kind in (
                         "read",
                         "source.read",
                         "source.search",
-                        "plan.next",
-                        "verify.status",
-                        "delivery.show",
-                        "log.query",
+                        *polls,
                     ):
                         tool = "source.read" if kind == "read" else kind
                         if tool == "reference.acquire" and phase != "intake":
@@ -1387,6 +1437,17 @@ class Supervisor:
                         feedback = bounded_result(tool, session._model_call(tool, **params))
                         if tool == "reference.acquire":
                             feedback = self._paper_result(feedback, "owner", "")
+                        if intake:
+                            # Count repeated evidence across tools, not the number of
+                            # reads. New pages, declarations and papers are progress.
+                            evidence = _intake_evidence(feedback["result"])
+                            key = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).digest()
+                            repeated = repeated + 1 if key in seen else 0
+                            seen.add(key)
+                            if repeated >= 3:
+                                reason = "委托尚未交接，重复查询未获得新证据"
+                                self.db.event("intake_stalled", "owner", count=repeated, reason=reason)
+                                feedback = reason + "。请提交 scope.assign 或 decision。"
                         continue
                     if kind == "decision":
                         n = self.db.decide(text, agent="owner")
@@ -1407,7 +1468,7 @@ class Supervisor:
                     feedback = str(exc)
                     self.db.event("invalid_action", "owner", reason=feedback)
                     invalid += 1
-                    if invalid >= self.config["attempts"]:
+                    if repeated >= 3 or invalid >= self.config["attempts"]:
                         raise Halt("blocked", feedback)
                     continue
                 self.db.reply(messages, text, agent="owner")
@@ -4033,7 +4094,7 @@ class Supervisor:
         # its exact revision. The regular verifier consumes the delivered job.
         key, agent = job["goal"], job["agent"]
         with task_scope("prove:" + key), self._session(agent, job) as prover:
-            draft = prover.call("proof.edit", revision=0, proof=proof)
+            draft = prover.call("proof.edit", revision=0, proof=_direct_body(proof))
             self.db.event(
                 "direct_candidate",
                 proposer,
@@ -5621,7 +5682,10 @@ class Supervisor:
                     raise RunError("独立验收后目标仍未通过")
                 if self.scope:
                     with self._session(self.agents.contact) as contact:
-                        if not contact.call("delivery.show")["all_proved"]:
+                        receipt = contact.call("delivery.show")
+                        if not receipt["all_proved"]:
+                            if receipt.get("reuse_error"):
+                                raise Halt("blocked", receipt["reuse_error"])
                             raise RunError("委托清单与当前成果不符，无法完成交付")
                 if self.db.messages():
                     if not self.delegated:

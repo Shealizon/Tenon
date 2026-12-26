@@ -10,7 +10,7 @@ from tenon.plan import Plan
 from . import budget
 from .declarations import source_header
 from .proof import ProofError, ProofProject, inside, lake_root
-from .scope import document
+from .scope import document, matches_rules, retained_root
 from .state import LIVE, RUN_ID, RunError, encode, now, record
 
 
@@ -93,9 +93,7 @@ def _carried_declarations(project):
         except (OSError, UnicodeError, ValueError, TypeError):
             rows = []
         caches[workspace] = {
-            row.get("id"): row
-            for row in rows
-            if isinstance(row, dict) and isinstance(row.get("id"), str)
+            row.get("id"): row for row in rows if isinstance(row, dict) and isinstance(row.get("id"), str)
         }
 
     for key, item in plan.goals.items():
@@ -118,12 +116,15 @@ def _carried_declarations(project):
             continue
         if not header:
             continue
-        yield key, dict(
-            workspace=workspace,
-            file=file,
-            decl=decl,
-            proof=proof,
-            header_hash=entry.get("header_hash"),
+        yield (
+            key,
+            dict(
+                workspace=workspace,
+                file=file,
+                decl=decl,
+                proof=proof,
+                header_hash=entry.get("header_hash"),
+            ),
         )
 
 
@@ -373,7 +374,7 @@ def _project(db, row, scope, project, issue):
     waiting = config.get("retained", [])
     retained = (
         waiting
-        and root.get("children") == [i["goal"] for i in waiting]
+        and retained_root(root, waiting, project.targets)
         and all(
             plan.items[i["goal"]]["statement"] == i["statement"]
             and plan.items[i["goal"]].get("source") == i["source"]
@@ -388,14 +389,15 @@ def _project(db, row, scope, project, issue):
         issue("scope", "已登记目标但原始委托事件缺失，不会重新接件")
     if scope:
         if (
-            scope["root"] != project.goal
-            or scope["validation"] != plan.validation
+            not matches_rules(scope, config, project.goal, plan.validation)
             or not scope["items"]
             or scope.get("document") != document(db)
+            or (waiting and scope["items"][: len(waiting)] != waiting)
         ):
             issue("scope", "原文、目标或验收规则与接件记录不符")
         # A committed commission may precede its first materialisation.
-        if not config.get("inventory") or root.get("children"):
+        pending_append = retained and len(scope["items"]) > len(waiting) and row["state"] != "completed"
+        if not config.get("inventory") or (root.get("children") and not pending_append):
             for item in scope["items"]:
                 key = item["goal"]
                 target = plan.items.get(key, {})

@@ -922,6 +922,13 @@ def delivery_markdown(data, *, heading=True):
         "验收依据为本轮计划、Lean 声明和实际引用。原文覆盖与语义对应需另行判断。",
         "",
     ]
+    if data.get("reuse_error"):
+        lines.extend(["**复用要求未满足**　" + data["reuse_error"], ""])
+    for use in data.get("reuse", []):
+        how = {"direct": "直接调用", "indirect": "间接调用", "unused": "未调用"}[use["usage"]]
+        lines.append(f"- `{use['decl']}`　{how}")
+    if data.get("reuse"):
+        lines.append("")
     labels = {"proved": "已证", "refuted": "已反驳", "blocked": "受阻", "pending": "待办"}
     for entry in data["items"]:
         lines.append(f"- **{labels[entry['status']]}**　{entry['statement']}")

@@ -6,7 +6,7 @@ import json
 import sqlite3
 from uuid import uuid4
 
-from .monitor_data import _delivery, _local_owner, _read, _visible
+from .monitor_data import _commission, _delivery, _local_owner, _read, _visible
 from .monitor_library import _bytes, _digest, _document_hash, _stamp, delivery_current
 from .monitor_report import _environment_key, _layout
 from .state import LIVE, RUN_ID, RunError, encode, run_ids
@@ -120,12 +120,10 @@ def _item(home, key, run, archived, auto):
                 try:
                     item["trial"] = _inputs(folder, config)
                     if state == "completed":
-                        scope = db.execute(
-                            "SELECT data FROM events WHERE kind='commission' ORDER BY id DESC LIMIT 1"
-                        ).fetchone()
+                        scope = _commission(db)
                         item["verified"] = (_delivery(folder, row, scope) or {}).get(
                             "accepted"
-                        ) is True and delivery_current(folder, config, _layout(folder, config)[0])
+                        ) is True and delivery_current(folder, config, _layout(folder, config)[0], scope)
                 except (RunError, OSError, sqlite3.Error, ValueError, KeyError, TypeError):
                     item["trial"] = None
         return item

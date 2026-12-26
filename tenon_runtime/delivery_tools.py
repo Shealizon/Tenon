@@ -5,7 +5,7 @@ from collections import defaultdict
 from tenon import kernel_gate
 
 from . import monitor_library as library
-from .monitor_data import _file, _json, _local_owner, _matches_commission, _read
+from .monitor_data import _commission, _file, _json, _local_owner, _matches_commission, _read
 from .monitor_report import _layout, _manifest
 from .project_actions import ProjectJournal, _action_locks
 from .state import RunError, attributed
@@ -18,9 +18,7 @@ def _project(home, run):
     with _read(home, run) as (folder, db, row):
         if not _local_owner(folder, db):
             raise RunError("仅本机项目所有者可操作")
-        commission = db.execute(
-            "SELECT data FROM events WHERE kind='commission' ORDER BY id LIMIT 1"
-        ).fetchone()
+        commission = _commission(db)
     data = _file(folder, "delivery.json")
     if (
         row["state"] not in ("completed", "blocked", "paused", "failed", "stopped")
@@ -39,7 +37,9 @@ def _project(home, run):
         or data.get("goal") != row["goal"]
         or meta.get("goal") != row["goal"]
         or row["state"] == "completed"
-        and (data.get("accepted") is not True or not library.delivery_current(folder, config, meta))
+        and (
+            data.get("accepted") is not True or not library.delivery_current(folder, config, meta, commission)
+        )
     ):
         raise RunError(STALE)
     return folder, config, data, goals, roots

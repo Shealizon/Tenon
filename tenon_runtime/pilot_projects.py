@@ -543,6 +543,7 @@ def _verified(home, run, query, message):
                 meta, goals, roots = monitor_report._layout(folder, config)
                 if (folder / "project/.proof-pending.json").exists() or meta.get("goal") != row["goal"]:
                     continue
+                commission = monitor._commission(db) if row["state"] == "completed" else None
             records = {}
             for key, node in _active_goals(goals, row["goal"]):
                 if (
@@ -565,7 +566,7 @@ def _verified(home, run, query, message):
                     if (
                         not records
                         and row["state"] == "completed"
-                        and not monitor_library.delivery_current(folder, config, meta)
+                        and not monitor_library.delivery_current(folder, config, meta, commission)
                     ):
                         raise RunError(delivery_tools.STALE)
                     if len(records) >= 8:

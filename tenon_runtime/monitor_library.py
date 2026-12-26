@@ -331,16 +331,27 @@ def _document_hash(path, stamp):
     return digest.hexdigest()
 
 
-def delivery_current(folder, config, meta):
+def delivery_current(folder, config, meta, commission=None):
     """Compare the last checked source snapshots without launching Lean or writing locks."""
+    from .scope import matches_rules
+
     try:
         plan = config.get("plan")
         if not _safe_name(plan) or plan != meta.get("plan"):
             return False
         project = folder / "project"
-        goals = _json(_bytes(project / plan))["goals"]
+        active = _json(_bytes(project / plan))
+        goals = active["goals"]
         if (project / ".proof-pending.json").exists() or meta.get("goal") not in goals:
             return False
+        if commission or config.get("inventory"):
+            scope = _json(commission["data"]).get("scope") if commission else None
+            if not matches_rules(scope, config, meta["goal"], active.get("validation", "reviewed")):
+                return False
+            for item in scope["items"]:
+                goal = goals.get(item["goal"], {})
+                if item["statement"] != goal.get("statement") or item["source"] != goal.get("source", ""):
+                    return False
         doc = config.get("document")
         paper = folder / "input/paper.tex"
         if doc and _document_hash(paper, _stamp(paper, limit=None)) != doc["sha256"]:

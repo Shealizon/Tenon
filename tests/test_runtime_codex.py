@@ -134,11 +134,16 @@ for line in sys.stdin:
             notify("turn/completed", turn=dict(id=uid, status="completed", items=[]))
         elif msg == "tool":
             notify("item/started", turnId=uid, item=dict(type="commandExecution", command="TEST_SECRET"))
-        elif msg in ("collab", "unknown-item"):
-            notify("item/started", turnId=uid, item=dict(type="collabAgentToolCall" if msg=="collab" else "TEST_SECRET"))
+        elif msg in ("collab", "subAgentActivity", "functionCallOutput", "unknown-item"):
+            kind = {"collab":"collabAgentToolCall","unknown-item":"TEST_SECRET"}.get(msg,msg)
+            notify("item/started", turnId=uid, item=dict(type=kind))
         elif msg == "proposal":
             notify("item/completed", turnId=uid, item=dict(type="agentMessage", phase="commentary", text='{"action":{"kind":"lean.search"}}'))
             done('{"message":"waiting","action":{"kind":"pause"}}')
+        elif msg.startswith("handoff "):
+            notify("item/completed", turnId=uid, item=dict(type="agentMessage",
+                phase="commentary", text='{"action":{"kind":"scope.assign","instruction":"TEST_SECRET"}}'))
+            done(json.dumps({"message":"waiting","action":{"kind":msg.split()[1]}}))
         elif msg == "context":
             notify("item/started", turnId=uid, item=dict(type="todoList", items=["TEST_SECRET"]))
             notify("item/completed", turnId=uid, item=dict(type="todoList", items=["TEST_SECRET"]))
@@ -493,7 +498,7 @@ class CodexTests(unittest.TestCase):
         self.assertNotIn("TEST_SECRET", str(self.events))
 
     def test_branch_rejects_untrusted_actions_retries_once_in_fresh_ephemeral_thread(self):
-        for msg in ("proposal", "collab"):
+        for msg in ("proposal", "collab", "subAgentActivity", "functionCallOutput"):
             agents = self.agents("custom")
             data = agents.turn("director:goal", "plan", (msg, SCHEMA), refresh=lambda: ("checkpoint", SCHEMA))
             self.assertIn("checkpoint", data["reply"])
@@ -505,6 +510,21 @@ class CodexTests(unittest.TestCase):
             self.assertEqual(sum(e["kind"] == "thread_reset" for e in agents.db.events()), 1)
             self.assertNotIn("TEST_SECRET", str(agents.db.events()))
             self.assertEqual(agents.turn("director:other", "plan", ("ok", SCHEMA))["reply"], "ok")
+
+    def test_owner_draft_assignment_then_poll_is_rejected_and_repaired_once(self):
+        for status in ("verify.status", "plan.next", "log.query", "delivery.show"):
+            agents = self.agents("custom")
+            data = agents.turn(
+                "owner", "intake", ("handoff " + status, SCHEMA), refresh=lambda: ("retry", SCHEMA)
+            )
+            self.assertIn("retry", data["reply"])
+            events = agents.db.events()
+            retries = [e["data"]["category"] for e in events if e["kind"] == "model_retry"]
+            self.assertEqual(retries, ["unsubmitted_action"])
+            self.assertTrue(self.params("thread/start")[-1]["ephemeral"])
+            self.assertFalse(agents.outage)
+            self.assertEqual(agents.db.info()["config"]["charged_turns"], 2)
+            self.assertNotIn("TEST_SECRET", str(events))
 
     def test_unknown_item_does_not_retry_or_trigger_global_outage(self):
         agents = self.agents("custom")

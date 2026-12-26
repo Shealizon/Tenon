@@ -181,6 +181,22 @@ class OwnerTests(unittest.TestCase):
         archive = db.path / "revisions/v1"
         archive.mkdir(parents=True)
         (archive / "scope.json").write_text(json.dumps(saved), encoding="utf-8")
+        from tenon_runtime.scope import _restore_zero_spans
+
+        updated = [dict(goal="firstClaim", statement="Stronger A", start=0, end=0)]
+        self.assertEqual(_restore_zero_spans(db, updated, document(db), request), updated)
+        config = dict(db.info()["config"], revisions=[dict(version=1)])
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE run SET config=?", (json.dumps(config),))
+        self.assertEqual(
+            _restore_zero_spans(
+                db, updated, document(db), request + " [[claim:firstClaim]] [[claim:secondClaim]]"
+            ),
+            updated,
+        )
+        self.assertEqual(
+            _restore_zero_spans(db, updated, document(db), request)[0], dict(updated[0], start=1, end=3)
+        )
         scope = self.assign(
             [
                 dict(goal="first_claim", statement="Model wording A", start=0, end=0),
@@ -189,7 +205,7 @@ class OwnerTests(unittest.TestCase):
         )
         self.assertEqual(
             [(item["goal"], item["statement"], item["start"], item["end"]) for item in scope["items"]],
-            [("firstClaim", "Canonical A", 1, 3), ("secondClaim", "Canonical B", 5, 7)],
+            [("first_claim", "Model wording A", 1, 3), ("second_claim", "Model wording B", 5, 7)],
         )
 
     def test_short_label_does_not_replace_the_actual_statement(self):
@@ -202,6 +218,116 @@ class OwnerTests(unittest.TestCase):
         self.assertEqual(scope["items"][0]["short_name"], "第一项")
         materialize(db, self.p, scope)
         self.assertEqual(self.p.show()["goals"]["first"]["statement"], entry["statement"])
+
+    def test_intake_recovers_polling_thread_without_touching_other_roles(self):
+        db = self.create()
+        with db.connect(write=True) as conn:
+            for name in ("owner", "manager"):
+                conn.execute(
+                    "INSERT INTO agents(name,thread_id,status,updated) VALUES(?,?,'idle','')", (name, name)
+                )
+        for tool in ("plan.next", "verify.status", "delivery.show"):
+            db.event("tool_call", "owner", task_id="owner:intake", tool=tool)
+        supervisor = Supervisor(db)
+        supervisor._open()
+        handoff = dict(
+            message="handoff",
+            action=dict(kind="scope.assign", items=[self.item()], assumptions="given", instruction="prove"),
+        )
+        with patch.object(supervisor.agents, "turn", return_value=handoff) as model:
+            supervisor._owner("intake")
+        prompt, schema = model.call_args.args[2]
+        self.assertIn("上次未登记委托", prompt)
+        for status in ("plan.next", "verify.status", "delivery.show", "log.query"):
+            self.assertNotIn(status, str(schema))
+        self.assertEqual(model.call_count, 1)
+        self.assertEqual(mandate(db)["items"][0]["goal"], "answer")
+        self.assertEqual([e["data"]["target"] for e in db.events() if e["kind"] == "thread_reset"], ["owner"])
+
+    def test_intake_limits_alternating_evidence_after_three_nonprogress_reads(self):
+        doc = self.home / "mini.tex"
+        doc.write_text("first\nsecond\n")
+        db = self.create(paper=doc)
+        supervisor = Supervisor(db)
+        supervisor._open()
+        actions = [
+            dict(message="read", action=dict(kind="source.read", start=1, end=1, cursor="")),
+            dict(message="search", action=dict(kind="source.search", query="second")),
+        ]
+        with (
+            patch.object(supervisor.agents, "turn", side_effect=actions * 4) as model,
+            self.assertRaises(Halt) as h,
+        ):
+            supervisor._owner("intake")
+        self.assertEqual(h.exception.state, "blocked")
+        self.assertEqual(model.call_count, 6)
+        last_schema = model.call_args.args[2][1]["properties"]["action"]["anyOf"]
+        self.assertEqual(
+            [a["properties"]["kind"]["enum"][0] for a in last_schema], ["decision", "scope.assign"]
+        )
+        self.assertEqual([e["data"]["count"] for e in db.events() if e["kind"] == "intake_stalled"], [3])
+        self.assertFalse(mandate(db))
+
+    def test_intake_rejects_log_polling_even_with_changing_offsets(self):
+        db = self.create()
+        supervisor = Supervisor(db)
+        supervisor._open()
+        actions = [dict(message="read", action=dict(kind="log.query", after=n, limit=10)) for n in range(8)]
+        with (
+            patch.object(supervisor.agents, "turn", side_effect=actions) as model,
+            patch.object(Session, "_model_call") as execute,
+            self.assertRaises(Halt) as h,
+        ):
+            supervisor._owner("intake")
+        self.assertEqual(h.exception.state, "blocked")
+        self.assertEqual(model.call_count, supervisor.config["attempts"])
+        execute.assert_not_called()
+
+    def test_intake_compares_reference_evidence_without_volatile_metadata(self):
+        db = self.create()
+        supervisor = Supervisor(db)
+        supervisor._open()
+        pages = ["A", "B", "C", "D", "A", "B", "C"]
+        results = [
+            dict(items=[dict(id=key, updated=n)], query=str(n), timestamp=n, next_cursor=str(n))
+            for n, key in enumerate(pages)
+        ]
+        actions = [
+            dict(message="read", action=dict(kind="reference.search", query=str(n)))
+            for n in range(len(pages))
+        ]
+        actions.append(dict(message="Missing a reference?", action=dict(kind="decision")))
+        with (
+            patch.object(supervisor.agents, "turn", side_effect=actions) as model,
+            patch.object(Session, "_model_call", side_effect=results),
+            self.assertRaises(Halt) as h,
+        ):
+            supervisor._owner("intake")
+        self.assertEqual(h.exception.state, "waiting")
+        self.assertEqual(model.call_count, len(pages) + 1)
+        self.assertEqual([e["data"]["count"] for e in db.events() if e["kind"] == "intake_stalled"], [3])
+        self.assertFalse(mandate(db))
+
+    def test_intake_distinct_pages_do_not_spend_nonprogress_allowance(self):
+        doc = self.home / "mini.tex"
+        doc.write_text("".join(f"line {n}\n" for n in range(8)))
+        db = self.create(paper=doc)
+        supervisor = Supervisor(db)
+        supervisor._open()
+        actions = [
+            dict(message="read", action=dict(kind="source.read", start=n, end=n, cursor=""))
+            for n in range(1, 9)
+        ]
+        handoff = dict(
+            message="handoff",
+            action=dict(
+                kind="scope.assign", items=[self.item(line=1)], assumptions="given", instruction="do"
+            ),
+        )
+        with patch.object(supervisor.agents, "turn", side_effect=actions + [handoff]):
+            supervisor._owner("intake")
+        self.assertFalse([e for e in db.events() if e["kind"] == "intake_stalled"])
+        self.assertTrue(mandate(db))
 
     def test_steering_uses_checked_evidence_and_cannot_approve(self):
         db = self.create()

@@ -3,12 +3,12 @@
 from collections import Counter
 import hashlib
 import json
-from pathlib import Path
 import re
 
 from tenon.plan import ID, Plan
 
-from .proof import META, ProofError, negative_check, read
+from .declarations import source_header
+from .proof import META, ProofError, inside, negative_check, read
 from .state import RunError, record
 
 
@@ -28,6 +28,19 @@ def latest(db, kind):
 
 def mandate(db):
     return latest(db, "commission").get("scope")
+
+
+def matches_rules(scope, config, goal, validation):
+    """The accepted terms cannot be changed by editing the active plan."""
+    return (
+        isinstance(scope, dict)
+        and scope.get("root") == goal
+        and scope.get("validation") == validation
+        and scope.get("document") == config.get("document")
+        and (
+            "revision_contract" not in config or scope.get("revision_contract") == config["revision_contract"]
+        )
+    )
 
 
 def document(db):
@@ -113,12 +126,7 @@ def _goal_key(value):
 
 
 def _restore_zero_spans(db, entries, doc, request):
-    """Recover omitted TeX spans from an unchanged archived commission.
-
-    Owners occasionally return ``0, 0`` after reading a manuscript. Reusing a
-    matching, immutable commission keeps the original source coverage and
-    statement text. A new request or changed manuscript never takes this path.
-    """
+    """Only fill missing positions. A reused ID must never override a new statement."""
     if not doc or not isinstance(request, str):
         return entries
     missing = [
@@ -128,26 +136,23 @@ def _restore_zero_spans(db, entries, doc, request):
     ]
     if not missing:
         return entries
-    root = Path(db.path) / "revisions"
-    if not root.is_dir():
-        return entries
-    claims = {_goal_key(value) for value in re.findall(r"\[\[claim:([A-Za-z0-9_-]+)\]\]", request)}
+    from .revisions import _archive
+
     request_hash = digest(request)
     archived = []
-    for path in sorted(root.glob("v*/scope.json"), reverse=True):
+    for revision in db.info()["config"].get("revisions", []):
+        folder = _archive(db, revision["version"], revision.get("archive", ""))
+        path = inside(folder, "scope.json")
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError, TypeError):
             continue
-        if data.get("document") != doc:
-            continue
-        saved = data.get("items", [])
-        saved_goals = {_goal_key(item.get("goal")) for item in saved if isinstance(item, dict)}
-        same_request = data.get("request_sha256") == request_hash
-        same_claims = bool(claims) and saved_goals and saved_goals <= claims
-        if not (same_request or same_claims):
-            continue
-        archived.extend(saved)
+        if (
+            isinstance(data, dict)
+            and data.get("document") == doc
+            and data.get("request_sha256") == request_hash
+        ):
+            archived.extend(data.get("items", []))
     if not archived:
         return entries
     restored = []
@@ -165,10 +170,63 @@ def _restore_zero_spans(db, entries, doc, request):
             and 1 <= item["start"] <= item["end"] <= doc["lines"]
         ]
         if len(matches) == 1:
-            restored.append(dict(matches[0]))
+            restored.append(dict(entry, start=matches[0]["start"], end=matches[0]["end"]))
         else:
             restored.append(entry)
     return restored
+
+
+def proof_source(plan, goal, ref, decl, mode, version):
+    """Resolve a historical declaration against current workspace evidence."""
+    try:
+        root = inside(plan.path.parent, ref.partition("#")[0])
+        ws, node = plan._resolve(ref)
+        ready = ws.readiness(node.id, reviewed=plan.validation == "reviewed")[0]
+        if node.lean_decl_name != decl or ready != "done":
+            raise ValueError
+        path = inside(root, node.lean_file)
+        with path.open(encoding="utf-8") as handle:
+            header = source_header(handle.read(2 * 1024 * 1024), decl)
+        if not header:
+            raise ValueError
+    except (ValueError, OSError, KeyError, TypeError, ProofError) as exc:
+        raise RunError(f"无法核对历史声明 {goal}，请检查原证明与核验记录") from exc
+    return dict(
+        goal=goal,
+        proof=ref,
+        decl=decl,
+        mode=mode,
+        version=version,
+        header=header,
+        header_hash=node.header_hash,
+        file=node.lean_file,
+    )
+
+
+def revision_contract(db, config):
+    """Legacy checkpoints have proof references but no archived goal tree."""
+    if "revision_contract" in config:
+        return config["revision_contract"]
+    prior = config.get("prior_proofs")
+    if not prior:
+        return None
+    refs = dict.fromkeys(re.findall(r"\[\[claim:([\w.-]+)\]\]", config.get("request") or ""))
+    if not refs:
+        return None
+    plan = Plan.load(db.project / config["plan"])
+    sources = []
+    for key in refs:
+        matches = [ref for ref in prior if ref.partition("#")[2] == key]
+        if len(matches) == 1:
+            ref = matches[0]
+            sources.append(proof_source(plan, key, ref, prior[ref], "prefer", config["revision"] - 1))
+    return dict(sources=sources, single=False) if sources else None
+
+
+def retained_root(root, kept, targets):
+    """A sibling negation check is evidence, never an extra deliverable."""
+    children = [k for k in root.get("children", []) if not targets.get(k, {}).get("refutes")]
+    return children == [i["goal"] for i in kept]
 
 
 def assign(db, project, actor, *, items, assumptions, instruction):
@@ -185,9 +243,10 @@ def assign(db, project, actor, *, items, assumptions, instruction):
     doc = document(db)
     if config.get("document", doc) != doc:
         raise RunError("本轮原文与启动时的副本不符")
+    contract = revision_contract(db, config)
     if config.get("inventory"):
         kept = config.get("retained", [])
-        if root.get("children", []) != [i["goal"] for i in kept] or root.get("kind") != "group":
+        if not retained_root(root, kept, project.targets) or root.get("kind") != "group":
             raise RunError("已有工作计划，禁止替换")
         items = (
             []
@@ -199,6 +258,14 @@ def assign(db, project, actor, *, items, assumptions, instruction):
                 not explicit_request,
             )
         )
+        if contract:
+            reserved = {s["goal"] for s in contract["sources"]}
+            if any(i["goal"] in reserved for i in items):
+                raise RunError("历史依据与新目标不能共用 ID，请为新结论另取名称")
+            if contract["single"] and (kept or len(items) != 1):
+                raise RunError("修订要求合并为一个新定理，旧结论只能作为依赖")
+            if not items and any(s["mode"] in ("required", "direct") for s in contract["sources"]):
+                raise RunError("指定复用时须交付调用原声明的新结论")
         if kept:
             claimed = {" ".join(i["statement"].split()) for i in kept}
             if any(i["goal"] in plan.goals or " ".join(i["statement"].split()) in claimed for i in items):
@@ -227,6 +294,8 @@ def assign(db, project, actor, *, items, assumptions, instruction):
         attempts=config["attempts"],
         stop="核验完成、无可推进项、用户暂停或停止、需要用户决策、预算耗尽",
     )
+    if contract:
+        scope["revision_contract"] = contract
     # Commit the immutable user list before materialising the plan. Resume can
     # deterministically finish the latter, without calling the Owner again.
     with db.connect(write=True) as conn:
@@ -251,7 +320,7 @@ def materialize(db, project, scope):
     if (
         retained
         and len(scope["items"]) > len(retained)
-        and plan[project.goal]["children"] == [i["goal"] for i in retained]
+        and retained_root(plan[project.goal], retained, project.targets)
     ):
         # A retained group can already be complete. Append the immutable
         # inventory, never unlock a finished proof or alter its statement.
@@ -344,6 +413,57 @@ def _active_reason(plan, key, targets):
     return "受阻依赖 " + "、".join(blocked) if blocked else "当前路线待复核"
 
 
+def _reuse(plan, entries, config, contract):
+    """Trace actual references from new outputs only, not plan edges or import text."""
+    old = {x["goal"] for x in config.get("retained", [])}
+    new = [e for e in entries if e["goal"] not in old]
+    if contract["single"] and (old or len(new) != 1):
+        return [], "合并委托需要且仅需要一个新定理"
+    direct, reached = set(), set()
+    for item in new:
+        ref = item["evidence"].get("proof")
+        if item["status"] != "proved" or not ref:
+            continue
+        if contract["single"] and ref in config.get("prior_proofs", {}):
+            return [], "合并后的定理不能直接绑定原声明"
+        ws, node = plan._resolve(ref)
+        workspace = ref.partition("#")[0]
+        for key in ws.closure(node.id, actual=True):
+            row = ws.states[key]
+            uses = {(workspace + "#" + k, ws.nodes[k].header_hash) for k in row.direct or ()}
+            uses.update((row.external or {}).items())
+            reached.update(uses)
+            if key == node.id:
+                direct.update(uses)
+    checks, errors = [], []
+    for src in contract["sources"]:
+        decl, mode, ref = src["decl"], src["mode"], src["proof"]
+        signatures = {(k, src["header_hash"]) for k in (ref, decl)}
+        hit = "direct" if direct & signatures else "indirect" if reached & signatures else "unused"
+        same = any(e["evidence"].get("proof") == ref for e in new)
+        if hit != "unused":
+            ws, node = plan._resolve(ref)
+            if (
+                node.lean_decl_name != decl
+                or node.header_hash != src["header_hash"]
+                or ws.readiness(node.id, reviewed=plan.validation == "reviewed")[0] != "done"
+            ):
+                errors.append(f"历史声明已变化或失效 {decl}")
+        if mode == "exclude" and (same or hit != "unused"):
+            errors.append(f"使用了已排除的声明 {decl}")
+        elif mode == "direct" and hit != "direct":
+            errors.append(f"未直接调用指定声明 {decl}")
+        elif mode == "required" and hit == "unused":
+            errors.append(f"未复用指定声明 {decl}")
+        checks.append(dict(goal=src["goal"], decl=decl, mode=mode, usage=hit))
+    return checks, "，".join(errors)
+
+
+def delivery_fingerprint(entries, checks):
+    """Retain the original fingerprint for commissions without reuse evidence."""
+    return digest(json.dumps([entries, checks] if checks else entries, sort_keys=True, ensure_ascii=False))
+
+
 def delivery(db):
     """Produce a new per-item view, including work which has never been assigned."""
     row = db.info()
@@ -351,9 +471,8 @@ def delivery(db):
     plan = Plan.load(project / row["config"]["plan"])
     scope = mandate(db)
     intact = not scope or (
-        scope["document"] == document(db)
-        and scope["validation"] == plan.validation
-        and scope["root"] == row["goal"]
+        matches_rules(scope, row["config"], row["goal"], plan.validation)
+        and scope["document"] == document(db)
     )
     inventory = row["config"].get("inventory")
     items = scope["items"] if scope else ([] if inventory else selected(plan, row["goal"]))
@@ -387,8 +506,13 @@ def delivery(db):
         )
     tally = Counter(e["status"] for e in entries)
     complete = bool(entries) and plan.states[row["goal"]] == "done" and tally["proved"] == len(entries)
+    checks, reuse_error = [], ""
+    contract = scope and scope.get("revision_contract")
+    if complete and contract:
+        checks, reuse_error = _reuse(plan, entries, row["config"], contract)
+        complete = not reuse_error
     note = latest(db, "delivery_note")
-    fingerprint = digest(json.dumps(entries, sort_keys=True, ensure_ascii=False))
+    fingerprint = delivery_fingerprint(entries, checks)
     current = (
         intact and note.get("counts") == dict(tally) and note.get("fingerprint", fingerprint) == fingerprint
     )
@@ -398,6 +522,8 @@ def delivery(db):
         goal=row["goal"],
         scope=scope,
         items=entries,
+        reuse=checks,
+        reuse_error=reuse_error,
         note=note.get("text") if current else None,
         fingerprint=fingerprint,
         counts=dict(tally),
@@ -406,7 +532,7 @@ def delivery(db):
         plan=str(project / row["config"]["plan"]),
         all_proved=complete,
         accepted=complete and row["state"] == "completed",
-        all_answered=bool(entries) and tally["proved"] + tally["refuted"] == len(entries),
+        all_answered=not reuse_error and bool(entries) and tally["proved"] + tally["refuted"] == len(entries),
     )
 
 
@@ -486,8 +612,17 @@ def manager_context(db, project, key, *, reusable=False, plan=None):
     item = plan.goals[key]
     _, issues = management_log(db)
     if reusable:
-        if cfg.get("prior_proofs"):
-            scope["prior_proofs"] = dict(list(cfg["prior_proofs"].items())[-60:])
+        contract = (cfg.get("revision_contract") or {}).get("sources", ())
+        if cfg.get("prior_proofs") or contract:
+            candidates = dict(list(cfg.get("prior_proofs", {}).items())[-60:])
+            for src in contract:
+                if src["mode"] == "exclude":
+                    candidates.pop(src["proof"], None)
+                else:
+                    candidates[src["proof"]] = src["decl"]
+            scope["prior_proofs"] = candidates
+            if contract:
+                scope["reuse"] = [dict(goal=s["goal"], decl=s["decl"], mode=s["mode"]) for s in contract]
         excluded, todo = set(), [key]
         while todo:
             current = todo.pop()

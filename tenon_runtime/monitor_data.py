@@ -9,7 +9,6 @@ from collections import defaultdict
 from contextlib import closing, contextmanager
 from datetime import datetime
 from functools import lru_cache
-from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -339,6 +338,8 @@ def _route(data):
 def _event(row):
     data = _json(row["data"])
     result = _fields(data, _EVENT_FIELDS)
+    if row["kind"] == "intake_stalled" and type(data.get("count")) is int:
+        result["count"] = data["count"]
     if row["kind"] == "route_wait":
         result["waiting_for"] = [_visible(k) for k in data.get("waiting_for", []) if isinstance(k, str)]
     if row["kind"] == "refutation_reconnected":
@@ -565,6 +566,18 @@ def _input(row, config, goals, *, owner_view=False):
     return result
 
 
+def _contract_view(contract):
+    if isinstance(contract, dict):
+        return dict(
+            single=contract.get("single") is True,
+            sources=[
+                _fields(s, ("goal", "decl", "mode", "proof", "version"))
+                for s in contract.get("sources", [])
+                if isinstance(s, dict)
+            ],
+        )
+
+
 def _scope(record):
     if not record:
         return None
@@ -581,13 +594,16 @@ def _scope(record):
                     statement=_statement(item.get("statement")),
                 )
             )
-    return dict(
+    result = dict(
         _fields(data, ("root", "owner", "assumptions")),
         event_id=record["id"],
         time=record["time"],
         items=items,
         instruction=_instruction(data),
     )
+    if data.get("revision_contract"):
+        result["revision_contract"] = _contract_view(data["revision_contract"])
+    return result
 
 
 def _signature(text, decl):
@@ -834,14 +850,20 @@ def earlier_events(home, run_id, before):
     return dict(events=events, declarations={k: v for k, v in declarations.items() if isinstance(k, str)})
 
 
+def _commission(db):
+    return db.execute("SELECT data FROM events WHERE kind='commission' ORDER BY id LIMIT 1").fetchone()
+
+
 def _matches_commission(report, commission):
     """Check the original target inventory even for receipts predating fingerprints."""
+    from .scope import delivery_fingerprint
+
     items = report.get("items")
-    if not isinstance(items, list):
+    checks = report.get("reuse", [])
+    if not isinstance(items, list) or not isinstance(checks, list):
         return False
     if report.get("fingerprint"):
-        payload = json.dumps(items, sort_keys=True, ensure_ascii=False).encode()
-        if report["fingerprint"] != sha256(payload).hexdigest():
+        if report["fingerprint"] != delivery_fingerprint(items, checks):
             return False
     if not commission:
         return True
@@ -849,6 +871,28 @@ def _matches_commission(report, commission):
     if not isinstance(scope, dict) or not scope.get("items"):
         return True
     expected = scope["items"]
+    if "validation" in report and report["validation"] != scope.get("validation"):
+        return False
+    contract = scope.get("revision_contract")
+    if contract and not isinstance(contract, dict):
+        return False
+    if contract and report.get("accepted"):
+        if not report.get("fingerprint") or report.get("reuse_error"):
+            return False
+        if contract.get("single") and len(items) != 1:
+            return False
+        sources = contract.get("sources", [])
+        if (
+            not isinstance(sources, list)
+            or len(sources) != len(checks)
+            or any(
+                not isinstance(c, dict)
+                or not isinstance(s, dict)
+                or any(c.get(k) != s.get(k) for k in ("goal", "decl", "mode"))
+                for c, s in zip(checks, sources)
+            )
+        ):
+            return False
     if not isinstance(expected, list) or len(expected) != len(items):
         return False
 
@@ -878,7 +922,12 @@ def _delivery(folder, row, commission=None):
         return None
     fields = ("goal", "statement", "status", "reason", "source", "plan_state")
     return dict(
-        _fields(data, ("accepted", "all_answered", "all_proved", "note", "fingerprint")),
+        _fields(data, ("accepted", "all_answered", "all_proved", "note", "fingerprint", "reuse_error")),
+        reuse=[
+            _fields(s, ("goal", "decl", "mode", "usage"))
+            for s in data.get("reuse", [])
+            if isinstance(s, dict)
+        ],
         counts=_fields(data["counts"], ("proved", "refuted", "blocked", "pending")),
         items=[_fields(item, fields) for item in data["items"] if isinstance(item, dict)],
     )
@@ -1199,6 +1248,12 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
     """Return projected statuses, never a command interface or raw DB dump."""
     from .budget import snapshot as budget_snapshot
 
+    if interactive and isinstance(run_id, str) and RUN_ID.fullmatch(run_id):
+        base = Path(home).expanduser().resolve()
+        if (run_path(base, run_id) / "revision.pending").exists():
+            from .state import Journal
+
+            Journal.select(base, run_id)
     with _read(Path(home).expanduser().resolve(), run_id) as (folder, db, row):
         config = _json(row.get("config"))
         try:
@@ -1347,13 +1402,15 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
 
         if not receipt or not receipt.get("accepted"):
             integrity = "missing"
-        elif not delivery_current(folder, config, meta):
+        elif not delivery_current(folder, config, meta, commission):
             integrity = "changed"
             receipt = None
     view = dict(
         _summary(row),
         **controls,
         revision=config.get("revision", 1),
+        revision_requests_start=(config.get("revisions") or [{}])[-1].get("requests"),
+        revision_contract=None if commission else _contract_view(config.get("revision_contract")),
         detail=_visible(row.get("detail", "")),
         request=row.get("request", "run"),
         activity=activity,

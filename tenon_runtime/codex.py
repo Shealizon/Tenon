@@ -168,6 +168,8 @@ def _unsupported_item(kind):
     # Only log known protocol labels. Unknown strings can contain user data.
     tools = {
         "collabAgentToolCall",
+        "subAgentActivity",
+        "functionCallOutput",
         "commandExecution",
         "fileChange",
         "mcpToolCall",
@@ -800,6 +802,7 @@ class Codex:
         self._event("turn_started", template=hashlib.sha256(json.dumps(template).encode()).hexdigest()[:16])
         answer = None
         proposed = False
+        handoff = False
         steering = None
         next_poll = 0
         failure = None
@@ -883,7 +886,9 @@ class Codex:
                         # No intermediate message is executable, even if it looks like an action.
                         try:
                             draft = json.loads(item.get("text", ""))
-                            proposed |= isinstance(draft, dict) and isinstance(draft.get("action"), dict)
+                            if isinstance(draft, dict) and isinstance(draft.get("action"), dict):
+                                proposed = True
+                                handoff |= draft["action"].get("kind") == "scope.assign"
                         except (ValueError, TypeError):
                             pass
                         streaming_id = None
@@ -914,8 +919,12 @@ class Codex:
             raise CodexError("Codex did not return JSON") from None
         if isinstance(value, dict) and isinstance(value.get("action"), dict):
             op = value["action"].get("kind")
-            if (op == "pause" and not _matches(value, schema)) or (
-                proposed and op in ("pause", "blocked", "reply", "task.block")
+            # A draft handoff followed by a status poll leaves the Manager idle.
+            # Reject the poll before schema validation to reuse isolated repair.
+            if (
+                (op == "pause" and not _matches(value, schema))
+                or (proposed and op in ("pause", "blocked", "reply", "task.block"))
+                or (handoff and op in ("plan.next", "verify.status", "delivery.show", "log.query"))
             ):
                 raise CodexError(
                     "过程消息中的操作没有执行，请在最终答复中提交一个有效操作", "unsubmitted_action"
