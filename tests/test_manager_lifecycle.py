@@ -233,7 +233,64 @@ class ManagerLifecycleTests(unittest.TestCase):
         self.db.event("doctor_decision", "doctor:problem", **record, version=version, detail="review")
         self.db.event("doctor_applied", "doctor:problem", **record)
 
-    def test_flash_replans_only_an_unusable_model_interface_once(self):
+    def test_only_same_deterministic_rejection_is_skipped(self):
+        test = self.supervisor._same_rejection
+        draft = dict(file="Main/P.lean", base="a", proof="rfl")
+        error = "error: Main/P.lean:5:2: Type mismatch"
+        self.assertTrue(test(draft, error, draft, "rfl"))
+        for change in (dict(base="b"), dict(parts=["x"]), dict(modules=["x"]), dict(stale=True)):
+            self.assertFalse(test(draft, error, {**draft, **change}, "rfl"))
+        self.assertFalse(test(dict(draft, premises=["pending"]), error, draft, "rfl"))
+        self.assertFalse(test(draft, error, draft, "simp"))
+        for reason in ("timeout", error.replace("P.", "Other."), error.replace("Type mismatch", "timeout")):
+            self.assertFalse(test(draft, reason, draft, "rfl"))
+
+    def test_handled_does_not_mean_proved_until_the_caller_and_source_are_done(self):
+        from types import SimpleNamespace
+
+        db = self.db
+        db.event("issue_opened", goal="problem", source="child", detail="gap")
+        db.event("issue_handled", goal="problem", source="child", action="wait")
+        plan = SimpleNamespace(states={"child": "done", "problem": "split"}, detached=set(), retired=set())
+        self.assertFalse(management_log(db, verified=plan)[1])
+        plan.states["problem"] = "done"
+        plan.detached.add("child")
+        management_log(db, verified=plan)
+        self.assertFalse(db.rows("SELECT id FROM events WHERE kind='issue_resolved'"))
+        plan.detached.clear()
+        for _ in range(2):
+            management_log(db, verified=plan)
+        (resolution,) = [e["data"] for e in db.events() if e["kind"] == "issue_resolved"]
+        self.assertEqual(resolution["action"], "verified")
+
+    def test_only_the_first_located_header_error_on_the_exact_header_triggers_a_probe(self):
+        from tenon_runtime.runtime import header_error
+
+        draft = dict(file="M/T.lean", first_proof_line=4)
+        err = "error: M/T.lean:3:12: failed to synthesize instance of type class"
+        self.assertTrue(header_error(err, draft))
+        for other in (
+            None,
+            err.replace("T.", "U."),
+            err.replace(":3:", ":4:"),
+            err.replace(":3:", ":0:"),
+            "error: M/T.lean:4:4: tactic failed\n" + err,
+            err.replace("failed to synthesize instance", "unsolved goals"),
+        ):
+            self.assertFalse(header_error(other, draft))
+
+    def test_local_header_incident_can_return_a_broken_solo_interface(self):
+        s = self.supervisor
+        with s._session("manager:problem") as manager:
+            self.diagnosed_root(manager)
+            with self.db.connect(write=True) as conn:
+                conn.execute("DELETE FROM events WHERE kind IN ('doctor_applied','doctor_decision')")
+            self.assertFalse(s._retry_header(manager, "problem"))
+            incident = {"location": {"decl": "Main.problem"}}
+            self.assertTrue(s._retry_header(manager, "problem", incident=incident))
+            self.assertNotIn("problem", self.p.targets)
+
+    def test_manager_replans_only_an_unusable_model_interface_once(self):
         s = self.supervisor
         original = self.p.plan.read_bytes()
         with s._session("manager:problem") as manager:
@@ -246,7 +303,7 @@ class ManagerLifecycleTests(unittest.TestCase):
                 return check(*args)
 
             with patch.object(manager._lean, "check", side_effect=probe):
-                self.assertTrue(s._retry_flash_header(manager, "problem"))
+                self.assertTrue(s._retry_header(manager, "problem"))
             self.assertEqual(s.queue.active, 0)
             self.assertNotIn("problem", self.p.targets)
             self.assertEqual(original, self.p.plan.read_bytes())
@@ -254,33 +311,33 @@ class ManagerLifecycleTests(unittest.TestCase):
             self.assertTrue(issues[-1]["reopened"])
             self.assertIn("LE", issues[-1]["detail"])
             self.diagnosed_root(manager)
-            self.assertFalse(s._retry_flash_header(manager, "problem"))
+            self.assertFalse(s._retry_header(manager, "problem"))
             self.assertIn("problem", self.p.targets)
 
     def test_flash_keeps_valid_declaration_after_proof_error(self):
         with self.supervisor._session("manager:problem") as manager:
             self.diagnosed_root(manager, malformed=False)
-            self.assertFalse(self.supervisor._retry_flash_header(manager, "problem"))
+            self.assertFalse(self.supervisor._retry_header(manager, "problem"))
             self.assertIn("problem", self.p.targets)
 
-    def test_flash_keeps_pinned_stale_and_already_referenced_declarations(self):
+    def test_manager_keeps_pinned_stale_and_already_referenced_declarations(self):
         s = self.supervisor
         with s._session("manager:problem") as manager:
             self.diagnosed_root(manager)
             with patch.object(manager._lean, "check", side_effect=AssertionError("unexpected probe")):
                 s.fixed.add("problem")
-                self.assertFalse(s._retry_flash_header(manager, "problem"))
+                self.assertFalse(s._retry_header(manager, "problem"))
                 s.fixed.clear()
                 s.given["problem"] = "original"
-                self.assertFalse(s._retry_flash_header(manager, "problem"))
+                self.assertFalse(s._retry_header(manager, "problem"))
                 s.given.clear()
                 self.p.targets["dependent"] = dict(
                     self.target("other"), header="import Main.problem\ntheorem Main.other : True := by"
                 )
-                self.assertFalse(s._retry_flash_header(manager, "problem"))
+                self.assertFalse(s._retry_header(manager, "problem"))
                 self.p.targets.pop("dependent")
                 with patch.object(s, "_diagnosis_version", return_value="different"):
-                    self.assertFalse(s._retry_flash_header(manager, "problem"))
+                    self.assertFalse(s._retry_header(manager, "problem"))
             self.assertIn("problem", self.p.targets)
 
     def test_checked_handoff_requires_current_task_version_and_success(self):
@@ -359,7 +416,7 @@ class ManagerLifecycleTests(unittest.TestCase):
                 workspace="main",
                 library="Main",
                 decl="Main.problem",
-                header=self.target("problem")["header"],
+                header="import Init\ntheorem Main.problem (n : Nat) : n = n ∧ n = n := by",
                 steps=["one"],
                 children=[child],
                 reason="",

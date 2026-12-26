@@ -292,10 +292,17 @@ def generated_caller(target):
         return check
 
 
+_OLD_FINSET_BINDER = re.compile(r"([∑∏]\s+[^\W\d][\w']*\s+)in(?=\s+Finset\.)")
+
+
 def with_notation_scopes(target):
     """Resolve Mathlib notation and dependent instances in generated interfaces."""
     header = target["header"]
-    if not any(symbol in header for symbol in ("ℝ≥0", "∞", "𝓝", "[BorelSpace ", "[PseudoMetrizableSpace ")):
+    if not (
+        any(symbol in header for symbol in ("ℝ≥0", "∞", "𝓝", "[BorelSpace ", "[PseudoMetrizableSpace "))
+        or (("∑" in header or "∏" in header) and _OLD_FINSET_BINDER.search(header))
+        or (" | " in header and "Measure " in header)
+    ):
         return target
     if not any(m.partition(".")[0] == "Mathlib" for m in module_imports(header)) or not generated_caller(
         target
@@ -322,11 +329,35 @@ def with_notation_scopes(target):
             and re.search(r"(?<![.\w])atTop\b", signature)
         ):
             directive = "open Filter\n"
+    # Conditional probability uses a scoped macro. Do not infer a scope
+    # from an arbitrary bracket or rewrite a user-supplied downstream test.
+    if re.search(r"\w+\[[^\[\]\n]+ \| [^\[\]\n]+\]", signature) and (
+        "Measure " in signature
+        and any(
+            m in ("Mathlib", "Mathlib.Probability.ConditionalProbability") for m in module_imports(header)
+        )
+    ):
+        required.add("ProbabilityTheory")
+        names = {"MeasureTheory"}
+        if re.search(r"\bDisjoint\s+on\s", signature):
+            names.add("Function")
+        normal = {
+            n
+            for line in before.splitlines()
+            if line.startswith("open ") and not line.startswith("open scoped ")
+            for n in line.split()[1:]
+        }
+        if names - normal:
+            directive += "open " + " ".join(sorted(names - normal)) + "\n"
     if required - opened:
         directive += "open scoped " + " ".join(sorted(required - opened)) + "\n"
     declaration = header[command.start() :]
     # Never substitute text inside a comment or string, or move a binder across one.
     plain = signature == header[command.end() :]
+    # Modern Mathlib uses ∈ for a bounded big operator. Only change
+    # the legacy binder in a generated, plain Finset expression.
+    if plain:
+        declaration = _OLD_FINSET_BINDER.sub(r"\1∈", declaration)
     if plain and "TopologicalSpace" not in opened and "[PseudoMetrizableSpace " in signature:
         declaration = re.sub(
             r"\[PseudoMetrizableSpace (\w+)\]", r"[TopologicalSpace.PseudoMetrizableSpace \1]", declaration
@@ -459,6 +490,34 @@ def with_imports(header, modules):
         return header
     prefix = "module\n" if header.startswith("module\n") else ""
     return prefix + "".join(f"import {m}\n" for m in missing) + header[len(prefix) :]
+
+
+def lake_libraries(root):
+    """Only infer output paths for Lake libraries using the default source layout."""
+    config = root / "lakefile.toml"
+    if not config.is_file() or config.is_symlink() or (root / "lakefile.lean").exists():
+        return ()
+    text = config.read_text(encoding="utf-8")
+    try:
+        import tomllib
+    except ImportError:
+        # Python 3.9/3.10: restrict discovery to the literal template syntax.
+        if re.search(r'''"""|'{3}|^\s*(?:roots|srcDir)\s*=''', text, re.M):
+            return ()
+        tables = re.findall(r"(?m)^\s*\[\[\s*lean_lib\s*\]\]", text)
+        names = re.findall(r'(?m)^\s*\[\[\s*lean_lib\s*\]\]\s+name\s*=\s*"([\w.]+)"', text)
+        if len(names) != len(tables):
+            return ()
+    else:
+        try:
+            config = tomllib.loads(text)
+            libraries = config.get("lean_lib", ())
+            if "srcDir" in config or any("srcDir" in lib or "roots" in lib for lib in libraries):
+                return ()
+            names = [lib["name"] for lib in libraries]
+        except (KeyError, TypeError, ValueError):
+            return ()
+    return tuple(names) if all(isinstance(n, str) and MODULE.fullmatch(n) for n in names) else ()
 
 
 def block_file(library, decl):
@@ -950,12 +1009,7 @@ def exact_problem(text, workspace, *, root=None):
     if root is not None:
         # A custom Lake layout needs the normal planning decision. Do not
         # manufacture a Main library in a project that does not declare one.
-        config = root / "lakefile.toml"
-        if not config.is_file() or config.is_symlink() or (root / "lakefile.lean").exists():
-            return None
-        names = re.findall(
-            r'(?m)^\[\[lean_lib\]\]\s+name\s*=\s*"([\w.]+)"', config.read_text(encoding="utf-8")
-        )
+        names = lake_libraries(root)
         if len(names) != 1:
             return None
         (library,) = names

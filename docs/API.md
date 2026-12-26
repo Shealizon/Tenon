@@ -323,6 +323,10 @@ CLI 为 `--token-out` 独占创建权限为 `0600` 的新文件。Python 的 `ac
 
 ## 并发更新与错误恢复
 
+从检查点恢复时，Tenon 根据 Lake 的库声明校正尚未发布的自动模块，并同步更新对应的导入和下游检查。库名不明确时需指定实际的库名。手写的下游检查、已发布的证明和固定接口会保留。修复声明后仍需通过原有核验流程。
+
+读取运行日志时，`interface_repaired` 记录声明环境的修复，`branch_reopened` 记录分支恢复。新日志使用 `issue_handled` 表示重新派工、等待、改线或仍然受阻。只有 `issue_resolved` 且 `action=verified` 才表示相应目标和问题来源均已通过核验。旧日志中的 `issue_resolved` 可能只记录了一次派工。项目整体验收以 `verified` 和交付记录为准。
+
 **把 `revision` 和 `base` 成对传递。** 前者标记草稿修订，后者标记声明、依赖与编译环境。预览的 `text` 含完整上下文，`first_proof_line` 标出证明正文的起始行。传给 `proof.edit` 的 `proof` 只含正文。多模块候选还需提供 `parts`，每项为 `{"decl":"完整声明名","body":"正文"}`。
 
 1. 读取 `proof.read`。若 `stale=true`，先刷新 `task.context` 和相关声明，再按新输入保存全部正文。

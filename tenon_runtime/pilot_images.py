@@ -75,33 +75,41 @@ def _png(data):
     raise RunError("图片损坏或格式不受支持，请重新选择图片")
 
 
-def _file(home, key):
+def image_path(home, key, *, section="pilot", create=False):
     if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key):
         raise RunError("图片编号无效")
-    folder = home / "pilot" / "images"
-    private_dir(folder)
-    if folder.is_symlink() or not owned(folder):
+    folder = home.resolve() / section / "images"
+    if folder.resolve() != folder:
+        raise RunError("图片目录不可用")
+    if create:
+        private_dir(folder)
+    if folder.exists() and (not folder.is_dir() or not owned(folder)):
         raise RunError("图片目录不可用")
     return folder / (key + ".png")
 
 
-def read(home, key):
-    path = _file(home, key)
+def read_bytes(home, key, *, section="pilot"):
+    path = image_path(home, key, section=section)
     try:
-        info = path.lstat()
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_nlink != 1
-            or not owned(path, info)
-            or info.st_size > _LIMIT
-        ):
-            raise ValueError
-        data = path.read_bytes()
+        with os.fdopen(open_local(path, os.O_RDONLY), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or not owned(stream.fileno(), info)
+                or info.st_size > _LIMIT
+            ):
+                raise ValueError
+            data = stream.read(_LIMIT + 1)
         if sha256(data).hexdigest() != key:
             raise ValueError
-        return "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+        return data
     except (ValueError, OSError):
         raise RunError("图片已更改或不可用") from None
+
+
+def read(home, key):
+    return "data:image/png;base64," + base64.b64encode(read_bytes(home, key)).decode("ascii")
 
 
 def attach(home, data, previous=()):
@@ -121,7 +129,7 @@ def attach(home, data, previous=()):
     incoming = [_png(item) for item in images]
     for image in incoming:
         key = sha256(image).hexdigest()
-        path = _file(home, key)
+        path = image_path(home, key, create=True)
         try:
             with os.fdopen(open_local(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "wb") as out:
                 out.write(image)

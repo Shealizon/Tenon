@@ -580,20 +580,6 @@ class FlashPolicyTests(unittest.TestCase):
         variants[-1]["properties"]["module"]["minLength"] = 10
         self.assertIsNone(flash.instructions(schema))
 
-    def test_only_the_first_instance_error_on_the_exact_header_triggers_a_probe(self):
-        draft = dict(file="M/T.lean", first_proof_line=4)
-        err = "error: M/T.lean:3:12: failed to synthesize instance of type class"
-        self.assertTrue(flash.header_instance_error(err, draft))
-        for other in (
-            None,
-            err.replace("T.", "U."),
-            err.replace(":3:", ":4:"),
-            err.replace(":3:", ":0:"),
-            "error: M/T.lean:4:4: tactic failed\n" + err,
-            err.replace("failed to synthesize instance", "unsolved goals"),
-        ):
-            self.assertFalse(flash.header_instance_error(other, draft))
-
     def test_long_edits_use_existing_proof_edit_only_on_the_current_single_draft(self):
         from tenon_runtime.codex import _matches
         from tenon_runtime.protocol import proof_request

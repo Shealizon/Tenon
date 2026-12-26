@@ -130,19 +130,6 @@ def unused_condition(detail, premises, targets):
         return next((k for k in premises if errors[0] == "未实际引用条件 " + targets[k]["decl"]), None)
 
 
-def header_instance_error(detail, draft):
-    """Only a hint to run the ordinary header probe, never a diagnosis."""
-    first = next(lean_errors(detail or ""), None)
-    if not first:
-        return False
-    file, line, message = first
-    return (
-        file == draft.get("file")
-        and 0 < line < draft["first_proof_line"]
-        and message.startswith("failed to synthesize instance")
-    )
-
-
 def discarded_inputs(detail, goal, children, targets):
     """Route only the local audit's explicit finding about direct inputs."""
     prefix = f"{goal} {DISCARDED_REFERENCE}"

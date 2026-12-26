@@ -190,9 +190,12 @@ def check_database(path, error, *, create=True):
     return True
 
 
+def default_home():
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "tenon"
+
+
 def home_path(value=None):
-    default = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "tenon"
-    return Path(value or os.environ.get("TENON_HOME") or default).expanduser().resolve()
+    return Path(value or os.environ.get("TENON_HOME") or default_home()).expanduser().resolve()
 
 
 def run_path(home, run_id):

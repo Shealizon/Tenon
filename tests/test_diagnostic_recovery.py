@@ -174,7 +174,8 @@ class DiagnosticRecoveryTests(unittest.TestCase):
         with patch.object(self.sup.agents, "diagnose", return_value=dict(decision="defer", message="wait")):
             self.step()
         events = {e["kind"]: e["data"] for e in self.db.events()}
-        action = events["issue_resolved"]
+        self.assertNotIn("issue_resolved", events)
+        action = events["issue_handled"]
         self.assertEqual(action["action"], "defer")
         self.assertEqual(action["incident"]["interface"], events["doctor_requested"]["interface"])
         self.assertEqual(action["incident"]["imports"], ["Main.Seed"])

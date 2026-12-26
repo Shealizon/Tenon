@@ -150,6 +150,24 @@ class RouteTests(unittest.TestCase):
         p.route("left", "conditional route", ["right"], steps=[])
         self.assertIn("right", p.load_plan().premises("left"))
 
+    @unittest.skipUnless(shutil.which("lean") and shutil.which("lake"), "requires Lean")
+    def test_remove_redundant_edge_only_after_an_actual_verified_consumer(self):
+        p = self.p
+        p.route("left", "reuse", [child("shared")], steps=[])
+        p.submit("shared", "trivial")
+        source = p.root / "main/Main/shared.lean"
+        before = source.read_bytes()
+        with self.assertRaisesRegex(ProofError, "保留已绑定"):
+            p.route("left", "change", [child("new")], steps=[], reason="otherwise orphaned")
+        p.submit("right", "exact Main.shared", reuse=["Main.shared"])
+        self.assertFalse(list(p.load_plan().premises("right")))
+        p.route("left", "change", [child("nextStep")], steps=[], reason="used by the other branch")
+        plan = p.load_plan()
+        self.assertEqual(source.read_bytes(), before)
+        self.assertEqual(plan.items["shared"]["proof"], "main#shared")
+        self.assertIn("shared", plan.projects["main"].closure("right", actual=True))
+        self.assertNotIn("import Main.shared", p.targets["left"]["header"])
+
     def test_replan_can_release_a_verified_shared_input_without_orphaning_it(self):
         p = self.p
         p.route("left", "reuse", ["right"], steps=[])

@@ -1,24 +1,28 @@
 """Intake for the local Owner. Web clients provide documents, never CLI arguments."""
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unicodedata
 
 from tenon.portable import directory_fd, file_lock, mount_directory, private_dir, relative_path
 from . import background, budget, role_models, connections
 from .startup import STRATEGIES, StartOptions, start
-from .proof import LAKE_FILES, ProofError, inside, lake_root, workspace_names
-from .report import save_review
+from .proof import LAKE_FILES, META, PENDING, ProofError, inside, lake_root, workspace_names
+from .report import delivery_markdown, save_review
 from .scheduling import MODES, DEFAULT_MODE
 from .slots import validate_slots
-from .state import Journal, RUN_ID, RunError, encode, home_path, now, record, run_ids
+from .state import FINISHED, LIVE, UNPREPARED, Journal, RUN_ID, RunError, encode, home_path, now, record, run_ids
 
 
 _EXTENSIONS = {".tex", ".txt", ".md", ".lean"}
@@ -743,3 +747,373 @@ def create(home, data, *, start=False, thread=None, expected_domains=None, langu
         if data.get("environment") or data.get("reuse"):
             raise RunError("未能创建项目，请检查背景工程和本地依赖是否完整、可读") from None
         raise RunError("无法创建项目，请检查文件内容和运行目录权限") from None
+
+
+def _copy_tree(src, dst):
+    """Clone a directory preserving mtimes and independent files; use APFS CoW on macOS."""
+    if sys.platform == "darwin" and src.stat().st_dev == dst.parent.stat().st_dev:
+        result = subprocess.run(["cp", "-cRp", str(src), str(dst)], capture_output=True)
+        if result.returncode == 0:
+            return
+        shutil.rmtree(dst, ignore_errors=True)
+    shutil.copytree(src, dst, symlinks=True)
+
+
+def _rewrite_ledger(path, old_id, new_id):
+    """Update run_id attribution in a workspace ledger without touching snapshots or hashes."""
+    if not path.is_file() or path.is_symlink():
+        return
+    needle = old_id.encode("utf-8")
+    out, changed = [], False
+    with path.open("rb") as stream:
+        for line in stream:
+            if needle in line:
+                try:
+                    entry = json.loads(line.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    entry = None
+                if isinstance(entry, dict) and entry.get("run_id") == old_id:
+                    entry["run_id"] = new_id
+                    out.append((encode(entry) + "\n").encode("utf-8"))
+                    changed = True
+                    continue
+            out.append(line)
+    if not changed:
+        return
+    mode = path.stat().st_mode & 0o777
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        temp = Path(tmp.name)
+        try:
+            tmp.writelines(out)
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            raise
+    os.chmod(temp, mode)
+    temp.replace(path)
+
+
+def _rewrite_project_ledgers(project_dir, plan_rel, old_id, new_id):
+    meta_path = project_dir / META
+    if not meta_path.is_file() or meta_path.is_symlink() or not isinstance(plan_rel, str):
+        return
+    try:
+        meta = json.loads(meta_path.read_bytes())
+        base = inside(project_dir, plan_rel).parent
+    except (OSError, ValueError, ProofError):
+        return
+    workspaces = meta.get("workspaces")
+    if not isinstance(workspaces, list):
+        return
+    for name in workspaces:
+        if not isinstance(name, str):
+            continue
+        try:
+            root = inside(base, name)
+        except ProofError:
+            continue
+        state_dir = root / ".tenon"
+        if state_dir.is_dir() and not state_dir.is_symlink():
+            for ledger in ("operations.jsonl", "verifications.jsonl"):
+                _rewrite_ledger(state_dir / ledger, old_id, new_id)
+
+
+def _default_duplicate_title(home, raw_title):
+    from .monitor_data import list_runs
+
+    cleaned = "".join(ch for ch in " ".join(str(raw_title or "").split()) if ch.isprintable()).strip()
+    if not cleaned:
+        cleaned = "项目"
+    base = re.sub(r"\s+(?:副本|Copy)(?:\s+\d+)?$", "", cleaned, flags=re.I).strip() or cleaned
+    existing = set()
+    for item in list_runs(home):
+        label = item.get("title") or item.get("statement") or item.get("goal") or ""
+        label = " ".join(str(label).split()).strip()
+        if label:
+            existing.add(label.casefold())
+    n = 1
+    while True:
+        suffix = " 副本" if n == 1 else f" 副本 {n}"
+        head = base[: 80 - len(suffix)].rstrip() or "项目"
+        candidate = head + suffix
+        if candidate.casefold() not in existing:
+            return candidate
+        n += 1
+
+
+def _rewrite_path(value, source_folder, dest_dir):
+    if not isinstance(value, str) or not value:
+        return value
+    try:
+        path = Path(value)
+        if path.is_relative_to(source_folder):
+            return str(dest_dir / path.relative_to(source_folder))
+    except (OSError, ValueError):
+        pass
+    return value
+
+
+def _rewrite_text_file(src, dst, replacements):
+    text = src.read_text(encoding="utf-8")
+    for old, new in replacements:
+        text = text.replace(old, new)
+    dst.write_text(text, encoding="utf-8")
+
+
+def _ensure_dependency_checkpoint(dest_journal, plan_rel):
+    """Preserve exportability when a completed project has dependency-only workspaces."""
+    from .checkpoints import checkpoint
+    from .monitor_report import _layout
+
+    meta, goals, roots = _layout(dest_journal.path, {"plan": plan_rel})
+    if not roots:
+        return
+    bound = {g["proof"].split("#")[0] for g in goals.values() if isinstance(g, dict) and g.get("proof")}
+    if not (set(roots) - bound):
+        return
+    saved = checkpoint(dest_journal, automatic=True)
+    with dest_journal.connect(write=True) as conn:
+        latest = conn.execute("SELECT id,data FROM events WHERE kind='checkpoint' ORDER BY id DESC LIMIT 1").fetchone()
+        if latest:
+            payload = json.loads(latest["data"])
+            payload.update(saved)
+            conn.execute("UPDATE events SET data=? WHERE id=?", (encode(payload), latest["id"]))
+        else:
+            record(conn, "checkpoint", **saved)
+
+
+def duplicate(home, run_id, *, title=None, request_id=None):
+    """Clone a quiescent project without recompiling Lean, preserving all data and delivery results."""
+    from .monitor_data import _journal_locks
+    from .roles import Roles, builtin_prover
+
+    if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
+        raise RunError("请选择有效的项目")
+    if title is not None:
+        title = _text(title).strip()
+        if not title or len(title) > 80 or not title.isprintable():
+            raise RunError("请使用 1–80 字的项目名")
+    home = home_path(home)
+    runs_dir = home / "runs"
+    if runs_dir.is_symlink():
+        raise RunError("运行目录异常，请检查本机设置")
+    submission = {"action": "duplicate", "id": run_id}
+    if title is not None:
+        submission["title"] = title
+    if request_id is not None:
+        submission["request_id"] = request_id
+    try:
+        with _submission(home, submission) as (intake, previous):
+            if previous:
+                return {"id": previous}
+            source_folder, row, config = _owner(home, run_id)
+            if row["state"] in UNPREPARED:
+                raise RunError("工程尚未准备就绪，暂不可创建副本")
+            if row["state"] in LIVE:
+                raise RunError("请先暂停项目再创建副本")
+            source_journal = Journal(source_folder, home=home)
+            try:
+                lock_ctx = source_journal.lock()
+                lock_ctx.__enter__()
+            except RunError:
+                raise RunError("请先暂停项目再创建副本") from None
+            try:
+                source_project = source_folder / "project"
+                if not source_project.is_dir() or source_project.is_symlink():
+                    raise RunError("源项目工程目录不可用")
+                if (source_project / PENDING).exists():
+                    raise RunError("源项目存在未完成的工程事务，请先检查工程")
+                resolved_title = title or _default_duplicate_title(
+                    home, config.get("title") or config.get("request") or row.get("statement") or row.get("goal")
+                )
+                dest_parent = source_folder.parent
+                if dest_parent != runs_dir:
+                    if dest_parent.is_symlink() or not os.access(dest_parent, os.W_OK | os.X_OK):
+                        dest_parent = runs_dir
+                private_dir(dest_parent, parents=True)
+                with tempfile.TemporaryDirectory(dir=dest_parent, prefix=".tenon-duplicate-") as tmp:
+                    while True:
+                        new_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(5)
+                        dest_dir = dest_parent / new_id
+                        if not dest_dir.exists() and not (runs_dir / (new_id + ".location")).exists():
+                            break
+                    stage_dir = Path(tmp) / new_id
+                    private_dir(stage_dir)
+
+                    # 1. Snapshot SQLite databases cleanly via SQLite backup API.
+                    dest_db = stage_dir / "runtime.sqlite3"
+                    with (
+                        _journal_locks[run_id],
+                        source_journal.connect() as src_conn,
+                        closing(sqlite3.connect(dest_db)) as dst_conn,
+                    ):
+                        src_conn.backup(dst_conn)
+                        if dst_conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                            raise RunError("源项目数据库校验未通过，无法创建副本")
+
+                    ref_src = source_folder / "references.sqlite3"
+                    if ref_src.is_file() and not ref_src.is_symlink():
+                        with (
+                            closing(sqlite3.connect(str(ref_src), timeout=5)) as r_src,
+                            closing(sqlite3.connect(stage_dir / "references.sqlite3")) as r_dst,
+                        ):
+                            r_src.backup(r_dst)
+
+                    # 2. Clone project workspace (including .lake build cache) without recompilation.
+                    dest_project = stage_dir / "project"
+                    _copy_tree(source_project, dest_project)
+                    (dest_project / ".proof.lock").unlink(missing_ok=True)
+                    for leftover in dest_project.iterdir():
+                        if leftover.name.startswith((".verify-", ".repair-", ".tenon-intake-")):
+                            if leftover.is_dir() and not leftover.is_symlink():
+                                shutil.rmtree(leftover, ignore_errors=True)
+                            else:
+                                leftover.unlink(missing_ok=True)
+
+                    for sub in ("input", "revisions"):
+                        src_sub = source_folder / sub
+                        if src_sub.is_dir() and not src_sub.is_symlink():
+                            _copy_tree(src_sub, stage_dir / sub)
+
+                    # 3. Rebind runtime.sqlite3 to the new run ID and clean live-only session state.
+                    stage_journal = Journal(stage_dir, home=home)
+                    with stage_journal.connect(write=True) as conn:
+                        raw_row = conn.execute("SELECT * FROM run").fetchone()
+                        if not raw_row or raw_row["id"] != run_id:
+                            raise RunError("源项目数据库与目录不一致")
+                        new_config = json.loads(raw_row["config"])
+                        plan_rel = new_config.get("plan")
+                        new_config["title"] = resolved_title
+                        for key in ("archived", "archive_batch", "favorite", "request_id", "request_hash"):
+                            new_config.pop(key, None)
+                        new_config.update(intake)
+                        new_config["duplicated_from"] = run_id
+                        if new_config.get("environment"):
+                            new_config["environment"] = _rewrite_path(new_config["environment"], source_folder, dest_dir)
+                        budget.reset(new_config)
+                        new_source = _rewrite_path(raw_row["source"], source_folder, dest_dir)
+                        new_state = "interrupted" if raw_row["state"] in LIVE else raw_row["state"]
+                        new_detail = (
+                            "后台进程已退出，可以从本项目的记录恢复。"
+                            if raw_row["state"] in LIVE
+                            else raw_row["detail"]
+                        )
+                        stamp = now()
+                        conn.execute(
+                            """UPDATE run SET id=?, source=?, config=?, state=?, pid=NULL,
+                               created=?, updated=?, detail=?""",
+                            (new_id, new_source, encode(new_config), new_state, stamp, stamp, new_detail),
+                        )
+                        for ev in conn.execute("SELECT id,data FROM events WHERE kind='prepared'").fetchall():
+                            try:
+                                payload = json.loads(ev["data"])
+                            except ValueError:
+                                continue
+                            if isinstance(payload, dict) and isinstance(payload.get("source"), str):
+                                updated_src = _rewrite_path(payload["source"], source_folder, dest_dir)
+                                if updated_src != payload["source"]:
+                                    payload["source"] = updated_src
+                                    conn.execute("UPDATE events SET data=? WHERE id=?", (encode(payload), ev["id"]))
+                        conn.execute("UPDATE agents SET status='idle', task=NULL, thread_id=NULL")
+                        tables = {t[0] for t in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                        if "prover_threads" in tables:
+                            conn.execute("DELETE FROM prover_threads")
+                        has_roles = bool({"role_actors", "role_grants"} & tables)
+                        for table in ("role_actors", "role_grants"):
+                            if table in tables:
+                                conn.execute("DELETE FROM " + table)
+
+                    if has_roles:
+                        Roles(stage_journal)
+                    if new_state not in FINISHED:
+                        for job in stage_journal.pending() + stage_journal.conditions():
+                            if not builtin_prover(job["agent"], job["goal"], new_config):
+                                stage_journal.job(job, "released", "项目副本未继承外部授权，需重新指派")
+
+                    # 4. Update run_id in .tenon ledgers so verification & delivery stay 100% valid.
+                    _rewrite_project_ledgers(dest_project, plan_rel, run_id, new_id)
+
+                    # 5. Copy and rebind delivery, scope, review, and profile artifacts.
+                    scope_src = source_folder / "scope.json"
+                    if scope_src.is_file() and not scope_src.is_symlink():
+                        shutil.copy2(scope_src, stage_dir / "scope.json")
+
+                    profile_src = source_folder / "profile.json"
+                    if profile_src.is_file() and not profile_src.is_symlink():
+                        try:
+                            profile_data = json.loads(profile_src.read_bytes())
+                        except ValueError:
+                            profile_data = None
+                        if (
+                            isinstance(profile_data, dict)
+                            and isinstance(profile_data.get("run"), dict)
+                            and profile_data["run"].get("id") == run_id
+                        ):
+                            profile_data["run"]["id"] = new_id
+                            (stage_dir / "profile.json").write_text(encode(profile_data), encoding="utf-8")
+                        else:
+                            shutil.copy2(profile_src, stage_dir / "profile.json")
+
+                    rewritten_delivery = None
+                    delivery_src = source_folder / "delivery.json"
+                    if delivery_src.is_file() and not delivery_src.is_symlink():
+                        try:
+                            delivery_data = json.loads(delivery_src.read_bytes())
+                        except ValueError:
+                            delivery_data = None
+                        if isinstance(delivery_data, dict) and delivery_data.get("id") == run_id:
+                            delivery_data["id"] = new_id
+                            delivery_data["project"] = str(dest_dir / "project")
+                            if isinstance(plan_rel, str) and delivery_data.get("plan"):
+                                delivery_data["plan"] = str(dest_dir / "project" / plan_rel)
+                            (stage_dir / "delivery.json").write_text(
+                                json.dumps(delivery_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                            )
+                            rewritten_delivery = delivery_data
+                        else:
+                            shutil.copy2(delivery_src, stage_dir / "delivery.json")
+
+                    replacements = [(str(source_folder), str(dest_dir)), (run_id, new_id)]
+                    delivery_md = source_folder / "delivery.md"
+                    if delivery_md.is_file() and not delivery_md.is_symlink():
+                        rendered = None
+                        if rewritten_delivery is not None and isinstance(rewritten_delivery.get("items"), list):
+                            try:
+                                rendered = delivery_markdown(rewritten_delivery)
+                            except (KeyError, TypeError, ValueError):
+                                rendered = None
+                        if rendered is not None:
+                            (stage_dir / "delivery.md").write_text(rendered, encoding="utf-8")
+                        else:
+                            _rewrite_text_file(delivery_md, stage_dir / "delivery.md", replacements)
+
+                    review_md = source_folder / "review.md"
+                    if review_md.is_file() and not review_md.is_symlink():
+                        _rewrite_text_file(review_md, stage_dir / "review.md", replacements)
+
+                    # 6. Publish atomically.
+                    stage_dir.rename(dest_dir)
+                    dest_journal = Journal(dest_dir, home=home)
+                    try:
+                        dest_journal.register_location()
+                        if new_state == "completed" and isinstance(plan_rel, str):
+                            _ensure_dependency_checkpoint(dest_journal, plan_rel)
+                    except BaseException:
+                        shutil.rmtree(dest_dir, ignore_errors=True)
+                        (runs_dir / (new_id + ".location")).unlink(missing_ok=True)
+                        raise
+                    # Keep the duplicate in the same collection if the source belongs to one.
+                    try:
+                        from .collections import attach, read as read_collections
+
+                        group_id = read_collections(home)["members"].get(run_id)
+                        if group_id:
+                            attach(home, new_id, group_id)
+                    except (ImportError, RunError, OSError, ValueError, KeyError):
+                        pass
+                    return {"id": new_id, "title": resolved_title, "state": new_state}
+            finally:
+                lock_ctx.__exit__(None, None, None)
+    except RunError:
+        raise
+    except (ProofError, OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
+        raise RunError("无法创建项目副本，请检查磁盘空间、项目文件和本机权限") from None

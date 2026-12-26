@@ -88,6 +88,16 @@ class PublicationPolicyTests(unittest.TestCase):
         with patch.dict(a, header=f"import {module}\n" + a["header"]):
             self.assertFalse(self.batch(self.jobs[:2]))
 
+    def test_exact_missing_generated_module_is_isolated_without_losing_siblings(self):
+        job = self.jobs[-1]
+        module = self.project.targets[job["goal"]]["file"][:-5].replace("/", ".")
+        message = f"warning: unrelated import\nerror: unknown module '{module}'"
+        with patch.object(self.s, "_submit") as submit:
+            self.s._isolate_ready(self.jobs, ProofError(message))
+        self.assertEqual(submit.call_args.args[0]["id"], job["id"])
+        self.assertTrue(submit.call_args.kwargs["isolated"])
+        self.assertEqual(self.db.pending(), self.jobs)
+
     def test_writer_reads_one_plan_and_caps_under_pressure(self):
         with (
             patch.object(self.s.queue, "lean_snapshot", return_value={"pressure": True}),

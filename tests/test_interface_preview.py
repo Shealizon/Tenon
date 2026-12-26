@@ -154,8 +154,124 @@ class RegistrationTests(unittest.TestCase):
         self.p = ProofProject.prepare(source, root / "project")
 
     @staticmethod
-    def block(name, imports="Init"):
-        return dict(claim(name, imports=imports), file=block_file("main", "Main." + name))
+    def block(name, imports="Init", library="main"):
+        return dict(claim(name, imports=imports), file=block_file(library, "Main." + name))
+
+    def test_route_corrects_search_scopes_and_generated_callers(self):
+        from tenon_runtime import conditional
+
+        child = self.block("child", library="mathlib")
+        parent = self.block("parent", module_name(child["file"]) + " Mathlib.External", "project")
+        self.p.route(
+            "problem",
+            "use child",
+            [dict(id="child", statement="child", target=child)],
+            steps=[],
+            target=parent,
+        )
+        for target in self.p.targets.values():
+            self.assertEqual(target["file"], block_file("Main", target["decl"]))
+            self.assertTrue(generated_caller(target))
+        parent, child = self.p.targets["problem"], self.p.targets["child"]
+        for field in ("header", "check"):
+            self.assertIn("import " + module_name(child["file"]), parent[field])
+            self.assertIn("import Mathlib.External", parent[field])
+        core = conditional.prepare(parent, [child], "exact Main.child")
+        self.assertTrue(core.part["file"].startswith("Main/TenonCore"))
+        self.assertFalse(self.p.repair_interfaces())
+
+    def test_old_checkpoint_corrects_only_unpublished_generated_interfaces(self):
+        p = self.p
+        p.split("problem", "use child", [dict(id="child", kind="leaf", statement="child")])
+        child = dynamic_target(self.block("child", library="mathlib"))
+        parent = dynamic_target(self.block("parent", module_name(child["file"]), "Main"))
+        p.targets = dict(problem=parent, child=child)
+        p._save()
+        self.assertFalse(p.repair_interfaces(fixed={"child"}))
+        self.assertFalse(p.repair_interfaces(fixed={"problem"}))
+        self.assertEqual(set(p.repair_interfaces()), {"problem", "child"})
+        restored = ProofProject.open(p.root)
+        self.assertFalse(restored.repair_interfaces())
+        self.assertEqual(restored.targets["child"], dynamic_target(self.block("child", library="Main")))
+        self.assertTrue(generated_caller(restored.targets["problem"]))
+        self.assertNotIn("mathlib.Block", restored.targets["problem"]["header"])
+
+    def test_multiple_libraries_require_an_actual_library_name(self):
+        with (self.p.root / "main/lakefile.toml").open("a") as config:
+            config.write('\n[[lean_lib]]\nname = "Second"\n')
+        with self.assertRaisesRegex(ProofError, "Main、Second"):
+            self.p.declare("problem", self.block("parent", library="project"))
+        self.assertEqual(ProofProject.open(self.p.root).targets, {})
+        target = self.block("parent", library="Second")
+        self.p.declare("problem", target)
+        self.assertEqual(self.p.targets["problem"], dynamic_target(target))
+
+    def test_no_rewrite_of_custom_caller_or_custom_root(self):
+        target = dynamic_target(self.block("custom", library="External"))
+        self.p.targets["problem"] = dict(target, check=target["check"] + "\n-- manual example")
+        self.p._save()
+        self.assertFalse(self.p.repair_interfaces())
+        with (self.p.root / "main/lakefile.toml").open("a") as config:
+            config.write('roots = ["External"]\n')
+        self.p.targets["problem"] = target
+        self.p._save()
+        self.assertFalse(self.p.repair_interfaces())
+
+    @staticmethod
+    def typed(name, ty="(n : Nat) : n + 0 = n", imports="Init"):
+        return dict(claim(name, ty, imports), file=block_file("Main", "Main." + name))
+
+    def test_repeated_child_type_renamed_and_wrapped_on_two_lines_rejects_whole_route(self):
+        p = self.p
+        before = p.plan.read_bytes(), (p.root / META).read_bytes()
+        duplicate = self.typed("again", "(n : Nat)\n  : n + 0 = n")
+        with self.assertRaisesRegex(ProofError, "again.*problem.*类型相同"):
+            p.route(
+                "problem",
+                "prove through another name",
+                [dict(id="again", statement="new text", target=duplicate)],
+                steps=[],
+                target=self.typed("root"),
+            )
+        self.assertEqual(before, (p.plan.read_bytes(), (p.root / META).read_bytes()))
+        self.assertEqual(p.targets, {})
+
+    def test_delayed_declare_detects_transitive_repetition_but_allows_equivalent_reduction(self):
+        p = self.p
+        middle = self.typed("middle", "(n : Nat) : n + 0 = 0 + n")
+        p.route(
+            "problem",
+            "reduce",
+            [dict(id="mid", statement="middle", target=middle)],
+            steps=[],
+            target=self.typed("root"),
+        )
+        p.split("mid", "split", [dict(id="leaf", statement="lemma")])
+        with self.assertRaisesRegex(ProofError, "leaf.*problem.*类型相同"):
+            p.declare("leaf", self.typed("again"))
+        self.assertNotIn("leaf", p.targets)
+        p.declare("leaf", self.typed("flipped", "(n : Nat) : n = n + 0"))
+        self.assertIn("leaf", p.targets)
+
+    def test_repeated_legacy_type_is_detectable_and_can_be_split_without_changing_the_parent(self):
+        p = self.p
+        p.split("problem", "old", [dict(id="child", statement="child")])
+        p.declare("child", self.typed("child"))
+        parent = self.typed("parent", imports="Init " + module_name(p.targets["child"]["file"]))
+        with self.assertRaisesRegex(ProofError, "child.*problem"):
+            p.declare("problem", parent)
+        p.targets["problem"] = dynamic_target(parent)  # Simulate the old metadata.
+        p._save()
+        p.block("child", "waiting for parent")
+        plan = p.load_plan()
+        self.assertEqual(p.repeated_ancestors(plan, ["child"]), {"child": "problem"})
+        for key in ("problem", "child"):
+            self.assertFalse(p.repeated_ancestors(plan, ["child"], fixed={key}))
+        p.resume("child")
+        step = self.typed("step", "(n : Nat) : 0 + n = n")
+        p.route("child", "new approach", [dict(id="step", statement="step", target=step)], steps=[])
+        self.assertEqual(p.targets["problem"], dynamic_target(parent))
+        self.assertIn("step", p.targets)
 
     def test_generated_library_case_is_repaired_without_rewriting_external_modules(self):
         p = self.p
@@ -309,3 +425,24 @@ class RegistrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ProofError, "未实际引用条件"):
             p.check_conditional("problem", ["fresh"], "exact True.intro")
         self.assertFalse(p.checked_modules("main"))
+
+
+class RecoveryNotationTests(unittest.TestCase):
+    def test_legacy_binder_and_downstream_match(self):
+        x = dynamic_target(claim("s", "(n : ℕ) : ∑ i in Finset.range n, i = n", "Mathlib"))
+        y = with_notation_scopes(x)
+        for k in ("header", "check"):
+            self.assertIn("∑ i ∈ Finset.range n", y[k])
+        self.assertIs(with_notation_scopes(y), y)
+        custom = dict(x, check=x["check"] + "\n#check Main.s")
+        self.assertIs(with_notation_scopes(custom), custom)
+
+    def test_conditional_probability_preserves_hypotheses(self):
+        sig = "(μ : Measure Ω) [IsFiniteMeasure μ] (h : Pairwise (Disjoint on A)) : μ[B | A i] = 0"
+        x = dynamic_target(claim("p", sig, "Mathlib.Probability.ConditionalProbability"))
+        y = with_notation_scopes(x)
+        for k in ("header", "check"):
+            self.assertIn("open scoped ProbabilityTheory", y[k])
+            self.assertIn("open Function MeasureTheory", y[k])
+        self.assertIn(sig, y["header"])
+        self.assertIs(with_notation_scopes(y), y)

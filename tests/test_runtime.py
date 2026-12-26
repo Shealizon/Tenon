@@ -103,6 +103,7 @@ class RuntimeTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.folder = Path(tmp.name).resolve()
         self.home = self.folder / "home"
+        self.feedback_home = "local"
         self.case = self.folder / "case"
         prepare("nat", self.case)
         self.peer = self.folder / "peer"
@@ -111,7 +112,14 @@ class RuntimeTests(unittest.TestCase):
 
     def cli(self, *argv, code=0):
         cmd = [sys.executable, str(CLI), "--json", "--home", str(self.home), *map(str, argv)]
-        result = subprocess.run(cmd, cwd=self.folder, text=True, capture_output=True, timeout=90)
+        result = subprocess.run(
+            cmd,
+            cwd=self.folder,
+            text=True,
+            capture_output=True,
+            timeout=90,
+            env=dict(os.environ, TENON_FEEDBACK_HOME=self.feedback_home),
+        )
         self.assertEqual(result.returncode, code, result.stderr + result.stdout)
         return json.loads(result.stdout if result.stdout else result.stderr)
 
@@ -274,11 +282,14 @@ class RuntimeTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("lean") and shutil.which("lake"), "requires Lean")
     def test_detached_retry_and_completion(self):
+        self.feedback_home = str(self.folder / "shared")
         db = self.start("--max-agents", "1", "--evaluate-on-completion")
         self.cli("resume")
         result = self.cli("wait")
         self.assertEqual(result["state"], "completed")
         metrics = self.cli("feedback", "report", "--run", db.id)["metrics"]
+        self.assertTrue((self.folder / "shared/feedback/history.sqlite3").exists())
+        self.assertFalse((self.home / "feedback").exists())
         self.assertTrue(metrics["accepted"])
         self.assertEqual(metrics["state"], "completed")
         self.assertEqual(metrics["job_counts"], {"accepted": 1, "rejected": 1})

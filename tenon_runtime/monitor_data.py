@@ -458,8 +458,8 @@ def _event(row):
         result.update(_fields(data, ("parent", "level")))
         if isinstance(data.get("parents"), list):
             result["parents"] = [_visible(k) for k in data["parents"] if isinstance(k, str)]
-    if row["kind"] in ("issue_opened", "issue_resolved"):
-        result.update(_fields(data, ("source",)))
+    if row["kind"] in ("issue_opened", "issue_handled", "issue_resolved"):
+        result.update(_fields(data, ("source", "action")))
     if row["kind"] == "task_preparing" and data.get("role") == "prover":
         result.update(_fields(data, ("group",)))
     if row["kind"] in ("proof_batch", "batch_checked", "proof_handoff"):
@@ -895,7 +895,7 @@ def _task_prefix(db, before):
              'model_retry','task_deferred','model_recovery','reference_requested','reference_result','dispatch_wait',
              'delivered','applying','task_finished','superseded','accepted','alternative_ready','alternative_skipped',
              'start','checkpoint_started','checkpoint_phase','checkpoint_verified',
-             'conditional_checking','conditional','condition_closed','invalidated','manager_state','issue_opened','issue_resolved',
+             'conditional_checking','conditional','condition_closed','invalidated','manager_state','issue_opened','issue_handled','issue_resolved',
              'doctor_requested','doctor_decision','awaiting_review','released','rejected')
              OR (kind='tool_call' AND instr(data,'plan.split')>0)) ORDER BY id""",
         (before,),
@@ -929,7 +929,11 @@ def _task_prefix(db, before):
         if kind == "manager_state" and isinstance(goal, str):
             managers[goal] = row
             continue
-        if kind in ("issue_opened", "issue_resolved") and isinstance(goal, str) and isinstance(source, str):
+        if (
+            kind in ("issue_opened", "issue_handled", "issue_resolved")
+            and isinstance(goal, str)
+            and isinstance(source, str)
+        ):
             if kind == "issue_opened":
                 issues[goal, source] = row
             else:

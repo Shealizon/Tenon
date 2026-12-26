@@ -308,6 +308,30 @@ class PurgeTests(unittest.TestCase):
         self.confirm(self.preview(only, run=""))
         self.assertFalse(path.exists())
 
+    def test_shared_feedback_keeps_confirmed_image_after_local_chat_purge(self):
+        with pilot._store(self.home), patch.object(pilot_images, "_png", return_value=b"confirmed"):
+            refs = pilot_images.attach(self.home, {"images": ["test"]})
+        key = refs[0]["image"]
+        thread = self.chat(images=refs)
+        root = self.temp / "shared"
+        with patch.dict(os.environ, TENON_FEEDBACK_HOME=str(root)):
+            feedback.submit(
+                self.home,
+                run="global",
+                source="pilot",
+                category="bug",
+                priority="P1",
+                title="t",
+                detail="d",
+                evidence="e",
+                fingerprint="pilot:test",
+                images=[key],
+            )
+            self.confirm(self.preview(thread, run=""))
+        self.assertFalse(pilot_images.image_path(self.home, key).exists())
+        self.assertEqual(pilot_images.image_path(root, key, section="feedback").read_bytes(), b"confirmed")
+        self.assertFalse((root / "pilot").exists())
+
     def test_selection_is_exact_and_skips_active_projects(self):
         first, last = self.project(), self.project(archived=True)
         other, live = self.project(), self.project(state="running")

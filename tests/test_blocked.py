@@ -65,6 +65,13 @@ class HistoricalWaits(unittest.TestCase):
             reason="暂不能移除有在途任务的目标 a",
         )
 
+    def test_duplicate_never_reopens_manual_or_fixed_blocks(self):
+        self.block("child", "unsolved")
+        self.items["a"]["blocked"] = "manual"
+        found = dict(child="parent", a="parent")
+        self.assertEqual(list(self.check(duplicates=found)), ["child"])
+        self.assertFalse(self.check(duplicates=found, fixed={"child"}))
+
     def test_outer_route_only_after_release_and_preserves_held_proof(self):
         job, parked = self.db.assign(
             [dict(goal=k, agent="prover:" + k, instruction="try", workspace=k) for k in ("a", "parent")]

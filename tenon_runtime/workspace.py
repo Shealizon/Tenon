@@ -102,6 +102,10 @@ def project_operation(home, run, verb, params):
             from .commission import create
 
             return create(home, dict(params, edit=run))
+        if verb == "duplicate":
+            from .commission import duplicate
+
+            return duplicate(home, run, title=params.get("title"), request_id=params.get("request_id"))
         if verb == "doctor" and not params:
             from .recovery import inspect_run
 

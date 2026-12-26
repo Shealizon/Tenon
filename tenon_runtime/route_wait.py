@@ -124,7 +124,7 @@ class RouteWait(dict):
                     return
             self.pop(goal)
             for issue in manager["issues"]:
-                s.db.event("issue_resolved", session.actor.name, **issue, action="route")
+                s.db.event("issue_handled", session.actor.name, **issue, action="route")
             s.db.event("route_resumed", "system:scheduler", goal=goal, detail="交接完成，已切换路线")
 
     def _discard(self, goal, reason, *, revise=False):
