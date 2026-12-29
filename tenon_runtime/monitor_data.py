@@ -430,7 +430,9 @@ def list_runs(home: Path) -> list[dict]:
                     # saved receipt separate from the live project verdict.
                     receipt = _delivery(folder, row, catalog=db)
                     if receipt and receipt.get("all_answered") is True and "refutation_record" in receipt:
-                        item["refutation_record"] = receipt["refutation_record"]
+                        item["refutation_record"] = receipt["refutation_record"] and _published(
+                            receipt, _delivery_boundary(db, row)
+                        )
                 config = _json(row.get("config"))
                 # A restored copy may carry both IDs. The last segment identifies
                 # the direct parent without looking up any other project.
@@ -1268,6 +1270,70 @@ def _same_delivery_stop(row, report):
     )
 
 
+def _delivery_boundary(db, row):
+    """Only marked stops have a published receipt identity. Older blocks have none."""
+    epoch = row["progress"].get("delivery_epoch")
+    if not epoch or row["state"] not in ("blocked", "paused"):
+        return None
+    event = db.execute("SELECT data FROM events WHERE kind='delivery_boundary' ORDER BY id DESC LIMIT 1").fetchone()
+    stamp = _json(event["data"]) if event else {}
+    return stamp if stamp.get("epoch") == epoch else {}
+
+
+def _published(receipt, boundary):
+    return boundary is None or (
+        boundary.get("staged") is True
+        and boundary.get("fingerprint") == receipt.get("fingerprint")
+        and boundary.get("counts") == receipt.get("counts")
+    )
+
+
+def _delivery_status(view, boundary, source_current):
+    """A closed delivery is independent of scheduler state and positive acceptance."""
+    receipt = view.get("delivery") or {}
+    if view["state"] == "completed":
+        return "accepted" if receipt.get("accepted") is True and not view["integrity"] else "review"
+    if view["state"] not in ("blocked", "paused"):
+        return None
+    if not (boundary and boundary.get("staged")) and not (
+        receipt.get("all_answered") is True and "refutation_record" in receipt
+    ):
+        return None
+    if (
+        receipt.get("refutation_record") is not True
+        or not _published(receipt, boundary)
+        or not source_current
+        or view["integrity"]
+        or view.get("reference_scope") == "refresh"
+        or any(d.get("state") == "pending" for d in view.get("decisions", ()))
+    ):
+        return "review"
+    if view["state"] == "paused" and boundary is None:
+        return "review"
+    # A legacy project without a commission derives its inventory from the root.
+    inventory = (view.get("scope") or {}).get("items")
+    if inventory:
+        expected = {item["goal"] for item in inventory}
+    else:
+        expected, seen, queue = set(), set(), [view["goal"]]
+        while queue:
+            key = queue.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            goal = view["goals"].get(key, {})
+            if goal.get("kind") == "group":
+                queue.extend(goal.get("children") or [])
+            elif not goal.get("refutes"):
+                expected.add(key)
+    if not expected or expected != {item["goal"] for item in receipt["items"]}:
+        return "review"
+    # graph.project has separately checked the actual positive and negative bindings.
+    if any(view["goals"].get(i["goal"], {}).get("proof_status") != i["status"] for i in receipt["items"]):
+        return "review"
+    return "refuted"
+
+
 def _refutation_record(report, commission, goals, targets):
     """Match a saved negative receipt. The graph checks current evidence separately."""
     if (
@@ -1712,6 +1778,7 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
     with _read(Path(home).expanduser().resolve(), run_id) as (folder, db, row):
         config = _json(row.get("config"))
         # Only legacy journals reconstruct missing counters from events.
+        boundary = _delivery_boundary(db, row)
         legacy = "meter" not in config
         if legacy:
             limits = _budget_view(db, config, home)
@@ -1842,7 +1909,7 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
             else []
         )
     activity = _activity(events, agents, row["goal"]) if row["state"] in LIVE else ""
-    from .monitor_library import _binding_stamp
+    from .monitor_library import _binding_stamp, delivery_current
 
     binding = _binding_stamp(folder / "project", config.get("plan"))
     meta = _file(folder / "project", ".proof-project.json")
@@ -1889,14 +1956,16 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
     _timeline(goals, events, set(fixed), truncated)
     receipt = _delivery(folder, row, commission, goals=originals, targets=meta.get("targets", {}))
     if receipt and receipt.get("note"):
-        boundary = next((e for e in raw_events if e["kind"] in ("start", "delivery_note")), None)
-        if boundary and boundary["kind"] == "start":
+        last_note = next((e for e in raw_events if e["kind"] in ("start", "delivery_note")), None)
+        if last_note and last_note["kind"] == "start":
             receipt["note"] = None
             receipt["missing_explanations"] = []
     integrity = None
     checked = {}
+    source_current = False
+    if receipt and receipt.get("refutation_record") is True:
+        source_current = delivery_current(folder, config, meta, commission, checked=checked)
     if row["state"] == "completed":
-        from .monitor_library import delivery_current
 
         if not receipt or not receipt.get("accepted"):
             integrity = "missing"
@@ -1964,6 +2033,11 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
         view.pop("proof_dependencies", None)
         view.pop("evidence_scope", None)
     project(view, meta.get("targets", {}), held, current=current, numbered=not recent)
+    if status := _delivery_status(view, boundary, source_current):
+        view["delivery_status"] = status
+        if status == "refuted" and "planning" in view:
+            # Keep the blocked positive branch in the plan, not as a proposed next action.
+            view["planning"]["replan"] = False
     return view
 
 
