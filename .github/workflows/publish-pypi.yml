@@ -1,0 +1,106 @@
+name: Sync release to PyPI
+
+on:
+  release:
+    types: [published, released]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Read-only check of a published tag (vX.Y.Z). Empty selects latest."
+        type: string
+        required: false
+
+permissions: {}
+
+concurrency:
+  group: pypi-${{ github.event.release.tag_name || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: >-
+      github.repository == 'Shealizon/Tenon' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'release' && github.ref_type == 'tag' &&
+        !github.event.release.draft && !github.event.release.prerelease &&
+        startsWith(github.ref, 'refs/tags/v')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    permissions:
+      contents: read
+    outputs:
+      upload: ${{ steps.validate.outputs.upload }}
+      version: ${{ steps.validate.outputs.version }}
+      hashes: ${{ steps.validate.outputs.hashes }}
+      artifact: ${{ steps.files.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+      - name: Check release files and PyPI state
+        id: validate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .github/pypi_release.py prepare
+      - name: Stage verified distributions
+        if: steps.validate.outputs.upload == 'true' || github.event_name == 'workflow_dispatch'
+        id: files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: distributions-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 2
+
+  publish:
+    needs: prepare
+    if: >-
+      github.event_name == 'release' && github.ref_type == 'tag' &&
+      !github.event.release.prerelease && !github.event.release.draft &&
+      needs.prepare.outputs.upload == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/tenon-lean/${{ needs.prepare.outputs.version }}/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.artifact }}
+          merge-multiple: true
+          path: dist/
+          digest-mismatch: error
+      - name: Publish with PyPI Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  verify:
+    needs: [prepare, publish]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      (needs.publish.result == 'success' ||
+       (needs.publish.result == 'skipped' && needs.prepare.outputs.upload == 'false'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+      - name: Test the same artifact handoff without publishing
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.artifact }}
+          merge-multiple: true
+          path: dist/
+          digest-mismatch: error
+      - name: Verify both public file hashes on PyPI
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          HASHES: ${{ needs.prepare.outputs.hashes }}
+        run: python3 -I .github/pypi_release.py verify
