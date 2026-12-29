@@ -2,12 +2,17 @@
 
 import json
 from pathlib import Path
-import sys
 import tempfile
 from threading import Event
 import unittest
 
 from tenon_runtime.codex import Codex, CodexCancelled, CodexError, CodexTimeout, read_rate_limits
+
+if __package__:
+    from .peer_script import PREAMBLE
+else:
+    from peer_script import PREAMBLE
+
 
 if __package__:
     from .test_runtime_codex import _SERVER, SCHEMA
@@ -80,7 +85,7 @@ class BudgetCodexTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.peer = self.root / "peer"
-        self.peer.write_text(f"#!{sys.executable}\n" + _PEER)
+        self.peer.write_text(PREAMBLE + _PEER)
         self.peer.chmod(0o700)
         self.mode = self.root / "mode"
         self.mode.write_text("")

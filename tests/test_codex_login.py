@@ -18,6 +18,12 @@ from tenon_runtime.state import RunError, Journal
 
 
 # No browser, network, external auth or user profile access.
+if __package__:
+    from .peer_script import PREAMBLE
+else:
+    from peer_script import PREAMBLE
+
+
 PEER = r"""
 import sys, os, json
 from pathlib import Path
@@ -102,7 +108,7 @@ class Account(unittest.TestCase):
         return view
 
     def begin(self, behavior, **params):
-        self.cli.write_text(f"#!{sys.executable}\nbehavior={behavior!r}\n" + PEER)
+        self.cli.write_text(PREAMBLE + f"behavior={behavior!r}\n" + PEER)
         self.cli.chmod(0o700)
         return self.call("codex_login", version=self.call("list")["version"], **params)["ticket"]
 
@@ -158,7 +164,7 @@ class Account(unittest.TestCase):
         self.assertNotIn("signup-model", view["choices"])
 
     def test_fresh_headless_cli_login(self):
-        self.cli.write_text(f"#!{sys.executable}\nbehavior='early'\n" + PEER)
+        self.cli.write_text(PREAMBLE + "behavior='early'\n" + PEER)
         self.cli.chmod(0o700)
 
         def invoke(*args):
@@ -218,11 +224,11 @@ class Account(unittest.TestCase):
         path = self.home / "connections.json"
         original = path.read_bytes()
         for behavior in ("unavailable", "other", "unknown"):
-            self.cli.write_text(f"#!{sys.executable}\nbehavior={behavior!r}\n" + PEER)
+            self.cli.write_text(PREAMBLE + f"behavior={behavior!r}\n" + PEER)
             with self.assertRaisesRegex(RunError, "已保留原列表"):
                 self.call("codex_refresh", version=1)
             self.assertEqual(path.read_bytes(), original)
-        self.cli.write_text(f"#!{sys.executable}\nbehavior='early'\n" + PEER)
+        self.cli.write_text(PREAMBLE + "behavior='early'\n" + PEER)
 
         def concurrent_logout(client):
             self.call("codex_logout", version=1)
@@ -388,7 +394,7 @@ class Account(unittest.TestCase):
         self.assertNotIn("personal", self.call("list")["choices"])
         private = self.home / "codex" / "default"
         self.cli.write_text(
-            f"#!{sys.executable}\nbehavior='test'\n"
+            PREAMBLE + "behavior='test'\n"
             + PEER.replace("def send(x):", f"assert str(profile) == {str(private)!r}\ndef send(x):")
         )
         self.cli.chmod(0o700)

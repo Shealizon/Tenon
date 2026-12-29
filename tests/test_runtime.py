@@ -17,6 +17,12 @@ from tenon_runtime.runtime import assignments, launch
 from tenon_runtime.state import Journal, RunError, run_ids
 
 
+if __package__:
+    from .peer_script import PREAMBLE
+else:
+    from peer_script import PREAMBLE
+
+
 CLI = Path(__file__).resolve().parents[1] / "bin" / "tenon"
 
 # A local, deterministic stdio peer exercises the actual detached process,
@@ -107,7 +113,7 @@ class RuntimeTests(unittest.TestCase):
         self.case = self.folder / "case"
         prepare("nat", self.case)
         self.peer = self.folder / "peer"
-        self.peer.write_text(f"#!{sys.executable}\n" + PEER)
+        self.peer.write_text(PREAMBLE + PEER)
         self.peer.chmod(0o700)
 
     def cli(self, *argv, code=0):

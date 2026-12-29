@@ -15,6 +15,12 @@ from tenon_runtime.state import RunError
 from tests.test_runtime_codex import _SERVER
 
 
+if __package__:
+    from .peer_script import PREAMBLE
+else:
+    from peer_script import PREAMBLE
+
+
 class DetachedTests(unittest.TestCase):
     def setUp(self):
         root = TemporaryDirectory()
@@ -22,7 +28,7 @@ class DetachedTests(unittest.TestCase):
         self.home = Path(root.name).resolve()
         self.peer = self.home / "peer"
         self.peer.write_text(
-            f"#!{sys.executable}\n"
+            PREAMBLE
             + _SERVER.replace(
                 "def record(obj):",
                 'assert Path(os.environ["CODEX_HOME"]) == base / "codex" / "default"\n'

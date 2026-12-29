@@ -3,12 +3,17 @@
 import json
 import os
 import shutil
-import sys
 import unittest
 from unittest.mock import patch
 
 from tenon_runtime.recovery import inspect_run
 from tenon_runtime.report import model_stats
+
+if __package__:
+    from .peer_script import PREAMBLE
+else:
+    from peer_script import PREAMBLE
+
 
 if __package__:
     from . import test_budget, test_runtime as runtime
@@ -45,7 +50,7 @@ class IsolatedResume(unittest.TestCase):
 
     def setUp(self):
         runtime.RuntimeTests.setUp(self)
-        self.peer.write_text(f"#!{sys.executable}\n" + PEER)
+        self.peer.write_text(PREAMBLE + PEER)
         self.personal = self.folder / "personal"
         self.personal.mkdir()
         self.profile = self.home / "codex" / "default"

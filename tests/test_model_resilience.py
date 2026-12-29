@@ -5,7 +5,6 @@ import json
 from pathlib import Path
 import shutil
 import sqlite3
-import sys
 import tempfile
 from threading import Barrier, Event
 import time
@@ -17,6 +16,12 @@ from tenon_runtime.proof import ProofProject
 from tenon_runtime.protocol import new_input
 from tenon_runtime.runtime import Halt, Supervisor
 from tenon_runtime.state import BudgetExhausted, Journal, JournalOpenError
+
+if __package__:
+    from .peer_script import PREAMBLE
+else:
+    from peer_script import PREAMBLE
+
 
 if __package__:
     from .test_runtime_codex import _SERVER, SCHEMA
@@ -31,7 +36,7 @@ class ModelResilienceTests(unittest.TestCase):
         folder = self.root = Path(tmp.name).resolve()
         (folder / "mode").write_text("")
         peer = folder / "peer"
-        peer.write_text(f"#!{sys.executable}\n" + _SERVER)
+        peer.write_text(PREAMBLE + _SERVER)
         peer.chmod(0o700)
         db = self.db = Journal.new(folder)
         source = new_input(db.path / "input", "root", None, None, "leanprover/lean4:v4.35.0", inventory=True)

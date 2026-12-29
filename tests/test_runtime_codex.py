@@ -4,7 +4,6 @@ from collections import deque
 import json
 import os
 from pathlib import Path
-import sys
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -16,6 +15,12 @@ from tenon_runtime.codex import Codex, CodexCancelled, CodexError, CodexTimeout
 from tenon_runtime.monitor_data import owner_activity
 from tenon_runtime.runtime import Agents
 from tenon_runtime.state import BudgetExhausted, Journal, RunError
+
+
+if __package__:
+    from .peer_script import PREAMBLE
+else:
+    from peer_script import PREAMBLE
 
 
 SCHEMA = {
@@ -182,7 +187,7 @@ class CodexTests(unittest.TestCase):
         self.cwd = self.root / "session 甲"
         self.cwd.mkdir()
         self.peer = self.root / "peer"
-        self.peer.write_text(f"#!{sys.executable}\n" + _SERVER)
+        self.peer.write_text(PREAMBLE + _SERVER)
         self.peer.chmod(0o700)
         self.mode = self.root / "mode"
         self.mode.write_text("")

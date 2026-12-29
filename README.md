@@ -22,6 +22,7 @@ For a terminal or a Mac, see [Quick setup](#quick-setup). To try the proof graph
 - A blocked task no longer ends the whole run on its own. The scheduler rechecks other work and records the distinct failed candidates and active prover time behind a stall decision.
 - A prover can check a proposed edit before saving it. Long drafts can be read in pages. Replacing a multi-file draft requires confirmation tied to the current inputs.
 - A verified refutation of a subgoal goes back to its callers. The delivery report distinguishes it from a refutation of the requested result.
+- When only a wait explanation changes, large verification batches can reuse existing results after checking their dependencies. Changed inputs or incomplete evidence trigger a fresh check.
 
 See [runtime decisions](docs/RuntimeProgress.zh-CN.md) and the [tool contract](docs/API.md) in Chinese. Install the matching 0.23.0 Panel if you use the desktop interface.
 
@@ -87,7 +88,20 @@ In a separate four-workspace test, changing when the root proof started raised f
 
 ## Quick setup
 
-**With the panel.** On a Mac with Apple silicon, open **Tenon.app** in the desktop bundle. On macOS or Linux, you can run the two local wheels with [uv](https://docs.astral.sh/uv/getting-started/installation/). Run this in the extracted **0.23.0** directory.
+[Download the Windows kit, Apple silicon app or offline installer](https://github.com/Shealizon/Tenon-Panel/releases/tag/v0.23.0). Before upgrading, pause active work, close the old panel and back up the workspace. Keep the previous version for recovery.
+
+**Install from PyPI.** Run these commands in a new, activated Python virtual environment to install both [Panel](https://pypi.org/project/tenon-panel/0.23.0/) and [Core](https://pypi.org/project/tenon-lean/0.23.0/). For the CLI alone, install `tenon-lean==0.23.0`.
+
+```sh
+python -m pip install "tenon-panel[core]==0.23.0"
+tenon-panel
+```
+
+Run `tenon --version` to confirm the installed Core version.
+
+Check your environment in Settings before verifying a proof. Verification requires Lean 4. Downloading a missing toolchain or Mathlib requires network access.
+
+**With the panel.** On a Mac with Apple silicon, open **Tenon.app** in the desktop bundle. On macOS or Linux, you can launch the panel from the local wheels with [uv](https://docs.astral.sh/uv/getting-started/installation/). Run this in the extracted **0.23.0** directory.
 
 ```sh
 uvx --offline --no-index --find-links ./wheels tenon-panel@0.23.0
@@ -95,7 +109,7 @@ uvx --offline --no-index --find-links ./wheels tenon-panel@0.23.0
 
 The setup page checks Lean, lets you choose a model and saves defaults for new projects. [Tenon Panel](https://github.com/Shealizon/Tenon-Panel#installation) covers installation with uv and Homebrew. If both packages are installed in the same environment, run `tenon` to open the workspace. Run `tenon desktop --status` to retrieve its address.
 
-**Windows 10/11 x64.** Install 64-bit Python 3.12 or newer. In the extracted desktop kit, open `Start.cmd` to launch the panel or `Check.cmd` for isolated checks. For Core alone, run `py -3 -m pip install .` in PowerShell, then `tenon project list --json`. Install Lean for proof checking and Git for Mathlib. Core manages [system and session credentials](docs/Credentials.md). Native Windows validation is pending.
+**Windows 10/11 x64.** Install 64-bit Python 3.12 or newer. In the extracted desktop kit, open `Start.cmd` to launch the panel or `Check.cmd` for isolated checks. For Core alone, run `py -3 -m pip install tenon-lean==0.23.0` in PowerShell, then `tenon project list --json`. Install Lean for proof checking and Git for Mathlib. Core manages [system and session credentials](docs/Credentials.md).
 
 **Core only.** For the example scripts below, use this source checkout on macOS or Linux. You need Git, Python 3.9+ and [Elan](https://github.com/leanprover/elan). Keep the virtual environment active while you work through the examples.
 

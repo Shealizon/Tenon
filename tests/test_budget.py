@@ -13,6 +13,12 @@ from tenon_runtime import budget
 from tenon_runtime.state import BudgetExhausted, Journal, RunError
 
 if __package__:
+    from .peer_script import PREAMBLE
+else:
+    from peer_script import PREAMBLE
+
+
+if __package__:
     from .test_runtime import CLI, PEER
 else:
     from test_runtime import CLI, PEER
@@ -100,7 +106,7 @@ class BudgetTests(unittest.TestCase):
             "tokenUsage":{"total":{"totalTokens":total}}})
         item = {""",
         )
-        peer.write_text(f"#!{sys.executable}\n" + fake)
+        peer.write_text(PREAMBLE + fake)
         peer.chmod(0o700)
 
         def cli(*args):

@@ -17,6 +17,20 @@ from tenon_runtime import Workspace, RunError, cli
 from tenon_runtime.graph import graph, number, verdict
 
 
+class VersionTests(TestCase):
+    def test_core_version_without_a_profile_or_panel(self):
+        from tenon_runtime.version import __version__
+
+        with TemporaryDirectory() as folder:
+            home = Path(folder) / "unused"
+            with patch.dict(os.environ, TENON_HOME=str(home)), redirect_stdout(io.StringIO()) as output:
+                with self.assertRaises(SystemExit) as stop:
+                    cli.main(["--version"])
+            self.assertEqual(stop.exception.code, 0)
+            self.assertEqual(output.getvalue().strip(), f"Tenon {__version__}")
+            self.assertFalse(home.exists())
+
+
 class WorkspaceTests(TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()

@@ -3,7 +3,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from queue import Queue
-import sys
 import tempfile
 from threading import Event
 import time
@@ -14,6 +13,12 @@ from unittest.mock import patch
 from tenon_runtime.codex import Codex, CodexError
 from tenon_runtime.runtime import Agents, Control, Halt
 from tenon_runtime.state import BudgetExhausted, Journal, RunError, task_scope
+
+if __package__:
+    from .peer_script import PREAMBLE
+else:
+    from peer_script import PREAMBLE
+
 
 if __package__:
     from .test_runtime_codex import _SERVER, SCHEMA
@@ -28,7 +33,7 @@ class ThreadTests(unittest.TestCase):
         root = Path(tmp.name).resolve()
         (root / "mode").write_text("")
         peer = root / "peer"
-        peer.write_text(f"#!{sys.executable}\n" + _SERVER)
+        peer.write_text(PREAMBLE + _SERVER)
         peer.chmod(0o700)
         self.db = Journal.new(root)
         self.config = dict(owner="llm", max_agents=4, max_turns=20, codex=str(peer), timeout=5)

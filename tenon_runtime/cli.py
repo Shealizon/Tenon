@@ -20,6 +20,7 @@ from .session import Session
 from .startup import STRATEGIES, StartOptions, _limits, codex_path, start
 from .state import FINISHED, LIVE, RUN_ID, Journal, RunError, encode, home_path, run_ids, run_path, set_mode
 from .tool_cli import add_tools, brief, credentials, invoke
+from .version import __version__
 
 
 LEGACY = {"plan", "tree", "check", "verify", "hot", "attest", "replay", "note", "run"}
@@ -118,6 +119,7 @@ def parser():
         description="独立运行、管理及核验 Lean 证明",
         epilog="安装面板后，直接运行 tenon 打开工作区，tenon desktop --help 查看启动选项。原有 plan、tree、check、verify、hot、review 工程路径等命令继续可用。",
     )
+    root.add_argument("--version", action="version", version=f"Tenon {__version__}", help="显示内核版本并退出")
     commands = root.add_subparsers(dest="command", required=True)
 
     def add(name, text, *, wait=False):
