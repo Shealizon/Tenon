@@ -9,7 +9,7 @@ import hashlib
 import json
 import re
 import sqlite3
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
 from . import reference_fetch, references
 from .state import RunError, encode
@@ -548,7 +548,7 @@ def requested_replan(db, project, plan, fixed, scope, before):
 
 class _Report(NamedTuple):
     receipt: tuple
-    reason: str | None
+    reason: Optional[str]
     public: dict
 
 
