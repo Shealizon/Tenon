@@ -58,21 +58,28 @@ def validate(workspace, nodes):
     names = [n.lean_decl_name for n in nodes if n.lean_decl_name]
     if len(set(names)) != len(names):
         raise ValueError("Duplicate Lean declaration")
-    for edges in (lambda n: n.depends_on, lambda n: [n.parent_id] if n.parent_id else []):
-        seen, stack = set(), set()
-
-        def visit(key):
-            if key in stack or key not in by_id:
-                raise ValueError(f"Cycle or unknown node: {key}")
-            if key not in seen:
-                stack.add(key)
-                for dep in edges(by_id[key]):
-                    visit(dep)
-                stack.remove(key)
-                seen.add(key)
-
-        for key in by_id:
-            visit(key)
+    for edges in (lambda n: n.depends_on, lambda n: (n.parent_id,) if n.parent_id else ()):
+        done, active = set(), set()
+        # Keep DFS iterators on an explicit stack so deep chains need no Python recursion.
+        for start in by_id:
+            if start in done:
+                continue
+            active.add(start)
+            stack = [(start, iter(edges(by_id[start])))]
+            while stack:
+                key, remaining = stack[-1]
+                for dep in remaining:
+                    if dep in done:
+                        continue
+                    if dep in active or dep not in by_id:
+                        raise ValueError(f"Cycle or unknown node: {dep}")
+                    active.add(dep)
+                    stack.append((dep, iter(edges(by_id[dep]))))
+                    break
+                else:
+                    stack.pop()
+                    active.remove(key)
+                    done.add(key)
 
 
 class Store:
@@ -137,7 +144,14 @@ class Store:
             for key in ("run_id", "call_id"):
                 if key in self.trace:
                     data[key] = self.trace[key]
-            for key in ("statement_hash", "direct_refs", "external_refs", "run_id", "call_id"):
+            for key in (
+                "statement_hash",
+                "direct_refs",
+                "external_refs",
+                "mathlib_refs",
+                "run_id",
+                "call_id",
+            ):
                 if data.get(key) is None:
                     data.pop(key, None)
         if name == "operations":

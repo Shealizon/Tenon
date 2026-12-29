@@ -23,6 +23,38 @@ def warning(line, name):
 
 
 class ReplayTests(unittest.TestCase):
+    def test_only_exact_pair_of_same_position_tactic_warnings_can_be_reordered(self):
+        prefix = warning(4, "n" * 1100)
+        location = "<stdin>:4:52: warning: "
+        note = "\n\nNote: This linter can be disabled with `set_option linter."
+        unused = (
+            location + "Unused tactic linter: `apply Main.t` does nothing." + note + "unusedTactic false`"
+        )
+        unreachable = location + "this tactic is never executed" + note + "unreachableTactic false`"
+        original = prefix + unused + "\n" + unreachable
+        prior = cli._CallerEvidence("key", original[:1000], caller_output(original))
+        evidence = cli._Replay({4: ("a", 4)}, {"a": prior})
+
+        def replay(text):
+            return cli._replay_output(CompletedProcess([], 0, text), evidence)
+
+        swapped = prefix + unreachable + "\n" + unused
+        for text in (original, swapped):
+            self.assertEqual(replay(text), ({"a": original}, None))
+        for text in (
+            swapped.replace("Main.t", "Main.x"),
+            swapped.replace("52:", "53:", 1),
+            prefix + unreachable,
+            unreachable + "\n" + prefix + unused,
+            swapped + "\n" + unused,
+        ):
+            self.assertEqual(replay(text), (None, "changed"))
+        other = original.replace("52:", "53:", 1)
+        evidence.expected["a"] = prior._replace(output=caller_output(other))
+        self.assertEqual(
+            replay(swapped.replace("52: warning: Unused", "53: warning: Unused")), (None, "changed")
+        )
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

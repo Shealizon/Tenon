@@ -1,16 +1,25 @@
 """Revision boundary for a local delegated commission. Keep one project and one budget."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
 import re
+import sqlite3
 
-from tenon.plan import Plan
-from . import budget, scope
-from .checkpoints import checkpoint
+from tenon.plan import Plan, reference, unique_keys
+from tenon.store import digest
+from . import budget, checkpoints, scope
 from .commission import _owner, _text
-from .monitor_data import _journal_locks
-from .proof import META, ProofProject, _proof_lock, inside, read, write
-from .state import Journal, RunError, encode, home_path, now, record
+from .monitor_data import (
+    _journal_guard,
+    _numbering_history,
+    _origin,
+    _scope,
+    _statement,
+    can_revise,
+    claim_index,
+)
+from .proof import META, ProofError, ProofProject, _proof_lock, inside, read, write
+from .state import Journal, RunError, encode, home_path, now, preserve_legacy_handoffs, record
 
 _IDLE = ("blocked", "paused", "completed", "failed", "stopped")
 _MOVES = ("delivery.json", "delivery.md", "scope.json", "review.md", "sessions")
@@ -90,6 +99,187 @@ def _candidates(config):
     return result
 
 
+def _declaration(plan, targets, key):
+    """A carried proof may never have had an editable declaration target."""
+    ref = plan.goals.get(key, {}).get("proof")
+    if ref and plan.states[key] == "done":
+        return plan._resolve(ref)[1].lean_decl_name
+    return targets.get(key, {}).get("decl")
+
+
+def _same_archive(entry, history):
+    checkpoint = entry.get("checkpoint")
+    return (
+        isinstance(checkpoint, str)
+        and checkpoints._KEY.fullmatch(checkpoint)
+        and history.get("version") == entry["version"]
+        and history.get("checkpoint") == checkpoint
+    )
+
+
+def _historical_names(journal, config, entry, history):
+    """Enrich old responses only. Never infer declarations from today's files."""
+    if not _same_archive(entry, history):
+        return
+    version, checkpoint_id = entry["version"], entry["checkpoint"]
+    pending = {}
+    for node in history["nodes"]:
+        ref = node.get("proof")
+        if node.get("decl") or node.get("state") != "done" or not ref:
+            continue
+        try:
+            workspace, key = reference(ref)
+        except ValueError:
+            continue
+        name = config.get("prior_proofs", {}).get(ref)
+        if (
+            isinstance(name, str)
+            and config.get("prior_versions", {}).get(ref) == version
+            and config.get("prior_goals", {}).get(ref, key) == node.get("goal")
+        ):
+            node["decl"] = name
+        elif not node.get("header"):
+            pending.setdefault(workspace, []).append((key, node))
+    # Retained goals aren't necessarily in prior_proofs. Read just the
+    # version's original workspace indexes, if that checkpoint still exists.
+    if not pending:
+        return
+    try:
+        folder = inside(checkpoints._repository(journal.home, journal.id), checkpoint_id)
+        entries = checkpoints._manifest(folder)["entries"]
+    except (OSError, ValueError, RunError, ProofError):
+        return
+    for workspace, missing in pending.items():
+        obj = entries.get(f"project/{workspace}/.tenon/nodes.json")
+        if not isinstance(obj, str) or not checkpoints._KEY.fullmatch(obj):
+            continue
+        try:
+            raw = inside(folder, obj).read_bytes()
+            if digest(raw) != obj:
+                continue
+            records = json.loads(raw, object_pairs_hook=unique_keys)
+        except (OSError, ValueError, RunError, ProofError):
+            continue
+        if not isinstance(records, list):
+            continue
+        names = {}
+        for item in records:
+            if isinstance(item, dict) and isinstance(key := item.get("id"), str):
+                names[key] = None if key in names else item.get("lean_decl_name")
+        for key, node in missing:
+            if isinstance(names.get(key), str):
+                node["decl"] = names[key]
+
+
+def _legacy_ids(journal, history):
+    """Replay only self-contained old plans against their own verified checkpoint."""
+    from .graph import number
+
+    folder = inside(checkpoints._repository(journal.home, journal.id), history["checkpoint"])
+    entries = checkpoints._manifest(folder)["entries"]
+
+    def checked(key):
+        obj = entries[key]
+        path = inside(folder, obj)
+        if not checkpoints._KEY.fullmatch(obj) or checkpoints._hash(path) != obj:
+            raise RunError("历史委托检查点不完整")
+        return path
+
+    path = checked("runtime.sqlite3")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA trusted_schema=OFF")
+        row = db.execute("SELECT goal,config FROM run WHERE id=?", (journal.id,)).fetchone()
+        config = json.loads(row["config"])
+        scope_row, events = _numbering_history(db)
+    if config.get("revision", 1) != history["version"]:
+        return {}
+    goals = read(checked("project/" + config["plan"]))["goals"]
+    # Unknown target metadata or external dependencies could reserve different IDs.
+    if (
+        read(checked("project/" + META))["targets"]
+        or config.get("prior_proofs", {}).keys() - {g.get("proof") for g in goals.values()}
+        or goals[row["goal"]].get("kind") != "group"
+        or len(goals) != len(history["nodes"]) + 1
+    ):
+        return {}
+    for node in history["nodes"]:
+        goal = goals[node["goal"]]
+        if any(node.get(k) != v for k, v in goal.items()) or (goal.get("proof") and not node.get("decl")):
+            return {}
+        goal.update(
+            decl=node.get("decl"),
+            source=_origin(goal.get("source")),
+            statement=_statement(goal.get("statement")),
+        )
+    number(dict(goals=goals, goal=row["goal"], scope=_scope(scope_row, journal.path), events=events))
+    return goals
+
+
+def _prior_candidates(journal, config, goals):
+    """A display alias is local to a revision. Never use it to bind a proof."""
+    candidates, by_version = [], {}
+    for key, proof in _candidates(config).items():
+        if not proof or key in goals:
+            continue
+        ref, decl = proof
+        version = config.get("prior_versions", {}).get(ref)
+        candidate = dict(goal=key, decl=decl, verified=True, version=version)
+        candidates.append(candidate)
+        if version:
+            by_version.setdefault(version, {})[key] = (ref, candidate)
+
+    for entry in config.get("revisions", []):
+        version = entry["version"]
+        if not (wanted := by_version.get(version)):
+            continue
+        try:
+            folder = _archive(journal, version, entry.get("archive", ""))
+            history = read(inside(folder, "history.json"))
+            if not _same_archive(entry, history):
+                continue
+            nodes = {n["goal"]: n for n in history["nodes"]}
+            if len(nodes) != len(history["nodes"]):
+                continue
+            labels = nodes
+            if not any("display_id" in n for n in nodes.values()):
+                _historical_names(journal, config, entry, history)
+                labels = _legacy_ids(journal, history)
+            ids = [g["display_id"] for g in labels.values() if g.get("display_id")]
+            if len(ids) != len(set(ids)):
+                continue
+            titles = {i["goal"]: i["short_name"] for i in history.get("items", []) if i.get("short_name")}
+            for key, (ref, candidate) in wanted.items():
+                node = nodes.get(key, {})
+                alias = labels.get(key, {}).get("display_id")
+                if (
+                    alias
+                    and node.get("state") == "done"
+                    and node.get("decl") == candidate["decl"]
+                    and node.get("proof") == ref
+                ):
+                    candidate.update(
+                        display_id=alias,
+                        statement=_statement(node.get("statement")),
+                        source=_origin(node.get("source")),
+                    )
+                    if title := node.get("short_name") or titles.get(key):
+                        candidate["short_name"] = title
+        except (
+            AttributeError,
+            KeyError,
+            OSError,
+            TypeError,
+            ValueError,
+            RunError,
+            ProofError,
+            sqlite3.Error,
+        ):
+            # Missing legacy checkpoints must not prevent a new revision by declaration.
+            continue
+    return candidates
+
+
 def _contract(plan, config, targets, data, problem, keys):
     choices = data.get("reuse", {})
     single = data.get("single", False)
@@ -122,8 +312,23 @@ def _contract(plan, config, targets, data, problem, keys):
     return dict(single=single, sources=sources) if single or sources else None
 
 
+def _reviewable(journal, row, config):
+    """Only an unmet call requirement on a fully proved delivery may be reconsidered."""
+    if row["state"] not in ("blocked", "paused") or not config.get("revision_contract"):
+        return []
+    receipt = scope.delivery(journal)
+    if not receipt.get("reuse_error"):
+        return []
+    return [
+        entry
+        for entry in receipt["reuse"]
+        if (entry["mode"] == "direct" and entry["usage"] != "direct")
+        or (entry["mode"] == "required" and entry["usage"] == "unused")
+    ]
+
+
 def _revise(journal, row, config, data):
-    problem = _text(data.get("problem")).strip()
+    problem = scope.validate_math_text(_text(data.get("problem"))).strip()
     if not problem or len(problem) > 100000:
         raise RunError("请输入有效委托")
     version = config.get("revision", 1)
@@ -140,14 +345,25 @@ def _revise(journal, row, config, data):
         raise RunError("原文与接件记录不一致，请先检查项目")
     previous = scope.mandate(journal) or {}
     items = {i["goal"]: i for i in previous.get("items", [])}
+    review = data.get("review_reuse")
     keys = data.get("keep", [])
+    if review is not None:
+        if (
+            not review
+            or problem != config["request"]
+            or data.get("updated") != row["updated"]
+            or any(data.get(k) for k in ("single", "keep", "reuse", "rebuild"))
+            or review != _reviewable(journal, row, config)
+        ):
+            raise RunError("复用要求或项目已变化，请重新确认")
+        keys = list(items)
     if (
         not isinstance(keys, list)
         or not all(isinstance(k, str) and k in items for k in keys)
         or len(set(keys)) != len(keys)
     ):
         raise RunError("请选择原委托中的目标")
-    if config.get("request") == problem and not (data.get("reuse") or data.get("single")):
+    if review is None and config.get("request") == problem and not (data.get("reuse") or data.get("single")):
         if set(keys) == set(items):
             raise RunError("委托没有变化")
         if data.get("rebuild") is not True:
@@ -162,16 +378,27 @@ def _revise(journal, row, config, data):
         for k in keys
     ):
         raise RunError("保留项与计划不一致")
-    contract = _contract(plan, config, project.targets, data, problem, keys)
+    if review:
+        relaxed = {r["goal"] for r in review}
+        prior_contract = config["revision_contract"]
+        contract = dict(
+            prior_contract,
+            sources=[
+                dict(s, mode="prefer") if s["goal"] in relaxed else s for s in prior_contract["sources"]
+            ],
+        )
+    else:
+        contract = _contract(plan, config, project.targets, data, problem, keys)
     archive = _archive(journal, version)
     from .recovery import inspect_run, require_ok
 
     require_ok(inspect_run(journal))
-    backup = checkpoint(journal)
+    backup = checkpoints.checkpoint(journal)
+    labels = claim_index(journal.home, journal.id)["goals"]
     # A historical rollback may already have archived this version number.
     suffix = "-" + backup["checkpoint"] if archive.exists() else ""
     archive = _archive(journal, version, suffix)
-    with _journal_locks[journal.id], _proof_lock(project.root):
+    with _journal_guard(journal.id), _proof_lock(project.root):
         with _commit(journal) as db:
             current = db.execute("SELECT * FROM run").fetchone()
             if (
@@ -212,6 +439,8 @@ def _revise(journal, row, config, data):
                         else plan.states[k],
                         **v,
                         header=meta["targets"].get(k, {}).get("header"),
+                        decl=_declaration(plan, meta["targets"], k),
+                        display_id=labels.get(k, {}).get("display_id"),
                     )
                     for k, v in plan.goals.items()
                     if k != project.goal
@@ -236,7 +465,10 @@ def _revise(journal, row, config, data):
             )
             active["goals"] = {project.goal: root}
             write(seed, encode(active))
-            if keys:
+            if review:
+                # Keep the original via and output identities for dependency tracing.
+                active["goals"] = plan.goals
+            elif keys:
                 root.update(children=list(keys), via="保留原委托目标，逐项独立核验。")
                 selected = active["goals"]
                 selected.update(_subset(plan.goals, keys))
@@ -264,12 +496,14 @@ def _revise(journal, row, config, data):
                     "DELETE FROM refs.cites WHERE goal=?",
                     [(k,) for k in plan.goals if k == project.goal or k not in active["goals"]],
                 )
+            summary["history_digest"] = digest(encode(history).encode())
             write(archive / "history.json", encode(history))
             write(project.plan, encode(active))
             prior = config.setdefault("prior_proofs", {})
-            for k, item in plan.goals.items():
-                if k not in active["goals"] and item.get("proof") and plan.states[k] == "done":
-                    prior[item["proof"]] = plan._resolve(item["proof"])[1].lean_decl_name
+            for item in history["nodes"]:
+                k = item["goal"]
+                if k not in active["goals"] and item.get("proof") and item["state"] == "done":
+                    prior[item["proof"]] = item["decl"]
                     config.setdefault("prior_versions", {}).setdefault(item["proof"], version)
                     if item["proof"].partition("#")[2] != k:
                         config.setdefault("prior_goals", {}).setdefault(item["proof"], k)
@@ -280,15 +514,18 @@ def _revise(journal, row, config, data):
                 request=problem,
                 revision_contract=contract,
                 revision=version + 1,
-                retained=[items[k] for k in keys],
+                retained=config.get("retained", []) if review else [items[k] for k in keys],
                 revisions=[*config.get("revisions", []), summary],
                 fixed=[k for k in config.get("fixed", []) if k in meta["targets"]],
             )
+            preserve_legacy_handoffs(db, version)
             # Only the workspace and checked bindings persist. No old dispatch,
             # refutation, conditional success or acceptance event is replayed.
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             for table in (
                 "drafts",
+                "draft_previous",
+                "draft_previous_bundle",
                 "jobs",
                 "agents",
                 "prover_threads",
@@ -312,6 +549,7 @@ def _revise(journal, row, config, data):
                 goal=project.goal,
                 source=row["source"],
                 revision=version + 1,
+                reuse_review=bool(review),
                 retained=keys,
                 checkpoint=backup["checkpoint"],
                 previous_usage=dict(
@@ -322,17 +560,37 @@ def _revise(journal, row, config, data):
                     api_incomplete=meter.get("api_incomplete", False),
                 ),
             )
+            if review:
+                record(db, "commission", "user", scope=dict(previous, revision_contract=contract))
     return dict(version=version + 1, state="paused", previous=summary)
+
+
+def draft_status(db):
+    if not all(
+        required <= {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
+        for table, required in (
+            ("drafts", {"task", "revision", "proof", "updated"}),
+            ("jobs", {"id", "goal", "state", "updated"}),
+        )
+    ):
+        return {}
+    # A later assignment may exist without having changed the draft.
+    return {
+        row["task"]: (row["revision"], row["status"])
+        for row in db.execute(
+            """SELECT d.task,d.revision,
+                (SELECT state FROM jobs WHERE goal=d.task AND updated>=d.updated
+                 AND state IN ('conditional','rejected','invalidated','accepted')
+                 ORDER BY id DESC LIMIT 1) AS status
+                FROM drafts d WHERE trim(d.proof)!=''"""
+        )
+    }
 
 
 def dispatch(home, data):
     home = home_path(home)
     folder, row, config = _owner(home, data.get("run"))
-    if not (
-        config.get("owner") == "llm"
-        and config.get("inventory")
-        and config.get("input") in ("problem", "paper")
-    ):
+    if not can_revise(config):
         raise RunError("仅支持用户委托")
     journal = Journal(folder, home=home)
     recover_pending(journal)
@@ -343,21 +601,28 @@ def dispatch(home, data):
         targets = read(journal.project / META)["targets"]
         plan = Plan.load(journal.project / config["plan"])
         entries = []
+        with journal.connect() as db:
+            drafts = draft_status(db)
         for item in items:
             key = item["goal"]
+            state = plan.states.get(key)
+            version, result = drafts.get(key, (None, None))
+            if state == "blocked" and scope._counterevidence(plan, key, targets):
+                state = "refuted"
+            elif state != "done" and version:
+                state = {"conditional": "conditional", "rejected": "failed_draft"}.get(result, "draft")
+            elif state == "split" and targets.get(key, {}).get("decl"):
+                state = "declared"
             entries.append(
                 dict(
                     item,
-                    state=plan.states.get(key),
-                    decl=targets.get(key, {}).get("decl"),
+                    state=state,
+                    draft_version=version if state in ("draft", "conditional", "failed_draft") else None,
+                    decl=_declaration(plan, targets, key),
                     verified=plan.states.get(key) == "done" and bool(plan.goals[key].get("proof")),
                 )
             )
-        candidates = [
-            dict(goal=k, decl=value[1], verified=True, version=config.get("prior_versions", {}).get(value[0]))
-            for k, value in _candidates(config).items()
-            if value and k not in plan.goals
-        ]
+        candidates = _prior_candidates(journal, config, plan.goals)
         outputs = {item["goal"] for item in items}
         candidates.extend(
             dict(
@@ -375,6 +640,7 @@ def dispatch(home, data):
             history=history,
             items=entries,
             candidates=candidates,
+            review_reuse=_reviewable(journal, row, config),
             updated=row["updated"],
             usage=dict(requests=config.get("charged_turns", 0), limit=config["max_turns"]),
             state=row["state"],
@@ -389,6 +655,7 @@ def dispatch(home, data):
         if not folder.is_dir():
             raise RunError("该旧检查点未包含此版本的归档，请在来源项目查看")
         result = read(inside(folder, "history.json"))
+        _historical_names(journal, config, entry, result)
         receipt = inside(folder, "delivery.json")
         if receipt.is_file():
             saved = read(receipt)

@@ -90,6 +90,7 @@ def add_commands(add, tools, base):
             field(cmd, "id", "name", "base", "mode", "path", "token", "target")
             cmd.add_argument("--version", type=lambda s: int(s) if s.isdecimal() else s)
             cmd.add_argument("--scope", choices=("foundational", "all", "direct"))
+            cmd.add_argument("--receipt", type=int)
             background(cmd)
         if group == "library":
             field(cmd, "goal", "id")
@@ -197,6 +198,7 @@ def command(home, args, output):
         "thread",
         "fingerprint",
         "version",
+        "receipt",
         "base",
         "start",
         "title",

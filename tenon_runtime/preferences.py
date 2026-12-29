@@ -33,7 +33,10 @@ def load(home):
         if path.is_symlink() or path.stat().st_size > 4096:
             return {}
         value = json.loads(path.read_text())
-        return validated(value)
+        prefs = validated(value)
+        if value.get("model_deferred") is True:
+            prefs["model_deferred"] = True
+        return prefs
     except (OSError, ValueError, TypeError, KeyError):
         return {}
 
@@ -54,12 +57,14 @@ def validated(value):
     return result
 
 
-def save(home, value):
+def save(home, value, *, defer_model=False):
     """Persist only validated defaults. Does not modify any existing project."""
     from tenon.portable import private_dir
     from tenon.store import write
 
     prefs = validated(value)
+    if defer_model:
+        prefs["model_deferred"] = True
     home = Path(home)
     private_dir(home, parents=True)
     write(home / "preferences.json", prefs)

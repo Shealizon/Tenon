@@ -9,7 +9,7 @@ from pathlib import Path
 from cases.prepare import TOOLCHAIN
 from tenon.__main__ import metrics
 from tenon.models import Node, Workspace
-from tenon.store import Store
+from tenon.store import Store, validate
 
 
 class StoreTests(unittest.TestCase):
@@ -73,6 +73,23 @@ class StoreTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.s.save_nodes(nodes, "reject", "invalid")
         self.assertEqual(self.s.load()[1], self.nodes)
+
+    def test_deep_chains_validate_in_both_directions(self):
+        depth = 2048
+        workspace = Workspace("w", "test", ".", "0")
+        nodes = [
+            Node(str(i), "lemma", "T", str(i - 1) if i else None, [str(i + 1)] if i + 1 < depth else [], "T")
+            for i in range(depth)
+        ]
+        # Each order forces a full traversal of one graph before any suffix is known.
+        for field, chain in (("depends_on", nodes), ("parent_id", nodes[::-1])):
+            with self.subTest(field=field):
+                validate(workspace, chain)
+                for bad in (chain[0].id, "missing"):
+                    setattr(chain[-1], field, [bad] if field == "depends_on" else bad)
+                    with self.assertRaisesRegex(ValueError, f"^Cycle or unknown node: {bad}$"):
+                        validate(workspace, chain)
+                setattr(chain[-1], field, [] if field == "depends_on" else None)
 
     def cli(self, cmd, *args):
         return subprocess.run(

@@ -9,10 +9,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 from cases.prepare import prepare
-from tenon.models import Node, Workspace
+from tenon.kernel_gate import revision
+from tenon.models import Node, VerificationRecord, Workspace
 from tenon.plan import Plan
 from tenon.store import Store
-from tenon_runtime.declarations import block_file, extend_target, module_imports, module_name
+from tenon_runtime.declarations import block_file, extend_target, module_imports, module_name, module_nodes
 from tenon_runtime.lean import LeanTools
 from tenon_runtime.parallel import ToolQueue, conflicts, dispatch_conflicts, independent, proposal_interfaces
 from tenon_runtime.proof import ProofError, ProofProject
@@ -161,6 +162,11 @@ class LeanQueueTests(unittest.TestCase):
             state = queue.lean_snapshot()
             self.assertEqual((state["limit"], state["active"]), (1, 1))
             self.assertTrue(state["pressure"])
+            runner = Mock(queue=queue)
+            sampled = Supervisor._resources(runner)["lean"]["pressure_checked_at"]
+            queue.sample_lean()
+            self.assertGreater(sampled, 0)
+            self.assertEqual(Supervisor._resources(runner)["lean"]["pressure_checked_at"], sampled)
             queue.configure_lean(8)
             self.assertEqual(queue.lean_snapshot()["limit"], 1)
         self.assertEqual(queue._idle, [None])
@@ -408,6 +414,301 @@ class ParallelTests(unittest.TestCase):
         if module:
             result.update(modules=[module], parts=[dict(decl=module["decl"], body="aux_body")])
         self.db.job(job, "delivered", result=result)
+
+    def _foreign_bundle_job(self):
+        self.project.declare("lhs", claim("lhs"))
+        (first,) = self.db.assign([self.jobs[0]])
+        with self.supervisor._session(first["agent"], first) as author:
+            author.call("claim.create", decl="Main.unit", signature=": True", body="exact True.intro")
+            author.call("claim.create", decl="Main.useUnit", signature=": True", body="exact Main.unit")
+            author.call("proof.edit", proof="exact Main.useUnit\n")
+        self.db.job(first, "rejected", "handoff")
+        (second,) = self.db.assign([dict(self.jobs[0], agent="worker-2")])
+        worker = self.supervisor._session(second["agent"], second)
+        worker._queue = self.supervisor.queue
+        self.addCleanup(worker.close)
+        return worker, second
+
+    @staticmethod
+    def _confirm(worker):
+        view, read = worker._read_bundle()
+        return dict(keep="bundle", receipt=read["receipt"], revision=view["revision"], base=view["base"])
+
+    def test_bundle_handoff_requires_read_exact_confirmation_and_fresh_check(self):
+        worker, job = self._foreign_bundle_job()
+        original = worker._saved("lhs")
+        with self.assertRaises(RunError):
+            worker._keep_bundle({})
+        with patch.object(worker._lean, "check") as check:
+            for change in (
+                dict(receipt=""),
+                dict(revision=1),
+                dict(revision=True),
+                dict(base=""),
+                dict(keep="body"),
+                dict(proof="x"),
+                dict(parts=[]),
+                dict(check=False),
+            ):
+                args = self._confirm(worker)
+                with self.assertRaises(RunError):
+                    worker._keep_bundle(dict(args, **change))
+                with self.assertRaises(RunError):
+                    worker._keep_bundle(args)
+            with self.supervisor._session(job["agent"], job) as other:
+                with self.assertRaises(RunError):
+                    other._keep_bundle(self._confirm(worker))
+            check.assert_not_called()
+            check.return_value = dict(ok=False, diagnostics=[])
+            with self.assertRaises(RunError):
+                worker._keep_bundle(self._confirm(worker))
+            self.assertEqual(worker._saved("lhs"), original)
+            check.return_value = dict(ok=True, diagnostics=[])
+            args = self._confirm(worker)
+            view = worker._keep_bundle(args)
+            self.assertEqual(check.call_count, 2)
+            self.assertEqual(view["revision"], original["revision"] + 1)
+            self.assertEqual(view["author"], job["agent"])
+            self.assertIsNone(worker._saved("lhs")["diagnostics"])
+            self.assertEqual(self.db.pending()[0]["state"], "assigned")
+            for key in ("base", "proof", "modules", "parts", "reuse"):
+                self.assertEqual(view[key], original[key])
+            with self.assertRaises(RunError):
+                worker._keep_bundle(args)
+            with self.assertRaises(RunError):
+                worker._read_bundle()
+            self.assertEqual(len(self.db.rows("SELECT * FROM draft_handoff_history")), 1)
+
+    def test_bundle_handoff_rejects_superseded_worker_and_read(self):
+        worker, job = self._foreign_bundle_job()
+        stale = self._confirm(worker)
+        worker.call("proof.edit", proof="exact True.intro")
+        fresh = worker._saved("lhs")
+        with patch.object(worker._lean, "check") as check, self.assertRaises(RunError):
+            worker._keep_bundle(stale)
+        check.assert_not_called()
+        self.assertEqual(worker._saved("lhs"), fresh)
+
+    def test_bundle_handoff_rechecks_authority_and_base_after_lean(self):
+        worker, job = self._foreign_bundle_job()
+        original = worker._saved("lhs")
+        path = self.ws / "lean-toolchain"
+        data = path.read_bytes()
+
+        def change(*args, **kwargs):
+            path.write_bytes(data + b"\n")
+            return dict(ok=True, diagnostics=[])
+
+        with patch.object(worker._lean, "check", side_effect=change), self.assertRaises(RunError):
+            worker._keep_bundle(self._confirm(worker))
+        path.write_bytes(data)
+        self.assertEqual(worker._saved("lhs"), original)
+
+        def release(*args, **kwargs):
+            self.db.job(job, "rejected", "retired")
+            return dict(ok=True, diagnostics=[])
+
+        with patch.object(worker._lean, "check", side_effect=release), self.assertRaises(RunError):
+            worker._keep_bundle(self._confirm(worker))
+        self.assertEqual(worker._saved("lhs"), original)
+
+    def test_bundle_handoff_rechecks_commission_inside_save(self):
+        worker, _ = self._foreign_bundle_job()
+        before = self.db.rows("SELECT * FROM drafts")
+        config = self.db.info()["config"]
+
+        def replace_commission(*args, **kwargs):
+            with self.db.connect(write=True) as db:
+                db.execute("UPDATE run SET config=?", (json.dumps(dict(config, revision=2)),))
+            return dict(ok=True, diagnostics=[])
+
+        with patch.object(worker._lean, "check", side_effect=replace_commission):
+            with self.assertRaisesRegex(RunError, "委托"):
+                worker._keep_bundle(self._confirm(worker))
+        self.assertEqual(self.db.rows("SELECT * FROM drafts"), before)
+        self.assertFalse(self.db.rows("SELECT 1 FROM events WHERE kind='draft_handoff'"))
+        self.assertFalse(self.db.rows("SELECT 1 FROM sqlite_master WHERE name='draft_handoff_history'"))
+
+    def test_bundle_handoff_refuses_different_parts_during_check(self):
+        worker, job = self._foreign_bundle_job()
+        old = worker._saved("lhs")
+
+        def change(*args, **kwargs):
+            with self.supervisor._session(job["agent"], job) as other:
+                other.call("claim.create", decl="Main.unit", signature=": True", body="trivial")
+            return dict(ok=True, diagnostics=[])
+
+        with patch.object(worker._lean, "check", side_effect=change), self.assertRaises(RunError):
+            worker._keep_bundle(self._confirm(worker))
+        updated = worker._saved("lhs")
+        self.assertEqual(updated["revision"], old["revision"] + 1)
+        self.assertNotEqual(updated["parts"], old["parts"])
+        self.assertFalse(self.db.rows("SELECT 1 FROM events WHERE kind='draft_handoff'"))
+
+    def test_bundle_handoff_fails_closed_if_the_read_is_truncated(self):
+        worker, job = self._foreign_bundle_job()
+        worker.call("proof.edit", proof="--" + "x" * 25000 + "\nexact Main.useUnit")
+        self.db.job(job, "rejected", "next")
+        (third,) = self.db.assign([self.jobs[0]])
+        with self.supervisor._session(third["agent"], third) as next_worker:
+            with self.assertRaisesRegex(RunError, "超出回读上限"):
+                next_worker._read_bundle()
+            with self.assertRaises(RunError):
+                next_worker._keep_bundle({})
+            self.assertEqual(next_worker._saved("lhs")["author"], worker.actor.name)
+
+    def test_bundle_handoff_atomic_archive_and_interruption(self):
+        from tenon_runtime.lean import LeanInputsChanged
+
+        worker, job = self._foreign_bundle_job()
+        original = worker._saved("lhs")
+        with patch.object(worker._lean, "check", side_effect=LeanInputsChanged("retry")) as check:
+            with self.assertRaises(RunError):
+                worker._keep_bundle(self._confirm(worker))
+            check.assert_called_once()
+        with patch.object(worker._lean, "check", return_value=dict(ok=True, diagnostics=[])):
+            with patch("tenon_runtime.session.record", side_effect=RunError("archive error")):
+                with self.assertRaisesRegex(RunError, "archive error"):
+                    worker._keep_bundle(self._confirm(worker))
+        self.assertEqual(worker._saved("lhs"), original)
+        self.assertFalse(self.db.rows("SELECT 1 FROM events WHERE kind='draft_handoff'"))
+        self.assertFalse(self.db.rows("SELECT 1 FROM sqlite_master WHERE name='draft_handoff_history'"))
+
+    def test_bundle_handoff_guards_after_check_before_save(self):
+        worker, job = self._foreign_bundle_job()
+        offer = self._confirm(worker)
+        original = worker._saved("lhs")
+        call = worker._model_call
+
+        def replace(name, **args):
+            with self.supervisor._session(job["agent"], job) as concurrent:
+                concurrent.call("proof.edit", proof="exact True.intro")
+            return call(name, **args)
+
+        with patch.object(worker._lean, "check", return_value=dict(ok=True, diagnostics=[])):
+            with patch.object(worker, "_model_call", side_effect=replace), self.assertRaises(RunError):
+                worker._keep_bundle(offer)
+        updated = worker._saved("lhs")
+        self.assertEqual(updated["revision"], original["revision"] + 1)
+        self.assertEqual(updated["proof"], "exact True.intro")
+        self.assertFalse(self.db.rows("SELECT 1 FROM events WHERE kind='draft_handoff'"))
+
+    def test_bundle_handoff_publication_requires_unchanged_delivery(self):
+        from tenon_runtime.declarations import StaleCandidate
+
+        worker, job = self._foreign_bundle_job()
+        with patch.object(worker._lean, "check", return_value=dict(ok=True, diagnostics=[])):
+            view = worker._keep_bundle(self._confirm(worker))
+        result = {k: view[k] for k in ("proof", "base", "revision", "modules", "reuse", "parts")}
+        self.db.job(job, "delivered", result=result)
+        (delivery,) = self.db.pending()
+        worker._submission = delivery["result"]
+        candidate = dict(result, author=job["agent"])
+        with self.assertRaises(RunError):
+            worker._bundle_publication_guard(candidate)
+        self.db.job(job, "applying")
+        for changes in (
+            dict(author="worker-1"),
+            dict(proof="trivial"),
+            dict(parts=[]),
+            dict(modules=[]),
+            dict(reuse=["Other"]),
+            dict(base=""),
+            dict(revision=1),
+        ):
+            with self.assertRaises(StaleCandidate):
+                worker._bundle_publication_guard(dict(candidate, **changes))
+        check = worker._bundle_publication_guard(candidate)
+        check()
+        self.db.job(job, "applying", result=dict(result, proof="trivial"))
+        with self.assertRaises(StaleCandidate):
+            check()
+        self.db.job(job, "rejected")
+        with self.assertRaises(RunError):
+            check()
+
+    def test_bundle_handoff_original_submit_still_rejects_wrong_author(self):
+        from tenon_runtime.declarations import StaleCandidate
+
+        worker, job = self._foreign_bundle_job()
+        view = worker.call("proof.read")
+        worker._submission = {k: view[k] for k in ("proof", "base", "revision", "modules", "reuse", "parts")}
+        with patch.object(self.project, "submit") as submit, self.assertRaises(StaleCandidate):
+            worker.call("proof.submit", revision=view["revision"], base=view["base"])
+        submit.assert_not_called()
+        self.assertNotEqual(worker._saved("lhs")["author"], job["agent"])
+
+    def test_bundle_handoff_protocol_is_explicit_scoped_and_complete(self):
+        from tenon_runtime.codex import _matches
+        from tenon_runtime.protocol import bounded_result, proof_request
+        from tenon_runtime.tools import TOOLS
+
+        worker, job = self._foreign_bundle_job()
+        draft, reply = worker._read_bundle()
+        observed = bounded_result("proof.read", reply)
+        names = {"proof.read", "proof.edit", "proof.submit", "lean.check"}
+        read = dict(kind="proof.read", view="bundle")
+        confirm = dict(
+            kind="proof.edit",
+            keep="bundle",
+            receipt=reply["receipt"],
+            revision=draft["revision"],
+            base=draft["base"],
+        )
+
+        def allows(action, grants=names, result=observed, data=draft, native=True, premises=()):
+            request = proof_request(
+                dict(task=dict(id="lhs", premises=premises), target={}, draft=data),
+                job,
+                "",
+                "",
+                tools=[TOOLS[n].public() for n in grants],
+                continuation=True,
+                native=native,
+                draft=data,
+                result=result,
+            )
+            return _matches(action, request[1]["properties"]["proof"])
+
+        self.assertTrue(allows(read, result=None))
+        self.assertTrue(allows(confirm))
+        self.assertFalse(allows(confirm, result=None))
+        self.assertFalse(allows(confirm, result=dict(observed, truncated=True)))
+        self.assertFalse(allows(dict(confirm, receipt="older")))
+        self.assertFalse(allows(dict(confirm, proof="trivial")))
+        for name in names:
+            self.assertFalse(allows(confirm, grants=names - {name}))
+        for field in (
+            dict(stale=True),
+            dict(task="rhs"),
+            dict(author=job["agent"]),
+            dict(deferred=True),
+            dict(unavailable_reuse=["Missing"]),
+            dict(parts=[]),
+        ):
+            self.assertFalse(allows(confirm, data=dict(draft, **field)))
+        self.assertFalse(allows(confirm, native=False))
+        self.assertFalse(allows(confirm, premises=["rhs"]))
+
+    def test_bundle_handoff_stale_read_and_denied_permission_prevent_save(self):
+        worker, job = self._foreign_bundle_job()
+        original = worker._saved("lhs")
+        args = self._confirm(worker)
+        with (
+            patch.object(worker.roles, "authorize", side_effect=RunError("denied")),
+            patch.object(worker._lean, "check") as check,
+        ):
+            with self.assertRaises(RunError):
+                worker._keep_bundle(args)
+            check.assert_not_called()
+        args = self._confirm(worker)
+        path = self.ws / "lean-toolchain"
+        path.write_bytes(path.read_bytes() + b"\n")
+        with patch.object(worker._lean, "check") as check:
+            with self.assertRaises(RunError):
+                worker._keep_bundle(args)
+            check.assert_not_called()
+        self.assertEqual(worker._saved("lhs"), original)
 
     def test_atomic_dispatch_and_per_job_permissions(self):
         p = self.project
@@ -1159,12 +1460,48 @@ class ParallelTests(unittest.TestCase):
         with self.supervisor._session(job["agent"], job) as worker:
             with self.assertRaisesRegex(ProofError, "只能复用"):
                 worker.call("leanblock.use", decl="Main.shared")
-            Store(self.ws).init(
-                Workspace("main", "Main", ".", "lhs"),
-                [Node("lhs", "theorem", "Left", None, [], "lhs", "Main/lhs.lean", "Main.lhs")],
+            store = Store(self.ws)
+            target = p.targets["lhs"]
+            (support,) = module_nodes("lhs", target)
+            nodes = [
+                Node(
+                    "lhs",
+                    "theorem",
+                    "Left",
+                    None,
+                    [],
+                    "lhs",
+                    "Main/lhs.lean",
+                    "Main.lhs",
+                    status="fully_verified",
+                ),
+                Node(**support, status="fully_verified"),
+            ]
+            (self.ws / "Main").mkdir(exist_ok=True)
+            (self.ws / target["file"]).write_text(
+                target["header"] + "\n  exact (fun _ : Nat => True.intro) Main.shared\n"
             )
+            (self.ws / helper()["file"]).write_text(helper()["header"] + " 0\n")
+            store.init(Workspace("main", "Main", ".", "lhs"), nodes)
             plan = p.load_plan().change("lhs", "bind", "main#lhs")
             plan.save()
+            for node in nodes:
+                with self.assertRaisesRegex(ProofError, "只能复用"):
+                    worker.call("leanblock.use", decl="Main.shared")
+                store.append(
+                    "verifications",
+                    VerificationRecord(
+                        node.id,
+                        "lean_kernel",
+                        revision(store),
+                        "body",
+                        True,
+                        False,
+                        [],
+                        f"'{node.lean_decl_name}' checked",
+                        direct_refs=[support["id"]] if node.id == "lhs" else [],
+                    ),
+                )
             draft = worker.call("leanblock.use", decl="Main.shared")
             self.assertEqual(draft["reuse"], ["Main.shared"])
             self.assertIn("import Main.Shared\n", draft["text"])

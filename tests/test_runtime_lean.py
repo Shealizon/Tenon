@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from tenon.hot import Server
-from tenon_runtime.lean import LeanError, LeanTools, _env
+from tenon_runtime.lean import LeanError, LeanInputsChanged, LeanTools, _env
 
 
 def project(root):
@@ -126,6 +126,36 @@ class LeanTests(unittest.TestCase):
         self.assertEqual(result["cold_reason"], "imports_rebuilt")
         self.assertFalse(result["reused"])
         self.assertFalse(self.tools.keep_failed)
+
+    @patch("tenon_runtime.lean.Server")
+    def test_unscoped_query_rejects_restored_mtime_between_and_during_reads(self, factory):
+        server = factory.return_value
+        server.version = 1
+        server.proc.poll.return_value = None
+        server.check.return_value = []
+        dep = self.root / "Indirect.lean"
+        dep.write_bytes(b"def item : Nat := 1\n")
+        (self.root / "Tiny.lean").write_text("import Indirect -- extra context\n")
+        args = (self.root, self.file, "import Tiny\nexample : True := by trivial\n")
+
+        def edit(*_args, **_kwargs):
+            old = dep.stat()
+            data = dep.read_bytes()
+            dep.write_bytes(data.replace(b"Nat", b"Int") if b"Nat" in data else data.replace(b"Int", b"Nat"))
+            os.utime(dep, ns=(old.st_atime_ns, old.st_mtime_ns))
+            new = dep.stat()
+            self.assertEqual((old.st_ino, old.st_size, old.st_mtime_ns), (new.st_ino, new.st_size, new.st_mtime_ns))
+            return []
+
+        self.assertFalse(self.tools.check(*args)["reused"])
+        self.assertTrue(self.tools.check(*args)["reused"])
+        edit()
+        self.assertEqual(self.tools.check(*args)["cold_reason"], "inputs_changed")
+        server.check.side_effect = edit
+        with self.assertRaises(LeanInputsChanged):
+            self.tools.check(self.root, self.file, args[2] + "-- next draft\n")
+        server.close.assert_called_with(force=True)
+        self.assertFalse(self.tools._servers)
 
     @patch("tenon_runtime.lean.Server")
     def test_revision_guard_discards_stale_failure_hint(self, factory):

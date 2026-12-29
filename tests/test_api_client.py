@@ -111,6 +111,16 @@ class ApiClientTests(unittest.TestCase):
             **kwargs,
         )
 
+    def test_reporter_does_not_read_or_persist_a_session(self):
+        client = self.client()
+        with patch.object(api, "_store", side_effect=AssertionError):
+            thread, _ = client.turn("delivery", SCHEMA, isolated=True)
+            with self.assertRaises(CodexError):
+                client.turn("again", SCHEMA, isolated=True, thread_id=thread)
+        self.assertEqual(len(self.calls), 1)
+        self.assertTrue(next(d for k, d in self.events if k == "thread_started")["ephemeral"])
+        self.assertTrue(any(k == "token_usage" for k, _ in self.events))
+
     def test_go_session_is_scoped_to_one_conversation(self):
         client = self.client()
         client.turn("normal", SCHEMA)

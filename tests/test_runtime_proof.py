@@ -193,6 +193,14 @@ class ProofTests(unittest.TestCase):
             with self.subTest(header=header), self.assertRaises(ProofError):
                 dynamic_target(dict(self.target, header=header))
 
+    def test_signature_refs_skip_long_bare_identifiers(self):
+        from tenon_runtime.declarations import signature_refs
+
+        head = "theorem Main.t ("
+        tail = " : Nat) : _root_.A.b' = B.c.d -- Hidden.name"
+        header = head + "x" * (200000 - len(head + tail)) + tail
+        self.assertEqual(signature_refs(header), {"A.b'", "B.c.d"})
+
     def test_interface_stops_before_inline_body_and_next_declaration(self):
         source = (
             "theorem step (n : Nat) : n = n := hiddenOldAnswer\n"

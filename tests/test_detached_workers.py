@@ -125,7 +125,7 @@ class DetachedTests(unittest.TestCase):
         digest = preset_audit._digest(preset_audit._item(self.home, key))
         with presets._db(self.home) as db:
             db.execute(
-                "INSERT INTO audits VALUES(?,?,?,?)",
+                "INSERT INTO audits(id,version,digest,report) VALUES(?,?,?,?)",
                 (*key.values(), digest, json.dumps(dict(state="passed"))),
             )
         held = []
@@ -137,8 +137,13 @@ class DetachedTests(unittest.TestCase):
         with patch.object(preset_audit, "spawn", side_effect=hold):
             try:
                 ask = dict(action="audit", mode="target", target="ok", **key)
-                self.assertEqual(presets.dispatch(self.home, ask)["state"], "running")
-                self.assertEqual(presets.dispatch(self.home, ask)["state"], "running")
+                running = presets.dispatch(self.home, ask)
+                self.assertEqual(running["state"], "running")
+                self.assertEqual(presets.dispatch(self.home, ask)["receipt"], running["receipt"])
+                self.assertEqual(
+                    presets.dispatch(self.home, dict(action="audit_status", receipt=1, **key))["state"],
+                    "passed",
+                )
                 with self.assertRaises(RunError):
                     presets.dispatch(self.home, dict(ask, target="other"))
                 self.assertEqual(len(held), 1)

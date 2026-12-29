@@ -23,7 +23,7 @@ from urllib.parse import urlencode, urljoin, urlsplit
 from xml.etree import ElementTree as ET
 import zlib
 
-from tenon.portable import open_local, owned, private_dir, write_private
+from tenon.portable import file_change_token, open_local, owned, private_dir, write_private
 from . import documents as docs
 from .pilot_web import _url, validate
 from .state import RunError
@@ -249,21 +249,33 @@ def _pdf_part(stream, key, info, header):
         end = size - 1
     # The first segment verifies the whole PDF. Reuse that result only for
     # follow-ups against an unchanged, freshly opened and authorized descriptor.
-    fingerprint = stamp(info)
-    if start and fingerprint == _last_pdf:
+    fd = stream.fileno()
+    change = file_change_token(fd, info)
+    fingerprint = stamp(info), change
+    content_range = f"bytes {start}-{end}/{size}"
+    if start and change is not None and fingerprint == _last_pdf:
         stream.seek(start)
         body = stream.read(end - start + 1)
-    else:
-        raw = _verified(stream, key)
-        if not raw.startswith(b"%PDF-"):
-            raise RunError("原件不是 PDF")
-        body = raw[start : end + 1]
-    if len(body) != end - start + 1 or stamp(os.fstat(stream.fileno())) != fingerprint:
+        after = os.fstat(fd)
+        if len(body) == end - start + 1 and (stamp(after), file_change_token(fd, after)) == fingerprint:
+            return body, content_range
+        # A missing or changed stamp cannot authorize even an unchanged slice.
+        stream.seek(0)
+    raw = _verified(stream, key)
+    if not raw.startswith(b"%PDF-"):
+        raise RunError("原件不是 PDF")
+    after = os.fstat(fd)
+    current = file_change_token(fd, after)
+    if (
+        len(raw) != size
+        or stamp(after) != stamp(info)
+        or (change is not None and current is not None and change != current)
+    ):
         raise RunError("原件已变化，请重新获取")
     if whole:
-        return body, None
-    _last_pdf = fingerprint
-    return body, f"bytes {start}-{end}/{size}"
+        return raw, None
+    _last_pdf = fingerprint if change is not None and current == change else None
+    return raw[start : end + 1], content_range
 
 
 def read(home, key, name=None, *, byte_range=None):

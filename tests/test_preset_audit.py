@@ -2,6 +2,7 @@
 
 import base64
 from io import BytesIO
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -13,6 +14,7 @@ from zipfile import ZipFile
 from tests.local_workers import spawn
 
 from tenon_runtime import presets, preset_audit as audit
+from tenon_runtime.proof import elan_toolchain
 from tenon_runtime.state import RunError
 
 
@@ -77,6 +79,36 @@ class AuditTest(unittest.TestCase):
         for version in (1, 2, 3):
             self.assertEqual(self.act("audit_status", id=pin["id"], version=version)["state"], "idle")
 
+    def test_history_preserves_legacy_receipts_and_isolates_versions(self):
+        pin = self.pin()
+        digest = audit._digest(audit._item(self.home, pin))
+        with presets._db(self.home) as db:
+            db.execute("DROP TABLE audits")
+            db.execute(
+                "CREATE TABLE audits (id TEXT, version TEXT, digest TEXT, report TEXT, PRIMARY KEY(id, version))"
+            )
+            db.execute(
+                "INSERT INTO audits VALUES (?,?,?,?)",
+                (pin["id"], pin["version"], digest, audit.encode(dict(state="passed", mode="full"))),
+            )
+        original = self.act("audit_status", **pin)
+        self.assertEqual(original["state"], "passed")
+        with patch.object(audit.sys, "platform", "unsupported"), patch.object(audit, "spawn", spawn):
+            one = self.check(pin, mode="target", target=" ok ")
+            two = self.check(pin, mode="quick")
+        self.assertEqual([h["mode"] for h in two["history"]], ["quick", "target", "full"])
+        self.assertEqual(self.act("audit_status", **pin, receipt=one["receipt"])["target"], "ok")
+        self.assertEqual(self.act("audit_status", **pin, receipt=original["receipt"])["state"], "passed")
+        self.assertEqual(self.act("audit_status", **pin)["state"], "static")
+        (self.project / "Main.lean").write_text("theorem value : True := trivial")
+        other = self.pin(id=pin["id"], base=1, **self.folder)
+        with self.assertRaises(RunError):
+            self.act("audit_status", **other, receipt=original["receipt"])
+        with self.assertRaises(RunError):
+            self.act("audit_status", **pin, receipt=True)
+        with patch.object(audit, "_digest", return_value="changed"):
+            self.assertEqual(self.act("audit_status", **pin), {"state": "idle"})
+
     def test_repository_fixed_commit_and_archive_validation(self):
         sha = "a" * 40
         zipdata = archive(
@@ -106,6 +138,30 @@ class AuditTest(unittest.TestCase):
         (self.project / "Bad.lean").symlink_to(self.project / "Main.lean")
         with self.assertRaisesRegex(RunError, "普通源码"):
             self.pin()
+
+    def test_audit_uses_active_elan_only_and_rejects_unpinned_or_wrong_version(self):
+        spec = audit.DEFAULT_TOOLCHAIN
+        managed = self.home / "isolated"
+        with patch.object(Path, "home", return_value=self.home), patch.dict(os.environ, ELAN_HOME=""):
+            default = elan_toolchain(spec)
+            self.assertEqual(default.parent, self.home / ".elan/toolchains")
+            with patch.dict(os.environ, ELAN_HOME=str(managed)):
+                tool = elan_toolchain(spec)
+                self.assertEqual(tool.parent, managed / "toolchains")
+                with self.assertRaisesRegex(audit._Unavailable, "未锁定"):
+                    audit._toolchain("leanprover/lean4:stable")
+                if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
+                    for root in (default, tool):
+                        lean = root / "bin/lean"
+                        lean.parent.mkdir(parents=True)
+                        lean.touch(mode=0o700)
+                        if root == default:
+                            with self.assertRaisesRegex(audit._Unavailable, "需要 Lean"):
+                                audit._toolchain(spec)
+                    self.assertEqual(audit._toolchain(spec), tool)
+                with patch.object(audit, "_isolated", return_value="Lean (version 4.3.0, other)"):
+                    with self.assertRaisesRegex(audit._Unavailable, "版本不符"):
+                        audit._check_version(self.home, tool, spec)
 
     @patch.object(audit, "spawn", spawn)
     def test_no_isolation_or_no_toolchain_never_executes_source(self):

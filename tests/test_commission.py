@@ -307,6 +307,46 @@ class CommissionTests(unittest.TestCase):
                 create(self.home, {"problem": "x", **fields})
         self.assertEqual(run_ids(self.home), [first["id"]])
 
+    def test_reupload_retry_compares_both_originals_and_all_other_inputs(self):
+        from tenon_runtime import papers, references
+
+        self.home.mkdir(mode=0o700)
+
+        def receipt(raw, text):
+            item = papers._save(self.home, raw, "paper.pdf.txt", text, "", format="pdf")
+            return references.receipt(self.home, item)
+
+        def request(raw=b"first", scan=b"scan", text="same text"):
+            return dict(
+                request_id="X" * 32,
+                system_env="basic",
+                problem="Check",
+                files=[dict(name="paper.pdf.txt", content=text, origin=receipt(raw, text))],
+                reference_files=[dict(name="scan.pdf.txt", origin=receipt(scan, ""))],
+            )
+
+        first = request()
+        key = create(self.home, first)["id"]
+        second = request()
+        self.assertNotEqual(second["files"], first["files"])
+        self.assertEqual(create(self.home, second)["id"], key)
+        self.assertEqual(
+            template(self.home, key)["rawDigests"],
+            {
+                "paper.pdf.txt": hashlib.sha256(b"first").hexdigest(),
+                "scan.pdf.txt": hashlib.sha256(b"scan").hexdigest(),
+            },
+        )
+        for altered in (
+            request(raw=b"other"),
+            request(scan=b"else"),
+            request(text="different"),
+            dict(second, problem="Replaced"),
+        ):
+            with self.assertRaisesRegex(RunError, "提交内容已更改"):
+                create(self.home, altered)
+        self.assertEqual(list(run_ids(self.home)), [key])
+
     def test_retry_needs_an_owned_receipt_and_never_reuses_a_restored_copy(self):
         form = dict(problem="one", system_env="basic", request_id="Z" * 32)
         journal = self.prepare(**form)
@@ -370,6 +410,33 @@ class CommissionTests(unittest.TestCase):
         self.assertEqual(events.count("start"), 1)
         self.assertFalse(stage.owned())
         self.assertEqual(run_ids(self.home), [key])
+
+    def test_resume_requires_confirmation_after_account_switch(self):
+        from tenon_runtime import connections, workspace
+
+        db = self.prepare(problem="one", system_env="basic")
+        resume = dict(action="resume", expected_state="paused")
+        first, second = "codex:" + "a" * 20, "codex:" + "b" * 20
+        with (
+            patch.object(connections, "account_ref", return_value=first) as account,
+            patch("tenon_runtime.runtime.launch") as launch,
+        ):
+            # Neither first use nor resuming under the same account needs confirmation.
+            self.assertTrue(workspace.control(self.home, db.id, resume)["ok"])
+            db.begin_turn("manager", "plan")
+            db.event("turn_started", "manager")
+            db.end_turn("manager", 1, True)
+            self.assertTrue(workspace.control(self.home, db.id, resume)["ok"])
+            account.return_value = second
+            launch.reset_mock()
+            before = db.events()
+            for fields in ({}, {"expected_account": None}, {"expected_account": first}):
+                with self.assertRaisesRegex(workspace.ActionConflict, "重新确认"):
+                    workspace.control(self.home, db.id, dict(resume, **fields))
+            launch.assert_not_called()
+            self.assertEqual(before, db.events())
+            self.assertTrue(workspace.control(self.home, db.id, dict(resume, expected_account=second))["ok"])
+            launch.assert_called_once()
 
     def test_manual_binding_and_action_guards(self):
         from tenon_runtime import pilot, workspace

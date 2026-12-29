@@ -205,6 +205,46 @@ print(json.dumps(view["thread"]["id"]))
         self.finish(thread)
         self.verify.assert_called_once()
 
+    def test_unchanged_reuse_needs_no_draft_or_publish(self):
+        thread = self.start()
+        ready = self.finish(thread)["preset"]["result"]
+        self.ask("publish", thread=thread, token=ready["token"])
+        self.request.pop("name")
+        self.request.update(id=ready["id"], base=1)
+        thread = self.start()
+        task = self.finish(thread, "published")["preset"]
+        self.assertTrue(task["result"]["unchanged"])
+        self.assertIsNone(task["result"]["token"])
+        self.assertEqual(task["result"]["version"], 1)
+        with presets._db(self.home) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM drafts").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM versions").fetchone()[0], 1)
+
+    def test_duplicate_is_rejected_before_creating_thread(self):
+        self.request["name"] = "Test"
+        thread = self.start()
+        ready = self.finish(thread)["preset"]["result"]
+        self.ask("publish", thread=thread, token=ready["token"])
+        self.request["name"] = " Ｔｅｓｔ "
+        with patch.object(pilot, "_start", side_effect=AssertionError):
+            with self.assertRaisesRegex(RunError, "名称已存在"):
+                self.start()
+        with pilot._store(self.home) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM threads").fetchone()[0], 1)
+
+    def test_historical_result_after_failed_attempt_is_read_only(self):
+        thread = self.start()
+        first = self.finish(thread)["preset"]["result"]
+        self.verify.side_effect = RunError("核验失败")
+        self.start(thread=thread)
+        view = self.finish(thread, "failed")
+        prior = next(m["card"]["preview"] for m in view["messages"] if m.get("card", {}).get("preview"))
+        self.assertEqual(prior["selected"], 1)
+        self.assertEqual(prior["token"], first["token"])
+        self.assertTrue(presets.dispatch(self.home, dict(action="contents", token=prior["token"]))["files"])
+        with self.assertRaisesRegex(RunError, "最新整理结果"):
+            self.ask("publish", thread=thread, token=prior["token"])
+
     def test_publish_is_bound_to_project_thread_and_current_draft(self):
         thread = self.start()
         token = self.finish(thread)["preset"]["result"]["token"]

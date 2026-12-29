@@ -46,6 +46,16 @@ class KernelGateTests(unittest.TestCase):
     def headers(self):
         return {n.id: n.header_hash for n in self.store.load()[1]}
 
+    def test_imported_signature_is_bound_to_the_actual_preset_module(self):
+        self.nodes = self.nodes[:1]
+        self.nodes[0].depends_on.clear()
+        self.initialize()
+        for module, used in (("Gate.Other", False), ("Gate.Basic", True)):
+            result = verify(self.store, external={"Gate.upstream": module}, incremental=True)
+            self.assertEqual(result, {"down": "fully_verified"})
+            refs = self.records("down")[-1]["external_refs"]
+            self.assertEqual(set(refs), {"Gate.upstream"} if used else set())
+
     def test_four_verdicts(self):
         self.upstream.write_text("theorem Gate.upstream : True := by sorry\n")
         with self.main.open("a") as f:

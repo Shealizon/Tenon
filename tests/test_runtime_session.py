@@ -131,6 +131,59 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(len(self.owner.call("log.query", outcome="denied")), 6)
         self.assertFalse((self.db.project / "left" / ".tenon").exists())
 
+    def test_empty_full_edit_cannot_replace_a_nonblank_draft(self):
+        from tenon_runtime.session import DraftChanged
+
+        self.grant("prover", "left")
+        worker = self.open(role="prover", task="left")
+        first = worker.call("proof.edit", proof="", revision=0)
+        self.assertEqual(first["proof"], "")
+        with patch.object(ProofProject, "build"), patch.object(
+            worker._lean, "check", side_effect=lambda *a, **kw: dict(ok=False, diagnostics=[])
+        ) as check:
+            worker.call("proof.edit", proof="skip", revision=1, check=True)
+            saved = worker._saved("left")
+            self.assertTrue(saved["diagnostics"])
+            with self.assertRaises(DraftChanged):
+                worker.call("proof.edit", proof="", revision=1)
+            with self.assertRaises(DraftChanged):
+                worker.call("proof.edit", proof="", revision=2, base="expired")
+            for blank, checking in (("", True), ("", False), (" \r\n\t", True), ("　", False)):
+                with self.subTest(blank=blank, checking=checking):
+                    with self.assertRaisesRegex(RunError, "清空"):
+                        worker.call("proof.edit", proof=blank, revision=2, base=saved["base"], check=checking)
+                    self.assertEqual(saved, worker._saved("left"))
+            check.assert_called_once()
+            worker.call("lean.check", proof="")
+            self.assertEqual(saved, worker._saved("left"))
+        edited = worker.call("proof.edit", revision=2, proof="skip\n-- next")
+        self.assertEqual(edited["revision"], 3)
+        self.assertIsNone(worker._saved("left")["diagnostics"])
+
+    def test_edit_rejects_serialized_patch_without_changing_saved_draft(self):
+        from tenon_runtime import model_view
+
+        self.grant("prover", "left")
+        prover = self.open(role="prover", task="left")
+        body = "-- " + "x" * 2000 + "\n{ skip }"
+        with patch.object(ProofProject, "build"), patch.object(
+            prover._lean, "check", side_effect=lambda *a, **kw: dict(ok=False, diagnostics=[])
+        ) as check:
+            saved = prover.call("proof.edit", proof=body, revision=0, check=True)
+            self.assertFalse(saved["check"]["ok"])
+            before = prover._saved("left")
+            patch_data = dict(revision=1, changes=[dict(old="skip", new="rfl")])
+            for data in (patch_data, dict(patch_data, kind="proof.edit")):
+                with self.assertRaisesRegex(RunError, "局部修改"):
+                    prover.call("proof.edit", proof="  " + json.dumps(data), revision=1, check=True)
+                self.assertEqual(prover._saved("left"), before)
+            check.assert_called_once()
+        changed = model_view.apply_changes(saved, **patch_data)
+        edited = prover.call("proof.edit", proof=changed, revision=1, base=saved["base"])
+        self.assertEqual((edited["revision"], edited["proof"]), (2, body.replace("skip", "rfl")))
+        braced = "{ skip }\n-- " + json.dumps(patch_data)
+        self.assertEqual(prover.call("proof.edit", proof=braced, revision=2)["proof"], braced)
+
     def test_assignment_handoff_preserves_draft_and_does_not_spawn_external_worker(self):
         self.grant("director")
         self.grant("prover", "left")
@@ -161,6 +214,11 @@ class SessionTests(unittest.TestCase):
         edit = robot.call("proof.edit", proof="exact Nat.add_comm _ _", revision=1)
         self.assertEqual((edit["revision"], edit["author"]), (2, "robot"))
         robot.call("task.propose", message="use commutativity")
+        report = dict(category="premise", message="cannot use hypothesis")
+        self.assertTrue(robot.call("task.propose", **report)["proposed"])
+        self.assertTrue(robot.call("task.propose", **report)["duplicate"])
+        self.assertTrue(robot.call("task.propose", **dict(report, message="another reason"))["proposed"])
+        self.assertEqual(len(self.db.rows("SELECT 1 FROM events WHERE kind='proposal'")), 3)
         self.assertEqual(self.db.pending()[0]["agent"], "robot")
         self.assertTrue(self.owner.call("log.query", by="robot", outcome="success"))
         self.assertNotIn(token, encode(self.db.events()))

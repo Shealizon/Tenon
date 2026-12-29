@@ -71,6 +71,66 @@ class MonitorDataTests(unittest.TestCase):
     def read(self):
         return snapshot(self.home, self.run_id)
 
+    def test_lean_error_precedes_replayed_warnings_and_hides_private_context(self):
+        message = (
+            "lake build +Main.Target exited 1\n"
+            + "warning: Lib/A.lean:12:4: old warning\n" * 45
+            + "error: Lib/B.lean:4:1: Another error\n"
+            + "error: C:\\Users\\Me\\Private Project\\Main\\Target.lean:5:20: Function expected at\n"
+            + "  even_odd_gap x k\n"
+            + "but this term has type\n  Nat\n"
+            + "/Users/me/Library/Application Support/private.lean\n"
+            + "token=secret\n"
+            + "Main/Target.lean:5:9: error: Tactic failed\n"
+            + "trace: generated command\n"
+        )
+        self.event("rejected", "prover:sub", detail=message, goal="sub")
+        self.event("rejected", "prover:sub", detail="ordinary failure")
+        first, second = [e["data"] for e in self.read()["events"]]
+        self.assertEqual(first["detail"], "Main/Target.lean:5:20  Function expected at")
+        self.assertIn("even_odd_gap x k", first["diagnostic"])
+        self.assertIn("Tactic failed", first["diagnostic"])
+        self.assertIn("Another error", first["diagnostic"])
+        for hidden in ("Project", "private", "Users", "secret", "generated", "warning"):
+            self.assertNotIn(hidden, str(first))
+        self.assertEqual(second["detail"], "ordinary failure")
+        self.assertNotIn("diagnostic", second)
+
+    def test_checkpoint_diagnosis_is_bounded_and_safe_before_recording(self):
+        from contextlib import nullcontext
+        from unittest.mock import MagicMock
+
+        from tenon_runtime.monitor_data import checkpoint_diagnosis
+        from tenon_runtime.runtime import ProofError, Supervisor
+
+        def failed_check(queue, batch, *, on_phase):
+            on_phase("verify")
+            raise ProofError(
+                "lake build +Main.Target exited 1\nerror: /Users/Me/Main/Target.lean:2:7: Type mismatch\n"
+                "secret=remove\nerror: ./Main/Other.lean:5:1: Different error"
+            )
+
+        journal = Journal(self.folder)
+        jobs = journal.assign(
+            [dict(goal=g, workspace="main", agent="prover:" + g, instruction="test") for g in ("sub", "main")]
+        )
+        for job in jobs:
+            journal.job(job, "delivered", result={"message": "test", "revision": 2})
+        batch = journal.pending()
+        supervisor = MagicMock(db=journal, _limits={})
+        supervisor.project.operation.return_value = nullcontext({})
+        supervisor.project.staged_conditions.side_effect = failed_check
+        Supervisor._verify_batch(supervisor, batch, "scope")
+        supervisor._verify_batch.assert_called_once_with(batch[:1], "isolate")
+        raw = journal.rows("SELECT data FROM events WHERE kind='checkpoint_verified'")[0]["data"]
+        self.assertNotIn("secret=", raw)
+        self.assertNotIn("/Users/", raw)
+        record = next(e["data"] for e in self.read()["events"] if e["kind"] == "checkpoint_verified")
+        self.assertEqual((record["phase"], record["disposition"]), ("verify", "isolate"))
+        self.assertEqual(record["detail"], "Main/Target.lean:2:7  Type mismatch")
+        self.assertEqual(checkpoint_diagnosis("warning: skip\ntoken=private\n/private/path"), "")
+        self.assertEqual(len(checkpoint_diagnosis("检查" * 120)), 180)
+
     def test_legacy_disk_failure_is_explained_without_exposing_or_rewriting_logs(self):
         detail = "OperationalError，详见本轮 supervisor.log"
         journal = Journal(self.folder)
@@ -129,6 +189,44 @@ class MonitorDataTests(unittest.TestCase):
         requests = self.read()["events"][-4:]
         self.assertEqual([e["data"].get("read_warn") for e in requests], [3, None, None, None])
         self.assertNotIn("private", str(rows))
+
+    def test_paper_numbers_follow_source_counters_not_planning_roles(self):
+        from tenon_runtime import scope
+        from tenon_runtime.monitor_data import claim_index
+
+        path = self.folder / "input/paper.tex"
+        path.parent.mkdir()
+        path.write_text(
+            r"""\newtheorem{theorem}{Theorem}
+\newtheorem{corollary}{Corollary}
+% \begin{theorem}
+\begin{theorem}\label{thm:first} A\end{theorem}
+\begin{theorem} B\end{theorem}
+\begin{corollary}\label{cor:c} C\end{corollary}
+\begin{theorem} D\end{theorem}""",
+            encoding="utf-8",
+        )
+        doc = scope.document(Journal.select(self.home, self.run_id))
+        items = [dict(goal=k, statement=k, start=n, end=n) for n, k in enumerate("abcd", 4)]
+        self.project(
+            dict(
+                main=dict(kind="group", children=list("dcba")),
+                a={},
+                b={},
+                c=dict(children=["a"]),
+                d=dict(children=["helper"]),
+                helper={},
+            ),
+            {},
+            document=doc,
+        )
+        self.event("commission", scope=dict(items=items, document=doc))
+        for view in (self.read(), claim_index(self.home, self.run_id)):
+            self.assertEqual([view["goals"][k]["display_id"] for k in "abcd"], ["T01", "T02", "C01", "T03"])
+            self.assertEqual(view["goals"]["helper"]["display_id"], "L01")
+            self.assertEqual(view["goals"]["c"]["paper"]["label"], "cor:c")
+        path.write_text("changed")
+        self.assertNotIn("paper", self.read()["goals"]["a"])
 
     def test_first_screen_uses_original_claim_order_without_replaying_the_plan(self):
         self.project(dict(main=dict(children=["a", "b", "c", "d"]), a={}, b={}, c={}, d={}), {})
@@ -543,6 +641,35 @@ class MonitorDataTests(unittest.TestCase):
             self.db.execute("DELETE FROM events WHERE id=2")
             self.db.commit()
             self.assertEqual(snapshot(self.home, self.run_id, after=5), self.read())
+
+    def test_snapshot_releases_reader_before_history_replay_without_mixing_commits(self):
+        from tenon_runtime import monitor_data
+
+        self.db.execute("PRAGMA busy_timeout=0")
+        self.db.execute("INSERT INTO messages VALUES(1,'now','original',NULL)")
+        self.event("assigned", "prover:a", task_id="prove:a", goal="a")
+        self.event("task_queued", "prover:a", task_id="prove:a", goal="a")
+        self.event("model_request", "prover:a", task_id="prove:a", goal="a")
+        replay = monitor_data._task_prefix
+
+        def publish(history):
+            # Another process must be able to commit here, even in DELETE mode.
+            self.db.execute("UPDATE messages SET reply='new'")
+            self.db.execute("UPDATE run SET state='stopped'")
+            self.event("task_finished", "prover:a", task_id="prove:a", goal="a")
+            return replay(history)
+
+        with (
+            patch.object(monitor_data, "EVENT_LIMIT", 1),
+            patch.object(monitor_data, "_task_prefix", side_effect=publish),
+        ):
+            first = snapshot(self.home, self.run_id, interactive=True)
+        self.assertEqual((first["event_count"], first["state"]), (3, "paused"))
+        self.assertEqual([r["kind"] for r in first["task_prefix"]], ["assigned", "task_queued"])
+        self.assertFalse(first["messages"][0]["reply"])
+        second = snapshot(self.home, self.run_id, interactive=True)
+        self.assertEqual((second["event_count"], second["state"]), (4, "stopped"))
+        self.assertEqual(second["messages"][0]["reply"], "new")
 
     def test_truncated_window_keeps_preparing_separate_from_model_queue(self):
         self.event("task_ready", "manager:a", task_id="plan:a", goal="a")

@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from tenon_runtime import commission, presets
+from tenon_runtime import commission, pilot_tools, presets
 from tenon_runtime.state import RunError, encode
 
 
@@ -111,6 +111,65 @@ class LeanPresetTests(unittest.TestCase):
     def publish(self, **fields):
         return self.act("publish", token=self.prepare(**fields)["token"])
 
+    @patch.object(presets, "_verify")
+    def test_scope_aliases_and_identical_reimport_keep_version(self, check):
+        item = dict(goal="keep", short_name="奇间隔乘积偶性", statement="keep", source="")
+        with sqlite3.connect(self.folder / "runtime.sqlite3") as db:
+            db.execute(
+                "INSERT INTO events(kind,data) VALUES('commission',?)",
+                (encode({"scope": {"items": [item], "root": "root", "validation": "reviewed"}}),),
+            )
+        pin = self.publish(name="范围复核", goals=["keep"])
+        detail = self.act("detail", id=pin["id"])
+        block = next(b for b in detail["blocks"] if b["name"] == "Main.keep")
+        self.assertEqual(block["label"], item["short_name"])
+        self.assertEqual(block["source_id"], "T01")
+        for keyword in (item["short_name"], "T01"):
+            self.assertEqual(self.act("list", query=keyword)["presets"][0]["id"], pin["id"])
+        self.assertTrue(any(f["label"].startswith(item["short_name"]) for f in detail["files"]))
+        preview = self.prepare(id=pin["id"], base=1, goals=["keep"])
+        self.assertTrue(preview["unchanged"])
+        self.assertEqual(preview["version"], 1)
+        self.assertEqual(self.act("publish", token=preview["token"]), pin)
+        self.assertEqual(len(self.act("detail", id=pin["id"])["versions"]), 1)
+        self.assertEqual(check.call_count, 2)
+        with presets._db(self.home) as db:
+            copy = presets._load(db, pin["id"])
+        block = next(b for b in copy["blocks"] if b["name"] == "Main.keep")
+        del block["short_name"], block["source_id"]
+        copy["public"]["Main.keep"]["statement"] = "different"
+        presets._legacy_labels(self.home, copy)
+        self.assertNotIn("source_id", block)
+        copy["public"]["Main.keep"]["statement"] = "keep"
+        presets._legacy_labels(self.home, copy)
+        self.assertEqual(block["short_name"], item["short_name"])
+        self.assertEqual(block["source_id"], "T01")
+        # A pre-heading pin has no persisted label in either inventory.
+        for record in (block, copy["public"]["Main.keep"]):
+            record.pop("short_name", None)
+            record.pop("source_id", None)
+        raw = encode(copy)
+        with presets._db(self.home) as db:
+            db.execute(
+                "UPDATE versions SET payload=?,digest=?,terms=? WHERE id=?",
+                (raw, presets._digest(raw.encode()), "范围复核 main.keep", pin["id"]),
+            )
+
+        def search(q):
+            return pilot_tools.search(self.home, "", q, "presets", catalog=True)["results"]
+
+        for keyword in (item["short_name"], "Main.keep", "T01"):
+            (match,) = self.act("list", query=keyword)["presets"]
+            self.assertEqual(match["id"], pin["id"])
+            (hit,) = search(keyword)
+            self.assertEqual((hit["label"], hit["decl"]), (item["short_name"], "Main.keep"))
+        with patch.object(presets, "_source_labels", side_effect=RunError("无法查阅此项目")):
+            self.assertFalse(search(item["short_name"]))
+            self.assertFalse(self.act("list", query=item["short_name"])["presets"])
+            self.assertTrue(search("Main.keep"))
+        with presets._db(self.home) as db:
+            self.assertEqual(encode(presets._load(db, pin["id"])), raw)
+
     def test_preview_does_not_invoke_model_or_build(self):
         with (
             patch.object(presets, "_curate", side_effect=AssertionError),
@@ -133,6 +192,10 @@ class LeanPresetTests(unittest.TestCase):
         with patch.object(presets, "_curate", side_effect=AssertionError):
             pending = self.prepare(name="简单测试", goals=["keep"])
         self.assertFalse(pending["curator"])
+        self.assertEqual(pending["public_count"], 2)
+        self.assertEqual(
+            [(r["key"], r["dependency"]) for r in pending["focus"]], [("keep", False), ("seed", True)]
+        )
         self.assertFalse(self.act("list")["presets"])
         pin = self.act("publish", token=pending["token"])
         with self.assertRaises(RunError):
@@ -141,6 +204,7 @@ class LeanPresetTests(unittest.TestCase):
         self.assertFalse(self.act("list", query="Main.other")["presets"])
         detail = self.act("detail", id=pin["id"])
         self.assertEqual({b["name"] for b in detail["blocks"] if b["public"]}, {"Main.keep", "Main.seed"})
+        self.assertEqual([b["name"] for b in detail["blocks"] if b.get("dependency")], ["Main.seed"])
         self.assertIn("Main.aux", next(b for b in detail["blocks"] if b["name"] == "Main.keep")["refs"])
         new = commission.create(self.home, dict(problem="Test preset", preset=pin))["id"]
         self.assertEqual(self.act("list", run=new)["current"], pin)
@@ -154,6 +218,145 @@ class LeanPresetTests(unittest.TestCase):
             commission.create(self.home, dict(problem="Test", preset=pin, environment=str(self.root)))
 
     @unittest.skipUnless(shutil.which("lake"), "needs Lean")
+    def test_matching_preset_candidates_require_real_calls(self):
+        from tenon.kernel_gate import fingerprint
+        from tenon_runtime.preset_hints import candidates
+        from tenon_runtime.proof import ProofProject
+        from tenon_runtime.protocol import new_input
+
+        self.sources["Main/Other.lean"] = "theorem Main.other : (0 : Nat) = 0 := rfl\n"
+        self.sources["Main/Keep.lean"] = (
+            "import Main.Hidden\ntheorem Main.keep : (0 : Nat) = 0 := Main.aux\n"
+            "theorem Main.neighbor : (0 : Nat) = 0 := rfl\n"
+        )
+        self.seal()
+        selected = self.publish(name="本地复用", goals=["keep", "other"])
+        index = {}
+        env, pin = presets.environment(self.home, self.home / "stage", selected, imports=index)
+        cfg = dict(preset=pin, preset_digest=fingerprint([pin, index]))
+        src = new_input(self.home / "input", "zero", None, None, self.sources["lean-toolchain"].strip(),
+                        environment=env)
+        p = ProofProject.prepare(src, self.home / "testproject", environment=env, imports=index)
+        p.declare("problem", dict(
+            workspace="main", file="Main/Result.lean", decl="Main.result",
+            header="import Main.Keep\nimport Main.Other\ntheorem Main.result : (0 : Nat) = 0 := by",
+        ))
+        hints = candidates(p, "problem", cfg, p.load_plan())
+        rows = hints["preset_candidates"]
+        self.assertEqual({r["decl"] for r in rows}, {"Main.keep", "Main.other"})
+        self.assertTrue(all(r["imported"] for r in rows))
+        self.assertNotIn("proof", p.load_plan().goals["problem"])
+        p.submit("problem", "exact Main.keep")
+        reopened = ProofProject.open(p.root, recover=False)
+        self.assertEqual(reopened.accept()["state"], "done")
+        plan = reopened.load_plan()
+        refs = plan.projects["main"].states["problem"].external
+        self.assertEqual(refs, {"Main.keep": index["public"]["Main.keep"]["header"]})
+        self.assertFalse(candidates(reopened, "problem", cfg, plan))
+
+    @unittest.skipUnless(shutil.which("lake"), "needs Lean")
+    def test_preset_graph_requires_actual_kernel_calls_and_pinned_sources(self):
+        from tenon_runtime import scope
+        from tenon_runtime.graph import graph
+        from tenon_runtime.monitor_data import claim_index, snapshot
+        from tenon_runtime.monitor_library import Library
+        from tenon_runtime.proof import ProofProject
+        from tenon_runtime.runtime import Supervisor
+        from tenon_runtime.state import Journal
+
+        pin = self.publish(name="只读依赖", goals=["keep", "other"])
+        run = commission.create(self.home, dict(problem="Use one preset theorem", preset=pin))["id"]
+        journal = Journal.select(self.home, run)
+        project = ProofProject.open(journal.project)
+        mandate = scope.assign(
+            journal,
+            project,
+            "owner",
+            items=[dict(goal="result", statement="Zero equals zero", start=0, end=0)],
+            assumptions="given",
+            instruction="prove",
+        )
+        scope.materialize(journal, project, mandate)
+        project.declare(
+            "result",
+            dict(
+                workspace="main",
+                file="Main/Result.lean",
+                decl="Main.result",
+                header="import Main.Keep\nimport Main.Other\ntheorem Main.result : (0 : Nat) = 0 := by",
+            ),
+        )
+        project.submit("result", "exact Main.keep")
+        journal.frontier(project.next())
+        with (
+            journal.lock(),
+            patch.object(Supervisor, "_deliver"),
+            patch("tenon_runtime.runtime.Agents.turn", side_effect=AssertionError("unexpected model call")),
+        ):
+            journal.start()
+            Supervisor(journal).run()
+        self.assertEqual(journal.info()["state"], "completed", journal.info()["detail"])
+        with patch("tenon.kernel_gate.inspect", side_effect=AssertionError("unexpected kernel call")):
+            view = snapshot(self.home, run)
+            overlay = view["proof_dependencies"]
+            keys = {g["decl"]: k for k, g in overlay["nodes"].items()}
+            self.assertEqual(set(keys), {"Main.seed", "Main.keep"})
+            keep, seed = keys["Main.keep"], keys["Main.seed"]
+            self.assertEqual(overlay["edges"], {"result": [keep], keep: [seed]})
+            self.assertEqual(overlay["nodes"][keep]["preset"], pin)
+            self.assertIn("Main.keep", overlay["nodes"][keep]["header"])
+            self.assertIn("theorem Main.keep", Library(self.home).goal(run, keep)["code"])
+            self.assertEqual(view["delivery"]["counts"], {"proved": 1})
+            self.assertNotIn(keep, view["goals"])
+            catalog = claim_index(self.home, run)
+            self.assertEqual(catalog["proof_dependencies"]["nodes"][keep]["preset"], pin)
+            external = {b["decl"]: b for b in catalog.get("external_blocks", [])}
+            self.assertNotIn("Main.keep", external)
+            self.assertNotIn("Main.seed", external)
+            self.assertEqual(external["Main.other"]["preset"], pin)
+            self.assertNotIn("external_blocks", claim_index(self.home, run, include_dependencies=False))
+            lib = Library(self.home)
+            self.assertEqual(lib.read(run, external["Main.other"]["id"])["preset"], pin)
+            self.assertEqual(
+                {n["id"] for n in graph(view, node="result", dependencies=True)["nodes"]},
+                {"result", keep, seed},
+            )
+            self.assertEqual(
+                {n["id"] for n in graph(view, node=seed, dependents=True, depth=1)["nodes"]}, {keep, seed}
+            )
+        log = journal.project / "main/.tenon/verifications.jsonl"
+        audit = log.read_bytes()
+        rows = [json.loads(row) for row in audit.splitlines()]
+        for row in rows:
+            row.pop("external_refs", None)
+        log.write_text("".join(encode(row) + "\n" for row in rows))
+        self.assertNotIn("proof_dependencies", snapshot(self.home, run))
+        sources = {b["decl"]: b for b in claim_index(self.home, run)["external_blocks"]}
+        self.assertEqual(sources["Main.keep"]["preset"], pin)
+        self.assertNotEqual(sources["Main.keep"]["display_id"], "T01")
+        log.write_bytes(audit)
+        self.assertIn("proof_dependencies", snapshot(self.home, run))
+        meta = journal.project / ".proof-project.json"
+        raw = meta.read_bytes()
+        data = json.loads(raw)
+        data["imports"]["public"]["Main.keep"]["calls"] = ["Main.other"]
+        meta.write_text(encode(data))
+        self.assertNotIn("proof_dependencies", snapshot(self.home, run))
+        meta.write_bytes(raw)
+        source = journal.project / "main/Main/Keep.lean"
+        from tenon_runtime.monitor_library import preset_sources
+
+        legacy = dict(preset=pin)
+        roots = {"main": journal.project / "main"}
+        self.assertIn(("main", "Main/Keep.lean", "Main.keep"), preset_sources(self.home, legacy, data, roots))
+        source.write_text(source.read_text() + "\n-- changed")
+        self.assertFalse(preset_sources(self.home, legacy, data, roots))
+        self.assertNotIn("preset", lib.read(run, external["Main.other"]["id"]))
+        self.assertNotIn("proof_dependencies", snapshot(self.home, run))
+        with self.assertRaises(RunError):
+            Library(self.home).goal(run, keep)
+
+    @unittest.skipUnless(shutil.which("lake"), "needs Lean")
     def test_unverified_axiom_in_import_is_rejected(self):
         self.sources["Main/Hidden.lean"] = "import Main.Seed\naxiom Main.aux : Main.seed = 0\n"
         self.seal()
@@ -164,12 +367,12 @@ class LeanPresetTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("lake"), "needs Lean")
     def test_real_import_again_after_merge_and_preserve_old_project(self):
         one = self.publish(name="测试合并", goals=["seed"])
-        reply = dict(name="另名", summary="基础工具", sections=[dict(title="通用", goals=["keep"])])
-        with patch.object(presets, "_curate", return_value=(reply, {"tokens": 12})):
+        with patch.object(presets, "_curate", side_effect=AssertionError):
             proposal = self.prepare(id=one["id"], base=1, goals=["keep"])
         self.assertEqual(proposal["reused"], ["Main.seed"])
         self.assertEqual(proposal["name"], "测试合并")
-        self.assertEqual(proposal["sections"], ["通用"])
+        self.assertFalse(proposal["curator"])
+        self.assertFalse(proposal["sections"])
         pin = self.act("publish", token=proposal["token"])
         self.assertEqual(self.act("detail", id=one["id"])["count"], 2)
         before = self.act("detail", id=one["id"], version=1)
@@ -187,19 +390,22 @@ class LeanPresetTests(unittest.TestCase):
         ):
             codex.return_value.__enter__.return_value.turn.return_value = ("test", reply)
             direct = self.prepare(goals=["other"])
-            self.assertTrue(direct["curator"])
-            self.assertEqual(direct["name"], "基础")
+            self.assertFalse(direct["curator"])
+            self.assertEqual(direct["name"], self.run)
             self.assertEqual(direct["selected"], ["other"])
-            quota.assert_called_once_with(self.home, self.run, executable="/uninvoked")
+            quota.assert_not_called()
+            codex.assert_not_called()
             full = self.prepare(mode="all", name="保留")
+            quota.assert_called_once_with(self.home, self.run, executable="/uninvoked")
             self.assertEqual(full["name"], "保留")
             self.assertEqual(set(full["selected"]), {"keep", "seed", "neighbor", "other"})
+            reply["sections"][0]["goals"] = ["missing"]
             with self.assertRaisesRegex(RunError, "范围外"):
-                self.prepare(goals=["keep"])
+                self.prepare(mode="all")
             quota.side_effect = RunError("额度不足")
             with self.assertRaisesRegex(RunError, "额度不足"):
-                self.prepare(goals=["other"])
-            self.assertEqual(codex.call_count, 3)
+                self.prepare(mode="basic")
+            self.assertEqual(codex.call_count, 2)
 
     @patch.object(presets, "_verify")
     def test_reject_changed_definition_and_dependency_lock(self, check):
@@ -306,6 +512,18 @@ class LeanPresetTests(unittest.TestCase):
         self.assertNotEqual(labels["Other.sampleDilationLp"], labels["Main.sampleDilationLp"])
 
     @patch.object(presets, "_verify")
+    def test_regrouped_reuse_justifies_new_version(self, check):
+        pin = self.publish(name="基础", goals=["keep"])
+        reply = dict(name="基础", summary="基础引理", sections=[dict(title="整理", goals=["keep"])])
+        with patch.object(presets, "_curate", return_value=(reply, {})):
+            r = self.prepare(id=pin["id"], base=1, mode="basic")
+            self.assertEqual(r["version"], 2)
+            self.assertFalse(r["unchanged"])
+            self.assertTrue(r["summary_changed"])
+            self.assertEqual(r["regrouped"], 1)
+            self.assertEqual(r["diff"]["added"], [])
+
+    @patch.object(presets, "_verify")
     def test_curator_selection_merge_restore_and_stale_base(self, check):
         reply = dict(name="基础", summary="基础引理", sections=[dict(title="常数", goals=["seed"])])
         with patch.object(presets, "_curate", return_value=(reply, {"tokens": 32})) as model:
@@ -329,7 +547,8 @@ class LeanPresetTests(unittest.TestCase):
             self.assertEqual(restored["count"], 1)
             self.assertEqual(restored["diff"]["removed"], ["Main.other"])
             self.assertEqual(len(restored["versions"]), 3)
-            self.assertEqual(model.call_count, 3)
+            self.assertEqual(model.call_count, 1)
+            self.assertEqual(second["summary"], create["summary"])
 
     @patch.object(presets, "_verify")
     def test_proposals_bound_to_source_and_tampered_versions_rejected(self, check):

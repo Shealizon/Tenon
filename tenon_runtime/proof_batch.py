@@ -55,6 +55,27 @@ def strategy_for(jobs, plan, targets, fixed):
     return "grouped"
 
 
+def frontier_limit(jobs, plan, targets):
+    """Widen only a cheap, broad, single-workspace frontier of fixed declarations."""
+    heights = {}
+    width = shared = 0
+    pending = {job["goal"] for job in jobs}
+    for key in plan.order:
+        if key not in pending:
+            continue
+        height = 1 + max((heights.get(k, 0) for k in plan.premises(key)), default=0)
+        heights[key] = height
+        width += height == 1
+        shared += len(plan.parents.get(key, ())) > 1
+    if width < 8 or width < 3 * max(heights.values()):
+        return GROUP_CLAIMS
+    largest = max(weight(job, plan, targets) for job in jobs)
+    if largest > 720:
+        return GROUP_CLAIMS
+    # Shared facts amortize their context only when enough independent leaves remain.
+    return 13 if width >= 16 and 8 * shared >= len(pending) and largest < 420 else 8
+
+
 def partition(jobs, plan, targets, *, limit=GROUP_CLAIMS, chars=SOLO_CHARS // 2):
     """Pack adjacent claims bottom-up, then combine small siblings of the same parent.
 
@@ -275,7 +296,9 @@ class ProofBatch:
                     )
                 target, task = context["target"], context["task"]
                 self.drafts[key] = session.call("proof.read")
-                if any(self.drafts[key].get(k) for k in ("parts", "modules", "reuse")):
+                if context.get("matching_statements") or any(
+                    self.drafts[key].get(k) for k in ("parts", "modules", "reuse", "deferred")
+                ):
                     # A resumed task with private helpers needs its full editor.
                     # Leave all assignments intact and regroup on the next pass.
                     h.individual.add(key)
@@ -287,6 +310,9 @@ class ProofBatch:
                     header=target["header"],
                     requires=task.get("children", []),
                 )
+                if context.get("preset_candidates"):
+                    self.claims[key]["preset_candidates"] = context["preset_candidates"]
+                    self.claims[key]["preset_hint"] = context["preset_hint"]
                 for field in ("context", "suffix"):
                     if target.get(field):
                         self.claims[key][field] = target[field]

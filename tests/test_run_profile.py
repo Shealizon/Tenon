@@ -190,6 +190,19 @@ class RunProfileTests(unittest.TestCase):
             self.assertIsNone(roles[k]["api_cents"])
             self.assertTrue(roles[k]["partial"])
 
+    def test_local_denials_and_missing_usage_are_disjoint(self):
+        self.emit("model_request", model="gpt-6.3-astra")
+        self.emit("request_rejected", category="thread_missing", local=True)
+        self.emit("model_result", duration_ms=10, success=False)
+        self.emit("model_request", model="gpt-6.3-astra")
+        self.emit("turn_started", thread_id="t", turn_id="1")
+        self.assertIsNone(model_stats(self.conn, "running", 4)["missing_usage_calls"])
+        self.emit("model_result", duration_ms=12, success=False)
+        stats = model_stats(self.conn, "paused", 4)
+        self.assertEqual((stats["calls"], stats["blocked_calls"], stats["missing_usage_calls"]), (2, 1, 1))
+        self.emit("model_request", model="gpt-6.3-astra")
+        self.assertIsNone(model_stats(self.conn, "paused", 4)["missing_usage_calls"])
+
     def test_only_explicit_local_denial_accounts_for_zero_tokens(self):
         def attempt(local, thread=None):
             self.emit("model_request", model="api:0123456789abcdef:demo")

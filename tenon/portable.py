@@ -39,6 +39,20 @@ def relative_path(name):
     )
 
 
+def extended_path(parent):
+    """Opt in to long paths for local copies and cleanup, without changing stored paths.
+
+    Use only for an already validated, absolute directory. Keep ordinary paths
+    for Git, Lake, persisted configuration and project identity comparisons.
+    """
+    if not isinstance(parent, PureWindowsPath) or not parent.is_absolute() or ".." in parent.parts:
+        return parent
+    path = str(parent)
+    if path.startswith(("\\\\?\\", "\\\\.\\")):
+        return parent
+    return "\\\\?\\UNC\\" + path[2:] if path.startswith("\\\\") else "\\\\?\\" + path
+
+
 def open_local(path, flags, mode=0o600):
     """Open a local file without following a final symlink or blocking on a pipe."""
     if os.name == "nt":
@@ -111,6 +125,17 @@ def unlinked(fd):
     if os.name == "nt":
         return _win32.delete_pending(fd)
     return not os.fstat(fd).st_nlink
+
+
+def file_change_token(fd, info):
+    """Opaque change stamp for an open file. None means caches must be bypassed."""
+    if os.name != "nt":
+        return info.st_ctime_ns
+    # Windows st_ctime can be the creation time, unchanged by in-place edits.
+    try:
+        return _win32.change_time(fd)
+    except OSError:
+        return None
 
 
 def user_id():

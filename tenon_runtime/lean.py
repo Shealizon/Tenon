@@ -8,6 +8,7 @@ proof evidence. No command, import path or external file is a model action.
 from collections import deque
 from contextlib import contextmanager
 from functools import lru_cache
+import hashlib
 import io
 import json
 import os
@@ -21,6 +22,7 @@ from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
 from tenon.hot import Server
+from tenon.portable import open_local
 from .declarations import _DECL, _masked, module_imports, module_name
 from .lean_index import parse_module, resolve_refs
 from .proof import LAKE_FILES, MODULE, ProofError, inside, lake_root, reject_commands
@@ -82,10 +84,19 @@ def _source(root, name, library, *, draft=False):
     return path
 
 
-def _files(root, library, module=None):
+def _files(root, library, module=None, *, strict=False):
+    def incomplete(error):
+        raise error
+
     prefix = module.split(".") if module else []
-    for base, dirs, files in os.walk(root):
+    for base, dirs, files in os.walk(root, onerror=incomplete if strict else None):
         folder = Path(base)
+        if strict:
+            for name in dirs:
+                if not name.startswith("."):
+                    entry = (folder / name).lstat()
+                    if stat.S_ISLNK(entry.st_mode) or getattr(entry, "st_file_attributes", 0) & 0x400:
+                        raise LeanError("Cannot track a linked project directory")
         if prefix:
             tail = prefix[len(folder.relative_to(root).parts) :]
             if tail:
@@ -112,6 +123,8 @@ def _files(root, library, module=None):
             path = folder / name
             if _regular(path):
                 yield path
+            elif strict:
+                raise LeanError("Cannot track a non-regular Lean input")
 
 
 # Parse only files containing a search term. The bounded cache is keyed by
@@ -158,9 +171,34 @@ def _declaration(block, file, library):
 def _fingerprint(root, target):
     # No .tenon registration is required. Reopen when an import or Lake
     # input changes; the target itself lives in the editor overlay.
-    files = [p for p in _files(root, "project") if p != target]
-    files.extend(root / name for name in LAKE_FILES if (root / name).is_file())
-    return {p: (s.st_ino, s.st_size, s.st_mtime_ns) for p in files for s in [p.stat()]}
+    # Creation time on Windows and coarse filesystem clocks cannot distinguish
+    # equal-size rewrites. Only the fallback needs a content pass over this tree.
+    def stamp(path):
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise LeanError("Cannot track a non-regular project input")
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    files = [p for p in _files(root, "project", strict=True) if p != target]
+    for name in LAKE_FILES:
+        path = root / name
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        files.append(path)
+    inputs = {}
+    for path in files:
+        inside(root, path.relative_to(root))
+        before = stamp(path)
+        digest = hashlib.sha256()
+        with os.fdopen(open_local(path, os.O_RDONLY), "rb") as source:
+            for chunk in iter(lambda: source.read(131072), b""):
+                digest.update(chunk)
+        if before != stamp(path):
+            raise LeanInputsChanged("Lean input changed while being read.")
+        inputs[path] = before, digest.digest()
+    return inputs
 
 
 def _position(lines, line, column):
@@ -330,7 +368,14 @@ class LeanTools:
             # Runtime sessions already computed the target's transitive inputs.
             # Standalone editor clients have no plan, so track the whole folder.
             current = revision[1] if revision else lambda: _fingerprint(root, path)
-            inputs = revision[0] if revision else current()
+            try:
+                inputs = revision[0] if revision else current()
+            except (OSError, ValueError, ProofError):
+                self._keep_failed = False
+                if old:
+                    self._servers.pop(key)["server"].close(force=True)
+                    self._cold[key] = ("query_failed", None)
+                raise
             reason = release = None
             if not old:
                 reason, release = self._cold.pop(key, ("first_open", None))
@@ -348,8 +393,20 @@ class LeanTools:
             try:
                 if not old:
                     server.start(root, env=_env(), stderr=subprocess.DEVNULL)
-                    if not revision:  # first Lake invocation may create a manifest
-                        inputs = current()
+                    if not revision:
+                        # Lake may create its manifest, but must not silently
+                        # adopt changed sources or a rewritten configuration.
+                        opened = current()
+                        manifest = root / "lake-manifest.json"
+                        if manifest not in inputs and manifest in opened:
+                            with os.fdopen(open_local(manifest, os.O_RDONLY), "rb") as stream:
+                                raw_manifest = stream.read()
+                            config = json.loads(raw_manifest)
+                            if (isinstance(config, dict) and config.get("packages") == []
+                                    and hashlib.sha256(raw_manifest).digest() == opened[manifest][1]):
+                                inputs[manifest] = opened[manifest]
+                        if inputs != opened:
+                            raise LeanInputsChanged("Lean sources changed during editor startup.")
                 server.timeout = self._remaining(start)
                 raw = old["raw"] if old and old["text"] == text else server.check(text, build_mode="never")
                 # Lake's no-build path reports a missing/outdated import as a

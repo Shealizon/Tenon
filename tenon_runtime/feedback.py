@@ -5,9 +5,14 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
+import secrets
 import sqlite3
+import stat
+import sys
+import unicodedata
 
-from tenon.portable import owned, private_dir, write_private
+from tenon.portable import file_lock, open_local, owned, private, private_dir, write_private
 from . import pilot_images
 from .state import RUN_ID, RunError, check_database, default_home, encode, home_path, now
 
@@ -66,11 +71,57 @@ def _key(home, run):
     return f"{scope}:{run}" if (scope := _scope(home)) else run
 
 
-def _public(row):
+def _panel_id(home, *, create):
+    """Only the public fingerprint leaves the workspace."""
+    path = home_path(home)
+    if create:
+        private_dir(path, parents=True)
+    try:
+        flags = os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
+        fd = open_local(path / ".feedback-key", flags)
+        with os.fdopen(fd, "r+b" if create else "rb", buffering=0) as f:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not private(fd):
+                raise RunError("反馈身份文件权限异常")
+            file_lock(fd, shared=not create)
+            data = f.read(33)
+            if create and not data:
+                data = secrets.token_bytes(32)
+                f.write(data)
+            if len(data) != 32:
+                raise RunError("反馈身份文件损坏")
+    except OSError as exc:
+        raise RunError("无法读取反馈身份，请检查工作区的 .feedback-key") from exc
+    return sha256(data + os.fsencode(os.path.normcase(path))).hexdigest()
+
+
+class _Ledger(sqlite3.Connection):
+    """Preserve legacy run keys and IDs. Bind each scope on its first write."""
+
+    def bind(self, home, scope, write):
+        self.scope = scope
+        if write:
+            self.execute("CREATE TABLE IF NOT EXISTS panels (scope TEXT PRIMARY KEY, panel_id TEXT UNIQUE)")
+        self.identities = {}
+        if (
+            write
+            or self.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='panels'").fetchone()
+        ):
+            self.identities = dict(self.execute("SELECT scope,panel_id FROM panels"))
+        if scope in self.identities:
+            if self.identities[scope] != _panel_id(home, create=False):
+                raise RunError("反馈身份不匹配，请使用原工作区")
+        elif write:
+            self.identities[scope] = _panel_id(home, create=True)
+            self.execute("INSERT INTO panels VALUES(?,?)", (scope, self.identities[scope]))
+
+
+def _public(db, row):
     result = dict(row)
     scope, _, result["run"] = result["run"].rpartition(":")
     if scope:
         result["workspace"] = scope
+    result["panel_id"] = db.identities.get(scope)
     return result
 
 
@@ -87,7 +138,7 @@ def _store(home, *, write=False, table="reports", local=False):
         yield None
         return
     uri = path.as_uri() + ("?mode=rw" if write else "?mode=ro")
-    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db, db:
+    with closing(sqlite3.connect(uri, uri=True, timeout=5, factory=_Ledger)) as db, db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA trusted_schema=OFF")
         if write:
@@ -102,6 +153,9 @@ def _store(home, *, write=False, table="reports", local=False):
                 id INTEGER PRIMARY KEY, feedback_id INTEGER NOT NULL, time TEXT NOT NULL,
                 actor TEXT NOT NULL, previous_status TEXT, status TEXT NOT NULL,
                 previous_priority TEXT, priority TEXT NOT NULL, note TEXT NOT NULL)""")
+            if "discussion" not in {c[1] for c in db.execute("PRAGMA table_info(events)")}:
+                db.execute("ALTER TABLE events ADD COLUMN discussion TEXT")
+            db.execute("CREATE INDEX IF NOT EXISTS issue_history ON events(feedback_id,id)")
             db.execute("""CREATE TABLE IF NOT EXISTS assessments (
                 run TEXT PRIMARY KEY, data TEXT NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS images (
@@ -110,6 +164,7 @@ def _store(home, *, write=False, table="reports", local=False):
             # Concurrent first submission is not committed yet.
             yield None
             return
+        db.bind(home, "" if local else _scope(home), write)
         yield db
 
 
@@ -155,21 +210,288 @@ def read_assessment(home, run):
         return json.loads(row["data"]) if row else None
 
 
-def _get(db, number, run=None):
+def _discussion(event):
+    return json.loads(event["discussion"]) if "discussion" in event.keys() and event["discussion"] else {}
+
+
+def _check_links(db, links):
+    for link in links:
+        if link.startswith("issue:"):
+            _get(db, int(link[6:]))
+
+
+def _terms(items, *, links=False):
+    if not isinstance(items, list) or len(items) > 32:
+        raise RunError("每次最多 32 个标签或关联")
+    result = []
+    for item in items:
+        value = _text(item, "关联" if links else "标签", 300 if links else 50)
+        if links and not re.fullmatch(
+            r"(?:issue:[1-9][0-9]{0,18}|(?:event|entity|commit|branch|diff|fix):\S+)", value
+        ):
+            raise RunError(
+                "请用 issue:编号、event:编号、entity:名称、commit:哈希、branch:分支、diff:范围 或 fix:记录"
+            )
+        if value not in result:
+            result.append(value)
+    return result
+
+
+def _timeline(db, number):
+    from .monitor_data import _visible
+
+    if not hasattr(db, "has_events"):
+        db.has_events = bool(
+            db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone()
+        )
+    if not db.has_events:
+        return dict(revision=0, tags=[], links=[], updates=[])
+    tags, links, updates = [], [], []
+    revision = 0
+    for e in db.execute("SELECT * FROM events WHERE feedback_id=? ORDER BY id", (number,)):
+        revision = e["id"]
+        entry = _discussion(e)
+        public = e["note"].startswith("公开说明：")
+        if (
+            not entry
+            and not public
+            and e["previous_status"] == e["status"]
+            and e["previous_priority"] == e["priority"]
+        ):
+            continue
+        tags = entry.get("tags", tags)
+        links = entry.get("links", links)
+        updates.append(
+            dict(
+                id=revision,
+                time=e["time"],
+                channel=entry.get("channel", e["actor"]),
+                author=entry.get("author", ""),
+                identity=entry.get("identity", "default"),
+                status="unread" if e["status"] in UNREAD else e["status"],
+                previous_status=e["previous_status"],
+                priority=e["priority"],
+                previous_priority=e["previous_priority"],
+                note=_visible(entry.get("message", e["note"][5:] if public else ""), 8192, boundary=None),
+                quote=entry.get("quote"),
+                changes=entry.get("changes", {}),
+            )
+        )
+    return dict(revision=revision, tags=tags, links=links, updates=updates[::-1])
+
+
+def collaborate(home, data, *, channel, verified_actor=None):
+    """Public workspace issue API. Only the trusted host can attest an identity."""
+    if channel not in ("panel", "cli", "workspace", "model") or not isinstance(data, dict):
+        raise RunError("未知反馈渠道")
+    allowed = {"author", "tags", "links", "title", "detail", "evidence", "priority"}
+    creating = "id" not in data
+    if (
+        data.keys()
+        - allowed
+        - (
+            {"run", "category", "request_id"}
+            if creating
+            else {"id", "revision", "status", "message", "quote"}
+        )
+    ):
+        raise RunError("未知反馈字段")
+    author = _text(verified_actor or data.get("author", ""), "署名", 80, optional=True)
+    entry = dict(
+        channel=channel,
+        author=author,
+        identity="verified" if verified_actor else "declared" if author else "default",
+    )
+    for name in ("tags", "links"):
+        if name in data:
+            entry[name] = _terms(data[name], links=name == "links")
+    if creating:
+        # A retry of the same form is idempotent. Independent reports may have identical text.
+        nonce = _text(data.get("request_id", secrets.token_hex(16)), "请求标识", 128)
+        try:
+            payload = json.dumps([entry, nonce, data], sort_keys=True, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise RunError("反馈数据无效") from exc
+        return submit(
+            home,
+            fingerprint="issue:" + sha256(payload.encode()).hexdigest(),
+            run=data.get("run", "global"),
+            source="manual",
+            category=data.get("category", "workflow"),
+            title=data.get("title"),
+            detail=data.get("detail"),
+            evidence=data.get("evidence") or data.get("detail"),
+            priority=data.get("priority", "P3"),
+            discussion=entry,
+        )
+    with _store(home, write=True) as db:
+        number = data["id"]
+        old = _get(db, number)
+        timeline = _timeline(db, number)
+        if type(data.get("revision")) is not int or data["revision"] != timeline["revision"]:
+            raise RunError("反馈已有更新，请重新打开后确认")
+        if "quote" in data:
+            if type(data["quote"]) is not int or not any(
+                e["id"] == data["quote"] for e in timeline["updates"]
+            ):
+                raise RunError("引用的回复不可用")
+            entry["quote"] = data["quote"]
+        entry["message"] = _text(data.get("message", ""), "回复", 8192, optional=True)
+        status = _status(_text(data.get("status", old["status"]), "状态", 24))
+        priority = data.get("priority", old["priority"])
+        if status not in STATUSES or priority not in PRIORITIES:
+            raise RunError("反馈状态或优先级无效")
+        _check_links(db, entry.get("links", []))
+        fields = {
+            key: _text(
+                data.get(key, old[key]), key, 256 if key == "title" else 32768, optional=key == "evidence"
+            )
+            for key in ("title", "detail", "evidence")
+        }
+        # The default evidence repeats the description. Keep it in sync until explicitly replaced.
+        if not fields["evidence"] or (old["detail"] == old["evidence"] and "evidence" not in data):
+            fields["evidence"] = fields["detail"]
+        before = {**old, "tags": timeline["tags"], "links": timeline["links"]}
+        entry["changes"] = {
+            k: [before[k], v]
+            for k, v in {**fields, **entry}.items()
+            if k in ("title", "detail", "evidence", "links", "tags") and before[k] != v
+        }
+        if (
+            not entry["message"]
+            and not entry["changes"]
+            and (status, priority) == (old["status"], old["priority"])
+        ):
+            raise RunError("请填写回复或修改内容")
+        db.execute(
+            "UPDATE reports SET title=?,detail=?,evidence=?,status=?,priority=?,updated=? WHERE id=?",
+            (fields["title"], fields["detail"], fields["evidence"], status, priority, now(), number),
+        )
+        row = _get(db, number)
+        _event(db, row, channel, old, discussion=entry)
+        return row
+
+
+def inbox(home, number=None, *, image=None, query=""):
+    """Public settings view. The workspace, never the request, selects the owner."""
+    from .monitor_data import _visible
+
+    def label(value):
+        return "unread" if value in UNREAD else _status(value)
+
+    if not isinstance(query, str):
+        raise RunError("搜索词需为文本")
+
+    def norm(value):
+        return unicodedata.normalize("NFKC", value).casefold()
+
+    with _store(home) as db:
+        if db:
+            db.execute("BEGIN")
+        if number is None:
+            if not db:
+                return []
+            where, args = _scope_filter(db)
+            matches = None
+            if query:
+                term = norm(_text(query, "搜索", 256))
+                exact = re.fullmatch(r"#\s*([0-9]+)", term)
+                matches = {}
+                for report in db.execute("SELECT * FROM reports r WHERE " + where, args):
+                    key = report["id"]
+                    if exact:
+                        if str(key) == exact[1]:
+                            matches[key] = 0
+                        continue
+                    words = [
+                        report[x] for x in ("title", "detail", "evidence", "suggestion", "goal", "status")
+                    ]
+                    info = _timeline(db, key)
+                    words.extend(info["tags"] + info["links"])
+                    for event in info["updates"]:
+                        words.extend((event["author"], event["channel"], event["note"]))
+                    words.extend([str(key), report["run"].rpartition(":")[2]])
+                    haystack = norm(" ".join(_visible(word, 32768, boundary=None) for word in words))
+                    if all(word in haystack for word in term.split()):
+                        matches[key] = 0 if term == str(key) else 1 if term in haystack else 2
+            rows = [
+                dict(
+                    id=r["id"],
+                    run=r["run"].rpartition(":")[2],
+                    source=r["source"],
+                    title=_visible(r["title"], 256, boundary=None),
+                    status=label(r["status"]),
+                    created=r["created"],
+                    updated=r["updated"],
+                )
+                for r in db.execute(
+                    "SELECT id,run,source,title,status,created,updated FROM reports r WHERE "
+                    + where
+                    + " ORDER BY id DESC",
+                    args,
+                )
+                if matches is None or r["id"] in matches
+            ]
+            if matches is not None:
+                rows.sort(key=lambda r: matches[r["id"]])
+            return rows
+        row = _get(db, number)
+        images = []
+        if (
+            row["source"] in ("pilot", "manual")
+            and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='images'").fetchone()
+        ):
+            images = [
+                r[0]
+                for r in db.execute("SELECT digest FROM images WHERE feedback_id=? ORDER BY rowid", (number,))
+            ]
+        if image is not None:
+            if type(image) is not int or not 0 <= image < len(images):
+                raise RunError("未找到截图")
+            section = "pilot" if row["source"] == "pilot" and not db.scope else "feedback"
+            return pilot_images.read_bytes(_root(home), images[image], section=section)
+
+        def public(value):
+            if isinstance(value, dict):
+                return {k: public(v) for k, v in value.items()}
+            if isinstance(value, list):
+                return [public(v) for v in value]
+            return _visible(value, 32768, boundary=None) if isinstance(value, str) else value
+
+        return dict(
+            **{k: _visible(row[k], 32768, boundary=None) for k in ("detail", "evidence", "suggestion")},
+            status=label(row["status"]),
+            **public(_timeline(db, number)),
+            id=row["id"],
+            title=_visible(row["title"], 256, boundary=None),
+            priority=row["priority"],
+            images=len(images),
+        )
+
+
+def _scope_filter(db):
+    return ("r.run GLOB ?", [db.scope + ":*"]) if db.scope else ("instr(r.run, ':')=0", [])
+
+
+def _get(db, number, run=None, *, aggregate=False):
     if type(number) is not int or not 0 < number < 2**63:
         raise RunError("反馈编号无效")
     row = db.execute("SELECT * FROM reports WHERE id=?", (number,)).fetchone() if db else None
-    if not row or (run is not None and row["run"] != run):
+    if (
+        not row
+        or (run is not None and row["run"] != run)
+        or (not aggregate and row["run"].rpartition(":")[0] != db.scope)
+    ):
         raise RunError("未找到对应反馈")
-    return _public(row)
+    return _public(db, row)
 
 
-def _event(db, row, actor, before=None, note=""):
+def _event(db, row, actor, before=None, note="", *, discussion=None):
     old = before or {}
     db.execute(
         """INSERT INTO events
-        (feedback_id,time,actor,previous_status,status,previous_priority,priority,note)
-        VALUES (?,?,?,?,?,?,?,?)""",
+        (feedback_id,time,actor,previous_status,status,previous_priority,priority,note,discussion)
+        VALUES (?,?,?,?,?,?,?,?,?)""",
         (
             row["id"],
             row["updated"],
@@ -179,20 +501,29 @@ def _event(db, row, actor, before=None, note=""):
             old.get("priority"),
             row["priority"],
             note,
+            encode(discussion) if discussion else None,
         ),
     )
 
 
-def _save_images(db, home, number, images):
-    if not images:
+def _save_images(db, home, number, images, *, files=(), section="pilot"):
+    if not images and not files:
         return
     root = _root(home)
     local = home_path(home)
-    if root != local:
+    manual = {}
+    if files:
+        # Manual reports can only attach explicitly selected files. They never
+        # resolve an image reference into the workspace's private chat store.
+        for path in files:
+            data = pilot_images.read_png_file(path)
+            manual[sha256(data).hexdigest()] = data
+        images = list(manual)
+    if files or root != local:
         # Publish only the images approved with this report. Never open the
         # primary workspace's Pilot store or retain links into another workspace.
         for key in images:
-            data = pilot_images.read_bytes(local, key)
+            data = manual[key] if files else pilot_images.read_bytes(local, key, section=section)
             path = pilot_images.image_path(root, key, section="feedback", create=True)
             if path.exists() or path.is_symlink():
                 pilot_images.read_bytes(root, key, section="feedback")
@@ -215,6 +546,8 @@ def submit(
     goal="",
     fingerprint="",
     images=(),
+    image_files=(),
+    discussion=None,
 ):
     """Return the original report on a retry, preserving operator decisions."""
     run = _key(home, run)
@@ -228,6 +561,8 @@ def submit(
     fingerprint = _text(fingerprint, "去重标识", 512, optional=True)
     if source == "pilot" and not fingerprint.startswith("pilot:"):
         raise RunError("缺少已确认的反馈草案")
+    if image_files and (source != "manual" or len(image_files) > 4):
+        raise RunError("仅手工反馈可指定截图文件，每条最多 4 张")
     if images and (
         source != "pilot"
         or any(not isinstance(k, str) or len(k) != 64 or set(k) - set("abcdef0123456789") for k in images)
@@ -259,15 +594,18 @@ def submit(
         )
         if not result.rowcount:
             return _public(
+                db,
                 db.execute(
                     """SELECT * FROM reports
                 WHERE run=? AND source=? AND goal=? AND fingerprint=?""",
                     (run, source, goal, fingerprint),
-                ).fetchone()
+                ).fetchone(),
             )
         row = _get(db, result.lastrowid)
-        _save_images(db, home, row["id"], images)
-        _event(db, row, source)
+        _save_images(db, home, row["id"], images, files=image_files)
+        if discussion:
+            _check_links(db, discussion.get("links", []))
+        _event(db, row, source, discussion=discussion)
         return row
 
 
@@ -302,6 +640,7 @@ def import_history(home):
     if home_path(home) == _root(home):
         raise RunError("当前工作区已使用本地反馈库，无需导入")
     ids, added, assessments = {}, 0, 0
+    event_ids, threads = {}, {}
     with _store(home, local=True) as src:
         if src is None:
             raise RunError("当前工作区没有旧反馈库")
@@ -329,23 +668,37 @@ def import_history(home):
                 ).lastrowid
                 added += 1
                 if "events" in tables:
-                    dest.executemany(
-                        """INSERT INTO events
-                        (feedback_id,time,actor,previous_status,status,previous_priority,priority,note)
-                        VALUES (?,?,?,?,?,?,?,?)""",
-                        src.execute(
-                            """SELECT ?,time,actor,previous_status,status,previous_priority,priority,note
-                            FROM events WHERE feedback_id=? ORDER BY id""",
-                            (ids[old], old),
-                        ),
-                    )
-                if (
-                    "images" in tables
-                    and row["source"] == "pilot"
-                    and row["fingerprint"].startswith("pilot:")
+                    for event in src.execute("SELECT * FROM events WHERE feedback_id=? ORDER BY id", (old,)):
+                        target = dest.execute(
+                            """INSERT INTO events
+                            (feedback_id,time,actor,previous_status,status,previous_priority,priority,note)
+                            VALUES (:feedback_id,:time,:actor,:previous_status,:status,:previous_priority,:priority,:note)""",
+                            dict(event, feedback_id=ids[old]),
+                        ).lastrowid
+                        event_ids[event["id"]] = target
+                        if entry := _discussion(event):
+                            threads[target] = entry
+                if "images" in tables and (
+                    row["source"] == "manual"
+                    or (row["source"] == "pilot" and row["fingerprint"].startswith("pilot:"))
                 ):
-                    images = src.execute("SELECT digest FROM images WHERE feedback_id=?", (old,))
-                    _save_images(dest, home, ids[old], [r[0] for r in images])
+                    images = src.execute(
+                        "SELECT digest FROM images WHERE feedback_id=? ORDER BY rowid", (old,)
+                    )
+                    section = "feedback" if row["source"] == "manual" else "pilot"
+                    _save_images(dest, home, ids[old], [r[0] for r in images], section=section)
+
+            def relink(values):
+                return [f"issue:{ids[int(x[6:])]}" if x.startswith("issue:") else x for x in values]
+
+            for target, entry in threads.items():
+                if "quote" in entry:
+                    entry["quote"] = event_ids[entry["quote"]]
+                if "links" in entry:
+                    entry["links"] = relink(entry["links"])
+                if "links" in entry.get("changes", {}):
+                    entry["changes"]["links"] = [relink(values) for values in entry["changes"]["links"]]
+                dest.execute("UPDATE events SET discussion=? WHERE id=?", (encode(entry), target))
             if "assessments" in tables:
                 for row in src.execute("SELECT run,data FROM assessments WHERE instr(run, ':')=0"):
                     data = json.loads(row["data"])
@@ -364,6 +717,10 @@ def add_commands(parent, base):
         return commands.add_parser(name, parents=[base], help=label, description=label)
 
     add("import", "从当前工作区旧反馈库导入用户反馈中心，保留原库")
+    issue = add("issue", "查看协作时间线，或使用 --write 从标准输入提交 JSON")
+    issue.add_argument("number", type=int, nargs="?")
+    issue.add_argument("--write", action="store_true")
+    issue.add_argument("--search", default="")
     create = add("add", "为 --run 指定的项目登记反馈")
     create.add_argument("--category", choices=CATEGORIES, required=True)
     create.add_argument("--priority", type=str.upper, choices=PRIORITIES, required=True)
@@ -371,6 +728,14 @@ def add_commands(parent, base):
     create.add_argument("--title", required=True, help="标题")
     create.add_argument("--detail", required=True, help="现象、影响和复现条件")
     create.add_argument("--evidence", required=True, help="事件编号或测量数据")
+    create.add_argument(
+        "--image",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="PNG",
+        help="附加本机 PNG 截图，可重复，最多 4 张，每张不超过 4 MiB",
+    )
     create.add_argument("--suggestion", default="", help="建议措施")
     create.add_argument("--fingerprint", default="", help="相同项目、来源、目标内的去重标识")
     show = add("show", "查看详情并标为已读，JSON 输出默认只读")
@@ -388,9 +753,14 @@ def add_commands(parent, base):
     change.add_argument("--note", default="")
     listing = add("list", "按优先级列出项目反馈")
     listing.add_argument("--latest", type=int, metavar="N", help="按首次登记顺序列出最新的 N 条")
+    listing.add_argument(
+        "--include-local", action="append", type=Path, help="汇总时同时读取指定独立工作区的本地反馈库"
+    )
     log = add("log", "查看登记和处理日志")
     log.add_argument("number", type=int, metavar="ID", nargs="?")
     log.add_argument("--after", type=int, default=0, help="仅查看此序号之后的日志")
+    for query in (listing, log, show):
+        query.add_argument("--all-workspaces", action="store_true", help="在主反馈库只读汇总本机工作区")
     for query in (listing, log):
         query.add_argument("--goal")
         query.add_argument("--source", choices=SOURCES)
@@ -399,7 +769,31 @@ def add_commands(parent, base):
         query.add_argument("--priority", type=str.upper, choices=PRIORITIES)
 
 
-def _rows(db, args, home):
+def _local_workspaces(home):
+    """Only the primary CLI lists sibling installations, never a panel or a practice run."""
+    if (
+        home_path(home) != default_home().resolve()
+        or os.getenv("TENON_FEEDBACK_HOME") == "local"
+        or os.getenv("TENON_PRACTICE") == "1"
+    ):
+        return
+    base = Path.home().resolve() / ".local/share/tenon"
+    for profile in sorted(base.glob("*")):
+        folder = profile / "workspace"
+        try:
+            if (
+                folder.is_dir()
+                and folder.resolve() == folder
+                and private(profile)
+                and private(folder)
+                and (folder / "feedback/history.sqlite3").is_file()
+            ):
+                yield folder
+        except (OSError, RuntimeError):
+            print("已跳过无法检查的独立工作区", file=sys.stderr)
+
+
+def _rows(db, args, home, *, aggregate=False, imported=None):
     log = args.feedback_action == "log"
     latest = getattr(args, "latest", None)
     where, values = [], []
@@ -410,13 +804,17 @@ def _rows(db, args, home):
         if not 0 <= args.after < 2**63:
             raise RunError("请使用有效的日志序号")
         if args.number is not None:
-            _get(db, args.number, run)
+            _get(db, args.number, run, aggregate=aggregate)
             where.append("r.id=?")
             values.append(args.number)
         where.append("e.id>?")
         values.append(args.after)
     if not db:
         return []
+    if not aggregate and run is None:
+        condition, scope_values = _scope_filter(db)
+        where.append(condition)
+        values.extend(scope_values)
     for key in ("run", "goal", "source", "category", "priority", "status"):
         value = run if key == "run" else getattr(args, key)
         if value is not None:
@@ -431,21 +829,70 @@ def _rows(db, args, home):
         sql = """SELECT e.*,r.run,r.goal,r.source,r.category,r.title
                  FROM events e JOIN reports r ON e.feedback_id=r.id"""
     else:
-        sql = """SELECT id,run,goal,source,category,priority,status,title,created,updated FROM reports r"""
+        extra = ",fingerprint" if imported else ""
+        sql = (
+            f"SELECT id,run,goal,source,category,priority,status,title,created,updated{extra} FROM reports r"
+        )
     if where:
         sql += " WHERE " + " AND ".join(where)
     if log:
         sql += " ORDER BY e.id"
     elif latest is not None:
-        sql += " ORDER BY r.id DESC LIMIT ?"
-        values.append(latest)
+        sql += " ORDER BY r.created DESC, r.id DESC"
+        if not imported:
+            sql += " LIMIT ?"
+            values.append(latest)
     else:
         sql += " ORDER BY priority,updated DESC,id DESC"
-    return [_public(row) for row in db.execute(sql, values)]
+    rows = []
+    for record in db.execute(sql, values):
+        row = _public(db, record)
+        if imported and (row["run"], row["source"], row["goal"], row.pop("fingerprint")) in imported:
+            continue
+        rows.append(row)
+        if latest and len(rows) == latest:
+            break
+    return rows
+
+
+def _include_local(db, rows, args, home):
+    explicit = dict.fromkeys(home_path(p) for p in args.include_local or [])
+    folders = dict.fromkeys([*explicit, *_local_workspaces(home)])
+    folders.pop(home_path(home), None)
+    if not folders:
+        return
+    for folder in folders:
+        origin = sha256(os.fsencode(os.path.normcase(folder))).hexdigest()
+        try:
+            with _store(folder, local=True) as other:
+                if not other or (folder not in explicit and "" not in other.identities):
+                    raise RunError("独立工作区没有可读取的反馈库")
+                # Match import_history's unique key even when the primary status has since changed.
+                imported = set()
+                if db and origin in db.identities and db.identities[origin] == other.identities.get(""):
+                    imported = {
+                        (run.partition(":")[2], source, goal, fingerprint)
+                        for run, source, goal, fingerprint in db.execute(
+                            "SELECT run,source,goal,fingerprint FROM reports WHERE run GLOB ?",
+                            (origin + ":*",),
+                        )
+                    }
+                local = _rows(other, args, folder, imported=imported)
+                rows.extend(dict(r, workspace=origin, local=True) for r in local)
+        except (OSError, RunError, sqlite3.Error):
+            if folder in explicit:
+                raise
+            print(f"已跳过不可读取的独立反馈库 {origin[:12]}", file=sys.stderr)
+    rows.sort(key=lambda r: r["created"] if args.latest else r["updated"], reverse=True)
+    if args.latest:
+        del rows[args.latest :]
+    else:
+        rows.sort(key=lambda r: r["priority"])
 
 
 def _origin(row):
-    return (row["workspace"][:12] + "/" if "workspace" in row else "") + row["run"]
+    local = "独立/" if row.get("local") else ""
+    return local + (row["workspace"][:12] + "/" if "workspace" in row else "") + row["run"]
 
 
 def _summary(row):
@@ -636,6 +1083,24 @@ def _followup(home, row):
 
 def command(home, args):
     action = args.feedback_action
+    if action == "issue":
+        import sys
+
+        if (
+            args.run
+            or (args.write and (args.number is not None or args.search))
+            or (args.number is not None and args.search)
+        ):
+            raise RunError("请选择查询编号、--search 或 --write，在 JSON 中指定项目和反馈编号")
+        if args.write:
+            try:
+                body = json.loads(sys.stdin.read(262145))
+            except ValueError as exc:
+                raise RunError("需要有效的反馈 JSON") from exc
+            data = inbox(home, collaborate(home, body, channel="cli")["id"])
+        else:
+            data = inbox(home, args.number, query=args.search)
+        return data, _terminal(encode(data), multiline=True)
     if action == "import":
         if args.run is not None:
             raise RunError("按整个工作区导入，请省略 --run")
@@ -662,6 +1127,7 @@ def command(home, args):
             evidence=args.evidence,
             suggestion=args.suggestion,
             fingerprint=args.fingerprint,
+            image_files=args.image,
         )
     elif action == "set":
         row = update(
@@ -669,25 +1135,40 @@ def command(home, args):
         )
     else:
         mark_read = getattr(args, "mark_read", None)
+        aggregate = getattr(args, "all_workspaces", False)
+        extra = getattr(args, "include_local", None) or []
+        if extra and not aggregate:
+            raise RunError("请在主反馈库结合 --all-workspaces 使用 --include-local")
+        if aggregate:
+            if home_path(home) != _root(home) or args.run is not None or mark_read:
+                raise RunError("跨工作区汇总仅限主反馈库只读使用，请省略 --run 和 --mark-read")
+            mark_read = False
         if mark_read is None:
             mark_read = action == "show" and not getattr(args, "json", True)
         with _store(home, write=mark_read) as db:
             if action in ("list", "log"):
-                rows = _rows(db, args, home)
+                rows = _rows(db, args, home, aggregate=aggregate)
+                if aggregate and action == "list":
+                    _include_local(db, rows, args, home)
                 render = _summary if action == "list" else _line
                 return rows, "\n".join(_terminal(render(r)) for r in rows) or "暂无反馈记录"
-            row = _get(db, args.number, _key(home, args.run) if args.run is not None else None)
+            run = _key(home, args.run) if args.run is not None else None
+            row = _get(db, args.number, run, aggregate=aggregate)
             if mark_read and row["status"] in UNREAD:
                 row = _change(db, row, "read", row["priority"])
-            if row["source"] == "pilot":
-                row["images"] = [
-                    str(
-                        pilot_images.image_path(
-                            _root(home), img[0], section="feedback" if "workspace" in row else "pilot"
-                        )
+            if (
+                row["source"] in ("pilot", "manual")
+                and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='images'").fetchone()
+            ):
+                section = "pilot" if row["source"] == "pilot" and "workspace" not in row else "feedback"
+                paths = [
+                    str(pilot_images.image_path(_root(home), img[0], section=section))
+                    for img in db.execute(
+                        "SELECT digest FROM images WHERE feedback_id=? ORDER BY rowid", (row["id"],)
                     )
-                    for img in db.execute("SELECT digest FROM images WHERE feedback_id=?", (row["id"],))
                 ]
+                if paths or row["source"] == "pilot":
+                    row["images"] = paths
     text = _summary(row)
     if action == "show":
         text += f"\n登记  {row['created']}\n更新  {row['updated']}\n描述  {row['detail']}\n证据  {row['evidence']}"

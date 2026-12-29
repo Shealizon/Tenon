@@ -1,6 +1,7 @@
 """Crash and damaged-file tests using a private project without Lean or Codex."""
 
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -8,7 +9,15 @@ from unittest.mock import patch
 
 from tenon.models import Node, Workspace
 from tenon.store import Store
-from tenon_runtime.proof import META, PENDING, ProofError, ProofProject, recover_workspace_files, write
+from tenon_runtime.proof import (
+    META,
+    PENDING,
+    ProofError,
+    ProofProject,
+    _proof_lock,
+    recover_workspace_files,
+    write,
+)
 
 
 class ProofRecoveryTests(unittest.TestCase):
@@ -42,6 +51,39 @@ class ProofRecoveryTests(unittest.TestCase):
         self.project.plan.write_text("{}")
         self.source.write_bytes(b"uncommitted")
         return marker
+
+    @unittest.skipUnless(os.name == "posix", "fork/exec lease inheritance")
+    def test_transient_fork_lease_retries_before_recovery(self):
+        self.interrupt()
+        # dup shares the open file description, as it would between fork and exec.
+        with _proof_lock(self.root) as fd:
+            inherited = os.fdopen(os.dup(fd), "rb")
+
+        def release(_):
+            self.assertTrue(self.pending.exists())
+            self.assertEqual(self.source.read_bytes(), b"uncommitted")
+            inherited.close()
+
+        with inherited, patch("tenon_runtime.proof.time.sleep", side_effect=release) as wait:
+            ProofProject.open(self.root)
+            wait.assert_called_once()
+        self.assertEqual(self.source.read_bytes(), b"-- input\r\n")
+        self.assertFalse(self.pending.exists())
+
+    def test_active_lease_stays_exclusive_and_wait_is_bounded(self):
+        with patch("tenon_runtime.proof.time.sleep") as wait, _proof_lock(self.root):
+            wait.assert_not_called()
+            with self.assertRaisesRegex(ProofError, "still active"), _proof_lock(self.root):
+                self.fail("entered a second writer")
+            self.assertLess(sum(call.args[0] for call in wait.call_args_list), 0.05)
+            if os.name != "posix":
+                wait.assert_not_called()
+
+    def test_lock_io_error_is_not_retried(self):
+        with patch("tenon_runtime.proof.lease_fd", side_effect=PermissionError) as acquire:
+            with self.assertRaises(PermissionError), _proof_lock(self.root):
+                self.fail("entered without a lease")
+            acquire.assert_called_once()
 
     def test_missing_or_damaged_metadata_and_plan(self):
         old = self.meta.read_bytes()

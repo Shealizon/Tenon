@@ -33,6 +33,21 @@ class HeartbeatTests(unittest.TestCase):
         self.root = Path(tmp.name).resolve()
         self.source = "import Init\ntheorem Main.t (h : True) : True := by\n  exact h\n"
 
+    def test_brief_failure_keeps_invalid_proof_ahead_of_large_dependency_report(self):
+        cause = "goal 未实际引用 Main.kernel"
+        notes = "请复核依赖差异 " + "other 计划 ['a']，直接引用 []。" * 500
+        status = {"goal": "blocked"}
+        log = dict(diff_summary="0/1", friction=cause + "。" + notes)
+        with (
+            patch("tenon.__main__.verify_callers", return_value=(status, log, [])),
+            patch.object(Store, "records", return_value=[]),
+            patch("sys.stdout", new_callable=io.StringIO),
+            patch("sys.stderr", new_callable=io.StringIO) as err,
+        ):
+            self.assertEqual(main(["verify", str(self.root), "--brief"]), 1)
+            self.assertEqual(err.getvalue().strip(), cause)
+            self.assertIn(notes, log["friction"])
+
     def test_one_slot_still_checks_all_callers_without_overlap_with_the_kernel(self):
         checks = {k: f"import Main\nexample : True := Main.{k}" for k in ("a", "b")}
         store = Store(self.root)

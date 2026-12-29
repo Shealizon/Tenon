@@ -18,7 +18,7 @@ from tenon_runtime.declarations import (
     signature_refs,
 )
 from tenon_runtime.lean import LeanTools
-from tenon_runtime.proof import ProofProject
+from tenon_runtime.proof import ProofProject, UnusedInputs
 
 
 def target(name, head, imports="Init"):
@@ -191,8 +191,10 @@ class DefinitionTests(unittest.TestCase):
             self.assertTrue(result["ok"], result)
         finally:
             tools.close()
-        with self.assertRaisesRegex(ProofError, "connect"):
+        with self.assertRaises(UnusedInputs) as rejected:
             p.submit("value", "exact n")
+        self.assertEqual(rejected.exception.inputs, ["main#pick"])
+        self.assertNotIn("proof", p.load_plan().goals["value"])
         p.submit("value", proof)
         p.declare(
             "root",

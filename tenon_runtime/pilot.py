@@ -1,6 +1,7 @@
 """Pilot's local conversations. Project writes require user-confirmed proposals."""
 
 from contextlib import closing, contextmanager, ExitStack
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ from .background import lease, preview, publish, spawn
 from .codex import Codex, CodexCancelled, CodexError, CodexTimeout, CredentialError, DEFAULT_MODEL
 from .commission import validate_documents
 from .monitor_data import _local_owner, _read, _visible
+from .scope import readable_math, validate_math_text
 from .slots import SlotsChanged, model_slot
 from .state import FINISHED, LIVE, RunError, check_database, encode, now, record
 
@@ -208,6 +210,10 @@ def _store(home):
                     if columns and column not in columns:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
                 db.execute("PRAGMA user_version=9")
+            if version < 10:
+                if not any(r["name"] == "handoff" for r in db.execute("PRAGMA table_info(threads)")):
+                    db.execute("ALTER TABLE threads ADD COLUMN handoff INTEGER NOT NULL DEFAULT 0")
+                db.execute("PRAGMA user_version=10")
             yield db
 
 
@@ -300,6 +306,43 @@ def check_quota(home, run, *, executable="codex", slot_index=None, model=None, r
     raise RunError("无法确认订阅剩余额度，未调用模型")
 
 
+def _history_excerpt(message, query, terms):
+    """Bound the reply without losing a formula or a second, distant hit."""
+    from .pilot_tools import folded
+    from .source import formula_hit, formula_tokens
+
+    text = " ".join(message.split())
+    if len(text) <= 140:
+        return text
+    formula = formula_tokens(query.strip())
+    if formula:
+        rank, pos = formula_hit(formula, text)
+        if rank:
+            start = max(0, pos - 8)
+            return text[start : start + 140]
+    body = folded(text)
+    terms = [t for t in terms if re.search(r"\w", t) and not re.fullmatch("[a-z]", t)] or terms
+    # Choose the most informative hit, irrespective of the order of the query.
+    positions = [body.find(t) for t in sorted(terms, key=lambda t: (-len(t), t))]
+
+    def original(pos):
+        if len(body) == len(text):
+            return pos
+        for at, ch in enumerate(text):
+            pos -= len(folded(ch))
+            if pos < 0:
+                return at
+        return 0
+
+    first = max(0, original(positions[0]) - 20)
+    for pos in positions[1:]:
+        if abs(pos - positions[0]) > 100:
+            other = max(0, original(pos) - 12)
+            return text[first : first + 80] + " … " + text[other : other + 57]
+    start = max(0, original(min(positions)) - 14)
+    return text[start : start + 140]
+
+
 def _summary(row):
     return dict(
         id=row["id"],
@@ -385,12 +428,15 @@ def _branch(db, row, before, title, quotes=()):
                            AND instr(names, '"quote":')""",
         (new["id"],),
     ).fetchall()
-    if quoted or quotes:
+    if quoted or quotes or row["handoff"]:
         old_ids = db.execute(
             "SELECT id FROM messages WHERE thread=? AND id<? ORDER BY id", (row["id"], before)
         )
         new_ids = db.execute("SELECT id FROM messages WHERE thread=? ORDER BY id", (new["id"],))
         mapping = {a[0]: b[0] for a, b in zip(old_ids, new_ids)}
+        if row["handoff"]:
+            boundary = max((v for k, v in mapping.items() if k <= row["handoff"]), default=0)
+            db.execute("UPDATE threads SET handoff=? WHERE id=?", (boundary, new["id"]))
 
         def rebase(refs):
             for ref in refs:
@@ -503,6 +549,8 @@ def _messages(db, thread, before=None):
     messages = []
     for m in reversed(rows[:_PAGE]):
         item = {k: m[k] for k in ("id", "role", "time", "text")}
+        if item["role"] == "pilot":
+            item["text"] = readable_math(item["text"])
         if m["unread"]:
             item["unread"] = True
         refs = json.loads(m["names"] or "[]")
@@ -544,7 +592,9 @@ def _files(db, thread, *, limit=8):
     # new project silently if the conversation has exceeded intake limits.
     files = {}
     for row in db.execute(
-        "SELECT id,names FROM messages WHERE thread=? AND files IS NOT NULL ORDER BY id DESC", (thread,)
+        """SELECT id,names FROM messages WHERE thread=? AND id>(SELECT handoff FROM threads WHERE id=?)
+        AND files IS NOT NULL ORDER BY id DESC""",
+        (thread, thread),
     ):
         if all(f["name"] in files for f in json.loads(row["names"] or "[]") if "name" in f):
             continue
@@ -556,8 +606,47 @@ def _files(db, thread, *, limit=8):
     return list(reversed(list(files.values())[: limit + 1]))
 
 
+def _draft_scope(home, run, thread):
+    # Partition tab-local drafts without disclosing paths or credentials. This
+    # is a freshness guard only. Project ownership is checked on every read.
+    return sha256(encode([str(home), run, thread, connections.account_ref(home)]).encode()).hexdigest()
+
+
+def _draft_documents(home, files):
+    """Resolve an explicitly selected edition again at the point of use."""
+    if not isinstance(files, list) or len(files) > 8:
+        raise RunError("最多可添加 8 个文件")
+    result = []
+    for item in files:
+        if not isinstance(item, dict) or "shelf" not in item:
+            result.append(item)
+            continue
+        ref, alias = item["shelf"], item.get("name")
+        if (
+            not isinstance(ref, dict)
+            or not all(isinstance(ref.get(k), str) and ref[k] for k in ("id", "edition", "digest", "name"))
+            or ("raw" in ref and not isinstance(ref["raw"], str))
+            or not isinstance(alias, str)
+        ):
+            raise RunError("请重新选择文献")
+        from .reference_library import dispatch as shelf
+
+        doc = shelf(home, dict(ref, action="attachment", draft=False))
+        if Path(alias).suffix.lower() != Path(doc["name"]).suffix.lower():
+            raise RunError("请保留附件的文件类型")
+        result.append({k: v for k, v in dict(doc, name=alias).items() if k in ("name", "content", "origin")})
+    return result
+
+
 def _view(db, row, config, before=None, *, home):
     messages, more = _messages(db, row["id"], before)
+    if row["id"] and row["handoff"]:
+        for message in messages:
+            if message["id"] <= row["handoff"]:
+                message["prior_connection"] = True
+                card = message.get("card") or {}
+                if not card.get("applied") and (card.get("action") or card.get("proposal")):
+                    message.pop("card", None)
     if not row["run"]:
         from .pilot_projects import link_claims
 
@@ -571,6 +660,7 @@ def _view(db, row, config, before=None, *, home):
         status = "preparing"
     return dict(
         thread=_summary(row),
+        draft_scope=_draft_scope(home, row["run"], row["id"]),
         messages=messages,
         more=more,
         status=status,
@@ -640,6 +730,8 @@ def request_replan(journal, expected, request):
             not _local_owner(journal.path, db)
             or row["state"] != expected
             or config.get("revision", 1) != request["revision"]
+            or not row["progress"].get("blocked")
+            or row["progress"].get("ready")
             or "recheck" not in _actions(journal.path, db, row, pending, config.get("owner") == "llm")
         ):
             raise RunError("项目状态已变化，请刷新后重试")
@@ -783,6 +875,8 @@ def _complete(db, thread, task, *, result=None, error=""):
     task.update(stage="failed" if error else "ready", finished=now(), error=error)
     if result:
         task["result"] = result
+        if result.get("unchanged"):
+            task["stage"] = "published"
     updated = db.execute(
         """UPDATE threads SET preset=?,pending=NULL,pid=NULL,updated=?
                             WHERE id=? AND pending=?""",
@@ -858,10 +952,16 @@ class _Preparation:
                     "groups",
                     "curator",
                     "focus",
+                    "public_count",
                 )
             }
             result.update({k: len(r[k]) for k in ("dependencies", "internal", "extra", "reused")})
             result["added"] = len(r["diff"]["added"])
+            result.update(
+                unchanged=r.get("unchanged", False),
+                summary_changed=r.get("summary_changed", False),
+                regrouped=r.get("regrouped", 0),
+            )
         except RunError as exc:
             error = _visible(str(exc), 360) or "预设整理失败"
         except Exception:
@@ -933,6 +1033,23 @@ def _organize(home, db, run, thread, data, config):
         ):
             raise RunError("请选择有效的整理范围")
         request = dict(request, run=run)
+    if "name" in request:
+        name = presets._text(request["name"], 80, "预设名")
+        with presets._db(home) as catalog:
+            presets._unique(catalog, name)
+    # A superseded attempt is read-only. Keep only the preview pointer and
+    # display fields in its original message, not the draft or the source.
+    if old and (prior := old.get("result")):
+        preview = {k: prior[k] for k in ("id", "version", "dependencies", "public_count", "reused")}
+        preview["selected"] = len(prior["selected"])
+        preview["focus"] = [f["label"] for f in prior.get("focus", []) if not f["dependency"]]
+        if old["stage"] != "published":
+            preview.update(token=prior["token"], expires=prior["expires"])
+        db.execute(
+            """UPDATE messages SET card=json_set(card,'$.preview',json(?))
+               WHERE thread=? AND role='curator' AND json_extract(card,'$.key')=?""",
+            (encode(preview), thread, old["key"]),
+        )
     label = {"basic": "整理基础命题", "direct": "直接保存", "all": "整理全项目"}[request["mode"]]
     if not thread:
         title = "预设 · " + str(request.get("name") or label)[:66]
@@ -1163,6 +1280,26 @@ def _feedback(home, db, row, data):
     return card
 
 
+def _transfer(db, home, row, project, config):
+    """Consent binds an idle transcript and the exact destination settings, never a provider thread."""
+    if row["pending"] or row["preset"] or row["archived"] or not row["session_model"]:
+        return None
+    defaults = connections.defaults(home)
+    active = connections.connection_id(defaults["model"])
+    if connections.compatible(active, row["session_model"]):
+        return None
+    if (
+        row["run"]
+        and not connections.compatible(active, config.get("model"), config.get("role_models"))
+        and (not project or project["state"] not in FINISHED)
+    ):
+        return None
+    latest = db.execute("SELECT MAX(id) FROM messages WHERE thread=?", (row["id"],)).fetchone()[0]
+    if not latest:
+        return None
+    return dict(version=defaults["version"], previous=row["session_model"], thread=row["id"], through=latest)
+
+
 def dispatch(home, data, *, language=None):
     """Workspace owner interaction. A thread never grants project access."""
     if not isinstance(data, dict) or not isinstance(data.get("action"), str):
@@ -1174,6 +1311,10 @@ def dispatch(home, data, *, language=None):
     if not isinstance(run, str) or not isinstance(key, str):
         raise RunError("无效的对话位置")
     _, project, config = _project(home, run)
+    if command == "read" and data.get("scope_only") is True:
+        # Before moving an attachment or text, check the active profile without
+        # loading a transcript. The send transaction still validates it again.
+        return dict(draft_scope=_draft_scope(home, run, key))
     if run and command == "send" and (not project or project["state"] not in FINISHED):
         connections.require_active(home, config.get("model"), config.get("role_models"))
     if command in (
@@ -1193,7 +1334,15 @@ def dispatch(home, data, *, language=None):
     if command == "search":
         from .pilot_tools import search
 
-        return search(home, run, data.get("query"), data.get("scope"), offset=data.get("offset", 0))
+        return search(
+            home,
+            run,
+            data.get("query"),
+            data.get("scope"),
+            offset=data.get("offset", 0),
+            catalog=True,
+            probe=data.get("probe") is True,
+        )
     with _store(home) as db:
         if command == "settings":
             if "access" in data:
@@ -1207,10 +1356,18 @@ def dispatch(home, data, *, language=None):
                     raise RunError("请选择空闲的普通对话")
                 current = _model_settings(db, config, home)
                 model = data["session_model"] or current["model"]
-                if model not in choices or not connections.compatible(
-                    connections.active_id(home), row["session_model"]
-                ):
-                    raise RunError("请选择当前连接下的模型。跨连接请新建对话。")
+                active = connections.active_id(home)
+                if model not in choices or not connections.compatible(active, model):
+                    raise RunError("请选择当前连接下的模型")
+                if "transfer" in data or not connections.compatible(active, row["session_model"]):
+                    ticket = _transfer(db, home, row, project, config)
+                    if not ticket or ticket != data.get("transfer") or not data["session_model"]:
+                        raise RunError("对话或模型连接已变化，请在对话助手设置中重新确认")
+                    connections.defaults(home, version=ticket["version"])
+                    db.execute(
+                        "UPDATE threads SET handoff=?,review_version=NULL,error='',model_thread=NULL WHERE id=?",
+                        (ticket["through"], key),
+                    )
                 level = connections.effort(home, model, data.get("session_effort"))
                 if not data["session_model"] and "session_effort" not in data:
                     level = current["effort"]
@@ -1245,6 +1402,7 @@ def dispatch(home, data, *, language=None):
                 settings.update(
                     session_model=row["session_model"],
                     session_effort=row["session_effort"],
+                    transfer=_transfer(db, home, row, project, config),
                     session_editable=not row["pending"]
                     and not row["preset"]
                     and connections.compatible(connections.active_id(home), row["session_model"]),
@@ -1270,13 +1428,12 @@ def dispatch(home, data, *, language=None):
                 ORDER BY favorite DESC,updated DESC,rowid DESC""",
                 (run,),
             )
-            if not terms:
-                return dict(threads=[_summary(r) for r in rows])
-            db.create_function("matches_query", 1, matches)
+            if terms:
+                db.create_function("matches_query", 1, matches)
             found = []
             for row in rows:
                 item = _summary(row)
-                if not matches(row["title"]):
+                if terms and not matches(row["title"]):
                     hit = db.execute(
                         """SELECT text FROM messages WHERE thread=? AND matches_query(text)
                         ORDER BY id DESC LIMIT 1""",
@@ -1284,10 +1441,10 @@ def dispatch(home, data, *, language=None):
                     ).fetchone()
                     if not hit:
                         continue
-                    start = max(0, folded(hit[0]).find(terms[0]) - 20)
-                    item["match"] = hit[0][start : start + 140]
+                    item["match"] = _history_excerpt(hit[0], q, terms)
                 found.append(item)
-            return dict(threads=found)
+            # The client lists unsent local drafts alongside real threads.
+            return dict(threads=found, draft_scope=_draft_scope(home, run, ""))
         if command not in (
             "new",
             "read",
@@ -1317,6 +1474,8 @@ def dispatch(home, data, *, language=None):
         if command not in ("new", "read", "send") and not key:
             raise RunError("请选择对话")
         if command == "send":
+            if "draft_scope" in data and data["draft_scope"] != _draft_scope(home, run, key):
+                raise RunError("对话或账号已变更，请刷新后重新确认草稿")
             nonce = data.get("request_id")
             if nonce is not None:
                 if not isinstance(nonce, str) or not nonce or len(nonce) > 128:
@@ -1374,6 +1533,22 @@ def dispatch(home, data, *, language=None):
             if {"image": data.get("image")} not in images:
                 raise RunError("该消息未附上此图片")
             return {"url": pilot_images.read(home, data["image"])}
+        if (
+            row["handoff"]
+            and command
+            in (
+                "confirm_archive",
+                "undo_archive",
+                "confirm_action",
+                "guide",
+                "confirm_feedback",
+                "edit_feedback",
+                "cancel_feedback",
+                "organize",
+            )
+            and (type(data.get("at")) is not int or data["at"] <= row["handoff"])
+        ):
+            raise RunError("切换连接前的操作已失效，请重新提出")
         if command in ("confirm_archive", "undo_archive"):
             from .pilot_archive import confirm
 
@@ -1400,7 +1575,11 @@ def dispatch(home, data, *, language=None):
                 )
                 return dict(ok=True)
             state = _task(row)
-            if state and state["key"] == data.get("key") and state["stage"] in ("ready", "failed", "expired"):
+            if (
+                state
+                and state["key"] == data.get("key")
+                and state["stage"] in ("ready", "failed", "expired", "published")
+            ):
                 state["seen"] = True
                 db.execute("UPDATE threads SET preset=? WHERE id=?", (encode(state), key))
             return dict(ok=True)
@@ -1452,6 +1631,8 @@ def dispatch(home, data, *, language=None):
                     question = _at(db, row, previous and previous["id"], ("user",))
                 else:
                     question = _at(db, row, data[change], ("user",))
+                if question["id"] <= row["handoff"]:
+                    raise RunError("请在新连接下重新发送问题和需要的附件")
                 saved = json.loads(question["files"] or "[]")
                 refs = json.loads(question["names"] or "[]")
                 images = [f for f in refs if "image" in f]
@@ -1474,6 +1655,11 @@ def dispatch(home, data, *, language=None):
                     )
                     key = row["id"]
             if not change or change == "replace_at":
+                if "claim_revision" in data and (
+                    not run or data["claim_revision"] != config.get("revision", 1)
+                ):
+                    raise RunError("项目版本已变化，请重新选择命题")
+                files = _draft_documents(home, files)
                 images = pilot_images.attach(home, data, images)
             if (
                 not isinstance(text, str)
@@ -1522,7 +1708,7 @@ def dispatch(home, data, *, language=None):
             model = row["session_model"] or defaults["model"]
             effort = row["session_effort"] if row["session_model"] else defaults["effort"]
             if connections.connection_id(model) != connections.active_id(home):
-                raise RunError("此对话绑定其他模型连接。请新建对话，或切回原连接后继续。")
+                raise RunError("此对话绑定其他模型连接。请在设置的「对话助手」中切换，或切回原连接。")
             token = "turn_" + uuid.uuid4().hex
             fields = ("mode_explicit", "environment", "system_env", "mode", "preset")
             pid = _start(
@@ -1813,6 +1999,20 @@ class _Request:
             if self.review is not None:
                 settings["access"] = "read"
             history, _ = _messages(db, self.key)
+            opener = None
+            if row["handoff"] and not session and len(history) > 13:
+                # Keep the user's original request across a confirmed switch,
+                # even when the transcript is paged. Never restore its attachments.
+                opener = db.execute(
+                    "SELECT role,substr(text,1,1100) AS text FROM messages "
+                    "WHERE thread=? AND role='user' AND id<? ORDER BY id LIMIT 1",
+                    (self.key, history[-13]["id"]),
+                ).fetchone()
+            if row["handoff"]:
+                history = [
+                    {k: m[k] for k in ("id", "role", "time", "text")} if m["id"] <= row["handoff"] else m
+                    for m in history
+                ]
             files = _files(db, self.key)
             task = _task(row)
             self.previous = drafts.latest(db, self.key)
@@ -1887,7 +2087,10 @@ class _Request:
             if not self.run:
                 guide += HOME_GUIDE_EN if english else HOME_GUIDE
             guide += conversation
-            prompt = guide + encode(tools.context(history, fresh=not session))
+            initial = tools.context(history, fresh=not session)
+            if opener:
+                initial["history"].insert(0, dict(opener))
+            prompt = guide + encode(initial)
             repaired = False
             for step in range(8):
                 while True:
@@ -1916,7 +2119,8 @@ class _Request:
                 self.images = ()
                 if self.cancel.is_set():
                     raise CodexCancelled("已取消")
-                reply = _visible(response["message"].strip(), 20000, boundary=None, chat=True)
+                original = _visible(response["message"], 20000, boundary=None, chat=True)
+                reply = readable_math(original).strip()
                 op = response["action"]
                 kind = op["kind"]
                 if kind in (
@@ -1968,6 +2172,23 @@ class _Request:
                             else "本次为最后一次回复，请直接给出结果。\n"
                         )
                     prompt = conversation + instruction + encode(feedback)[:14000]
+                    continue
+                task_card = kind in ("create", "amend") or (kind == "suggest" and op.get("name") == "amend")
+                try:
+                    if task_card:
+                        validate_math_text(op["value"])
+                    elif kind == "reply" and not repaired and step < 7:
+                        validate_math_text(original)
+                except RunError:
+                    if repaired or step == 7:
+                        raise
+                    repaired = True
+                    self.stream = uuid.uuid4().hex
+                    prompt = conversation + (
+                        "Correct JSON escapes in formulas. Preserve negations and quantifiers, then resubmit."
+                        if english
+                        else "请更正公式的 JSON 转义，保留否定与量词，重新提交。"
+                    )
                     continue
                 if kind == "create":
                     self._phase("thinking", "draft", self.preview)

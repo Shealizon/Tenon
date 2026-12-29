@@ -16,6 +16,7 @@ _DOI = re.compile(r"\b10\.\d{4,9}/[^\s{}<>\"'，；]+", re.I)
 _ARXIV = re.compile(r"(?<![\w./])(" + documents._ARXIV + r")(?![\w/])", re.I)
 _URL = re.compile(r"https://[^\s<>\[\]{}\"'，；]+")
 _BIB = re.compile(r"(?im)^[ \t]*@\w+[ \t]*[{(]")
+_BIB_KEY = re.compile(r"(?i)^@\w+\s*[{(]\s*([^,\s{}]{1,200})\s*,")
 _RIS = re.compile(r"(?m)^TY  - ")
 _NUMBERED = re.compile(r"(?m)^[ \t]*(?:\[[^\]\n]{1,16}\]|\d{1,4}[.)][ \t]+(?=\S)|\\bibitem\b)")
 
@@ -96,11 +97,36 @@ def _bibfields(text):
         pos += 1
 
 
+def _ungroup(value):
+    """Remove just a complete outer BibTeX group. Keep TeX, math and raw records intact."""
+    if value.startswith("{") and value.endswith("}"):
+        depth = 0
+        for m in re.finditer(r"\\.|[{}]", value):
+            depth += (m[0] == "{") - (m[0] == "}")
+            if not depth:
+                if m.end() == len(value):
+                    return value[1:-1].strip()
+                break
+    return value
+
+
+def _authors(value):
+    # A corporate author can itself contain " and ".
+    depth = start = 0
+    for m in re.finditer(r"\\.|[{}]| and ", value, re.I):
+        depth += (m[0] == "{") - (m[0] == "}")
+        if not depth and m[0].lower() == " and ":
+            yield _ungroup(value[start : m.start()])
+            start = m.end()
+    yield _ungroup(value[start:])
+
+
 def _describe(text):
     fields, authors = {}, []
     if _BIB.match(text):
         fields = dict(_bibfields(text))
-        authors = re.split(r"\s+and\s+", fields.get("author", ""))
+        authors = list(_authors(fields.get("author", "")))
+        fields["title"] = _ungroup(fields.get("title", ""))
     elif _RIS.match(text):
         for code, val in re.findall(r"(?m)^([A-Z0-9]{2})  - (.+)$", text):
             if code in ("AU", "A1"):
@@ -123,6 +149,7 @@ def _describe(text):
         title = quoted[1] if quoted else _NUMBERED.sub("", text).strip()
     return dict(
         text=text[:4000],
+        **({"key": match[1]} if (match := _BIB_KEY.match(text)) else {}),
         title=" ".join(title.split())[:350],
         authors=[a[:140] for a in authors if a][:32],
         year=year[0] if year else "",

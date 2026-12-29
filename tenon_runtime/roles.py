@@ -291,6 +291,8 @@ class Roles:
         if tool == "role.tools" and task is None and workspace is None:
             return spec
         if not _matches(scopes, task, workspace):
+            if tool == "task.refute" and actor.name.startswith(("manager:", "director:")):
+                raise RunError("任务或工作区超出授权范围。分层 Manager 只能为本层任务申请否定检验，读取子项不授予写权限。")
             raise RunError("任务或工作区超出授权范围")
         return spec
 

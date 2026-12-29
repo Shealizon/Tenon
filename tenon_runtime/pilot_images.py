@@ -75,6 +75,17 @@ def _png(data):
     raise RunError("图片损坏或格式不受支持，请重新选择图片")
 
 
+def read_png_file(path):
+    """Validate an explicitly selected local PNG using the browser upload rules."""
+    with os.fdopen(open_local(path, os.O_RDONLY), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise RunError("请选择普通 PNG 文件")
+        data = stream.read(_LIMIT + 1)
+    if len(data) > _LIMIT:
+        raise RunError("单张图片不能超过 4 MiB")
+    return _png(base64.b64encode(data).decode("ascii"))
+
+
 def image_path(home, key, *, section="pilot", create=False):
     if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key):
         raise RunError("图片编号无效")

@@ -90,13 +90,15 @@ class PublicationPolicyTests(unittest.TestCase):
 
     def test_exact_missing_generated_module_is_isolated_without_losing_siblings(self):
         job = self.jobs[-1]
-        module = self.project.targets[job["goal"]]["file"][:-5].replace("/", ".")
-        message = f"warning: unrelated import\nerror: unknown module '{module}'"
-        with patch.object(self.s, "_submit") as submit:
-            self.s._isolate_ready(self.jobs, ProofError(message))
-        self.assertEqual(submit.call_args.args[0]["id"], job["id"])
-        self.assertTrue(submit.call_args.kwargs["isolated"])
-        self.assertEqual(self.db.pending(), self.jobs)
+        path = self.project.targets[job["goal"]]["file"]
+        module = path[:-5].replace("/", ".")
+        windows = path.replace("/", "\\")
+        for detail in (f"unknown module '{module}'", f".\\{windows}:2:3: Unknown identifier"):
+            with self.subTest(detail=detail), patch.object(self.s, "_submit") as submit:
+                self.s._isolate_ready(self.jobs, ProofError(f"warning: unrelated import\nerror: {detail}"))
+                self.assertEqual(submit.call_args.args[0]["id"], job["id"])
+                self.assertTrue(submit.call_args.kwargs["isolated"])
+                self.assertEqual(self.db.pending(), self.jobs)
 
     def test_writer_reads_one_plan_and_caps_under_pressure(self):
         with (

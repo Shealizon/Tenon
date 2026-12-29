@@ -22,6 +22,59 @@ class DiagnosticRecoveryTests(unittest.TestCase):
     setUp = policy.SchedulingJournalTests.setUp
     reopen = policy.SchedulingJournalTests.reopen
 
+    def test_legacy_idle_review_requires_new_related_evidence(self):
+        with self.db.connect(write=True) as db:
+            db.execute("UPDATE run SET config=json_remove(config, '$.strategy')")
+        sup = self.reopen()
+        sup.project.block("child", "interface")
+        self.db.event(
+            "tool_call",
+            "manager:child",
+            actor_type="llm",
+            role="manager",
+            task="child",
+            tool="task.block",
+            reason="interface",
+            outcome="success",
+        )
+        with patch.object(
+            sup.agents, "diagnose", return_value=dict(decision="replan", message="check")
+        ) as call:
+            self.db.event("interface_repaired", "system:verifier", goal="problem")
+            self.assertFalse(sup._review_idle())
+            call.assert_not_called()
+            self.db.event("interface_repaired", "system:verifier", goal="child")
+            self.assertTrue(sup._review_idle())
+            self.assertFalse(sup._review_idle())
+            call.assert_called_once()
+            self.assertNotIn("blocked", sup.project.load_plan().items["child"])
+
+    def test_history_requires_live_ledger_and_actual_reference(self):
+        p = self.sup.project
+        p.submit("child", "rfl")
+        # Model a revised commission. The verified Lean workspace is retained
+        # but the old theorem no longer appears in the plan or targets.
+        plan = p.load_plan().data
+        del plan["goals"]["child"]
+        plan["goals"]["problem"] = dict(statement="parent")
+        p.plan.write_text(json.dumps(plan))
+        del p.targets["child"]
+        dst = p.targets["problem"]
+        dst["header"] = dst["header"].replace("import Main.Seed", "import Init")
+        p._save()
+        args = dict(goal="problem", modules=[], reuse=["Main.seed"])
+        self.assertIn("import Main.Seed", p.extended(**args)["header"])
+        path = p.root / "main" / self.child["file"]
+        source = path.read_text()
+        path.write_text(source + "\n-- stale")
+        with self.assertRaisesRegex(RuntimeError, "只能复用"):
+            p.extended(**args)
+        path.write_text(source)
+        with self.assertRaisesRegex(RuntimeError, "未实际使用"):
+            p.submit(proof="rfl", **args)
+        p.submit(proof="exact Main.seed", **args)
+        self.assertEqual(p.load_plan().states["problem"], "done")
+
     def test_idle_review_reopens_only_documented_manager_blocks_once(self):
         p = self.sup.project
         p.block("child", "math")
@@ -80,7 +133,7 @@ class DiagnosticRecoveryTests(unittest.TestCase):
             patch.object(sup, "_deliver", side_effect=AssertionError("unexpected delivery")),
         ):
             sup.run()
-        self.assertEqual(self.db.info()["state"], "blocked", self.db.info()["detail"])
+        self.assertEqual(self.db.info()["state"], "paused", self.db.info()["detail"])
         self.assertEqual(len(self.db.rows("SELECT id FROM events WHERE kind='partial_verified'")), 2)
         self.assertFalse(self.db.rows("SELECT id FROM events WHERE kind='model_request'"))
         sup = self.reopen()

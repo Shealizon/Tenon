@@ -137,3 +137,31 @@ class ModelViewTests(unittest.TestCase):
         self.assertEqual(view["32k-64k"]["turns"], 1)
         self.assertNotIn("cold_break_even_pct", view["64k+"])
         self.assertEqual(context_costs([[(100, 50, model)], [(80000, 0, model)]]), {})
+
+    def test_route_order_guide_is_scoped_and_survives_continuation(self):
+        task = dict(id="top", kind="claim", action="compose", children=["z", "a", "x"])
+        view = dict(task=task, manager=dict(level=1), target={"decl": "Main.top"})
+        tools = [TOOLS["task.context"].public()]
+
+        def build(ctx, continuation):
+            return manager_request(
+                dict(state="waiting"), {"top": ctx}, [], [], [], None, "",
+                tools=tools, continuation=continuation, native=True,
+            )
+
+        for continued in (False, True):
+            plain, schema = build(view, continued)
+            for current in (dict(task, premises=["a"]), dict(task, action="waiting")):
+                text, shape = build(dict(view, task=current), continued)
+                self.assertIn("task.children 的原顺序", text)
+                self.assertEqual(schema, shape)
+                self.assertTrue(_matches(
+                    dict(kind="task.context", task="top"), shape["properties"]["action"]
+                ))
+            self.assertNotIn("task.children 的原顺序", plain)
+            for ctx in (
+                dict(view, task=dict(task, action="replan", premises=["a"])),
+                dict(view, task=dict(task, action="waiting", children=["x"])),
+                dict(view, manager=None, task=dict(task, action="waiting")),
+            ):
+                self.assertNotIn("task.children 的原顺序", build(ctx, continued)[0])

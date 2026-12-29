@@ -38,7 +38,7 @@ def _slot():
         _SLOTS.release()
 
 
-# macOS provides PDFKit. Read only the embedded text layer, one page at a time.
+# macOS provides PDFKit. Read only bibliographic fields and the text layer.
 # PDF bytes enter on stdin and never become executable arguments or script text.
 _PDFKIT = r"""
 ObjC.import('Foundation')
@@ -48,6 +48,19 @@ if(!doc || !doc.js) throw Error('invalid')
 if(doc.isLocked) throw Error('locked')
 if(doc.pageCount>2000) throw Error('tooLarge')
 const out=$.NSFileHandle.fileHandleWithStandardOutput
+"""
+_PDFKIT_INFO = r"""
+let info=''
+try {
+  for(const key of ['Title','Author']) {
+    const value=ObjC.unwrap(doc.documentAttributes.objectForKey(key))
+    if(typeof value==='string' && value.length<=4096)
+      info+=key+': '+value.replace(/[\r\n\f]/g,' ')+'\n'
+  }
+} catch (_) {}
+out.writeData($(info+'\f').dataUsingEncoding($.NSUTF8StringEncoding))
+"""
+_PDFKIT_TEXT = r"""
 for(let i=0; i<doc.pageCount; ++i) {
   const page=ObjC.unwrap(doc.pageAtIndex(i).string)||''
   out.writeData($(page.replace(/\f/g,' ')+'\f').dataUsingEncoding($.NSUTF8StringEncoding))
@@ -65,17 +78,14 @@ os.execv(sys.argv[1],sys.argv[1:])
 """
 
 
-def _pages(payload):
+def _validate_pdf(payload):
     if not (payload.startswith(b"%PDF-") and b"%%EOF" in payload[-8192:]):
         raise RunError("PDF 文件无效，请检查文件或改用 .tex 原稿")
     if len(payload) > PDF_LIMIT:
         raise RunError("PDF 文件不能超过 32 MiB")
-    if sys.platform == "darwin":
-        command = ["/usr/bin/osascript", "-l", "JavaScript", "-e", _PDFKIT]
-    elif executable := shutil.which("pdftotext"):
-        command = [str(Path(executable).resolve()), "-enc", "UTF-8", "-eol", "unix", "-", "-"]
-    else:
-        raise RunError("未找到 pdftotext，请安装 Poppler 或上传文本原稿")
+
+
+def _extract(payload, command, limit):
     try:
         with tempfile.TemporaryDirectory(prefix="tenon-pdf-") as folder:
             env = dict(HOME=folder, TMPDIR=folder, PATH="/usr/bin:/bin", LC_ALL="C")
@@ -97,38 +107,96 @@ def _pages(payload):
                 )
                 out.seek(0)
                 err.seek(0)
-                raw = out.read(_TEXT_LIMIT + 1)
+                raw = out.read(limit + 1)
                 failure = err.read(4096)
     except subprocess.TimeoutExpired as exc:
         raise RunError("PDF 解析超时，请拆分文档") from exc
     except OSError as exc:
         raise RunError("本机 PDF 解析器不可用，请上传文本原稿") from exc
-    if len(raw) > _TEXT_LIMIT or b"tooLarge" in failure:
+    if len(raw) > limit or b"tooLarge" in failure:
         raise RunError("PDF 超过 2000 页或文本超过 10 MiB，请拆分文档")
     if proc.returncode:
         if b"locked" in failure or b"password" in failure.lower():
             raise RunError("PDF 已加密，请先解锁")
         raise RunError("无法读取 PDF，请检查文件或改用 .tex 原稿")
+    return raw.decode("utf-8", "replace").replace("\0", "")
+
+
+def _pdf_fields(text):
+    fields = {}
+    for key, raw in re.findall(r"(?m)^(Title|Author):([^\n\f]*)", text):
+        value = " ".join(raw.split())
+        if (
+            not value.isprintable()
+            or "�" in value
+            or not any(c.isalpha() for c in value)
+            or re.fullmatch(
+                r"untitled(?: document)?\d*|unknown|anonymous|未命名|无标题|.*\.(pdf|docx?)", value, re.I
+            )
+            or re.match(r"^(?:/|[a-z]:[\\/]|file:|Microsoft Word - )", value, re.I)
+        ):
+            continue
+        if key == "Title" and len(value) <= 500:
+            fields["title"] = value
+        if key == "Author" and len(value) <= 4096:
+            names = [x.strip() for x in re.split(r"[;；、]|\s+and\s+", value) if x.strip()]
+            if names and len(names) <= 80 and all(len(x) <= 320 for x in names):
+                fields["authors"] = names
+    return fields
+
+
+def _pdfkit(script):
+    return ["/usr/bin/osascript", "-l", "JavaScript", "-e", _PDFKIT + script]
+
+
+def pdf_metadata(payload):
+    """Read only document properties for an existing PDF. Missing tools are optional."""
+    _validate_pdf(payload)
+    if sys.platform == "darwin":
+        command = _pdfkit(_PDFKIT_INFO)
+    elif executable := shutil.which("pdfinfo"):
+        command = [str(Path(executable).resolve()), "-enc", "UTF-8", "-"]
+    else:
+        return {}
+    return _pdf_fields(_extract(payload, command, 65536))
+
+
+def _pages(payload, metadata):
+    _validate_pdf(payload)
+    if sys.platform == "darwin":
+        raw = _extract(payload, _pdfkit(_PDFKIT_INFO + _PDFKIT_TEXT), _TEXT_LIMIT + 65536)
+        fields, _, raw = raw.partition("\f")
+        metadata.update(_pdf_fields(fields))
+    elif executable := shutil.which("pdftotext"):
+        command = [str(Path(executable).resolve()), "-enc", "UTF-8", "-eol", "unix", "-", "-"]
+        raw = _extract(payload, command, _TEXT_LIMIT)
+        try:
+            metadata.update(pdf_metadata(payload))
+        except RunError:
+            pass  # Poppler's optional metadata reader must never block a readable transcript.
+    else:
+        raise RunError("未找到 pdftotext，请安装 Poppler 或上传文本原稿")
     # osascript appends a newline after its final result. Preserve blank pages
     # so that Pilot's page references agree with the PDF viewer.
-    return raw.decode("utf-8", "replace").replace("\0", "").rstrip("\r\n").removesuffix("\f").split("\f")
+    return raw.rstrip("\r\n").removesuffix("\f").split("\f")
 
 
 def parse_pdf(payload, *, allow_empty=False):
+    metadata = {}
     with _slot():
-        pages = _pages(payload)
+        pages = _pages(payload, metadata)
     if len(pages) > _PAGES:
         raise RunError("PDF 超过 2000 页，请拆分文档")
     if not any(p.strip() for p in pages):
         if allow_empty:
-            return dict(content="", pages=len(pages), arxiv=None)
+            return dict(content="", pages=len(pages), arxiv=None, pdf_meta=metadata)
         raise RunError("PDF 没有可提取的文字层，暂不支持扫描件 OCR，请改用 TeX 或文本")
     content = "\n\n".join(f"【PDF 第 {i} 页】\n{page.strip()}" for i, page in enumerate(pages, 1))
     if len(content.encode()) > _TEXT_LIMIT:
         raise RunError("解析文本超过 10 MiB，请拆分文档")
     # Detect only first-page stamps, not arbitrary citations elsewhere.
     match = _STAMP.search(pages[0])
-    return dict(content=content, pages=len(pages), arxiv=match[1] if match else None)
+    return dict(content=content, pages=len(pages), arxiv=match[1] if match else None, pdf_meta=metadata)
 
 
 class _NoRedirect(HTTPRedirectHandler):

@@ -11,7 +11,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from tenon_runtime import monitor_data, pilot, pilot_projects, pilot_web, references
-from tenon_runtime.pilot_tools import PilotTools
+from tenon_runtime.pilot_tools import PilotTools, _mathlib_hits, search
 from tenon_runtime.state import Journal, RunError, encode, now
 
 
@@ -42,6 +42,423 @@ class HomeProjectTests(TestCase):
 
     def inspect(self, *args, **kw):
         return self.tools.lookup(self.op(*args, **kw))["result"]
+
+    def test_lean_excerpt_is_bound_to_project_revision_and_actual_negation(self):
+        tools = PilotTools(self.home, self.run, [], "Proof")
+        tools.view["goals"]["a"].update(proof_status="refuted")
+        tools.view["goals"]["a-refutation"] = dict(
+            decl="Main.negative", proof="main#a-refutation", children=[]
+        )
+        source = dict(
+            name="Main.negative", file="Main/A.lean", code="theorem Main.negative : True := by trivial"
+        )
+        with patch.object(pilot_projects.monitor_library.Library, "goal", return_value=source) as read:
+            data = tools.lookup(dict(kind="read", key="a"))
+            read.assert_called_once_with(self.run, "a-refutation")
+            self.assertEqual(data["lean"]["lines"], [source["code"]])
+            self.assertIn("Main.negative", tools.private_results[0])
+            op = self.op("lean", key="a-refutation")
+            for invalid in (dict(run="unrelated"), dict(key="no-such-claim"), dict(section="chat")):
+                with self.assertRaises(RunError):
+                    tools.lookup(op | invalid)
+            read.assert_called_once()
+            tools.view["revision"] = 8
+            with self.assertRaisesRegex(RunError, "声明已变更"):
+                tools.lookup(op)
+            with patch.object(monitor_data, "_local_owner", return_value=False):
+                with self.assertRaises(RunError):
+                    tools.lookup(op)
+
+    def test_indexed_negation_keeps_direction_across_project_scopes(self):
+        from tenon_runtime import graph
+
+        goal = dict(kind="leaf", statement="A", proof_status="refuted")
+        bound = dict(file="A.lean", decl="Main.neg", workspace="main", refutes="a", kind="leaf")
+        (self.db.project / ".proof-project.json").write_text(encode(dict(targets={"a-refutation": bound})))
+        view = dict(goal="a", goals={"a": goal, "a-refutation": bound}, integrity="")
+        block = dict(
+            workspace="main",
+            file="A.lean",
+            id="block",
+            name="Main.neg",
+            kind="theorem",
+            keyword="theorem",
+            status="verified",
+            goals=["a-refutation"],
+            owners=["a-refutation"],
+        )
+        view["external_blocks"] = graph.external_blocks(view, graph.number(view), [block])
+        with (
+            patch.object(monitor_data, "claim_index", return_value=view),
+            patch.object(pilot_projects.monitor_library.Library, "read", return_value=dict(blocks=[block])),
+        ):
+            for scope in ("project", "projects"):
+                for query in ("M01", "Main.neg", "neg"):
+                    for key in ("a", "removed"):
+                        view["goal"] = key
+                        (hit,) = search(self.home, self.run, query, scope, view=view, catalog=True)["results"]
+                        self.assertEqual(
+                            (hit["refutes"], hit["status"], hit["key"]), ("a", "refuted", "block")
+                        )
+                        self.assertEqual(hit["archived"], key != "a")
+        for change in (dict(status="draft"), dict(file="Changed.lean"), dict(stale=True)):
+            self.assertFalse(graph.external_blocks(view, graph.number(view), [block | change]))
+
+    def test_search_keeps_math_intact_at_both_excerpt_boundaries(self):
+        equation = "$" + "x+" * 50 + "y=0$"
+        for statement, query, expected in (
+            ("开头" * 300 + equation, "", 0),
+            ("开头" * 300 + equation + "命中" + "末尾" * 350, "命中", 0),
+            ("开头" * 300 + equation + "末尾" * 350, "y", 2),
+            ("$" + "a+" * 500 + "命中$" + "末尾" * 350, "命中", 0),
+        ):
+            view = dict(goal="a", goals={"a": dict(kind="leaf", statement=statement)}, integrity="")
+            (item,) = search(self.home, self.run, query, "project", view=view)["results"]
+            self.assertLessEqual(len(item["statement"]), 640)
+            self.assertEqual(item["statement"].count("$"), expected)
+            self.assertIn(query, item["statement"])
+
+    def test_catalog_titles_and_short_names_only_expose_visible_claims(self):
+        self.goals["a"]["statement"] = "每个自然数加倍后都不小于原数。"
+        self.goals["hidden"]["statement"] = "隐藏的倍增证据"
+        (self.db.project / "plan.json").write_text(encode(dict(goals=self.goals)))
+        targets = {
+            k: dict(workspace="main", file=f"{k}.lean", decl=f"{namespace}.weak")
+            for k, namespace in (("a", "Main"), ("b", "Other"), ("hidden", "Private"))
+        }
+        targets["a"]["modules"] = [dict(file="Helper.lean", decl="Main.Helper")]
+        (self.db.project / ".proof-project.json").write_text(encode(dict(targets=targets)))
+        self.db.event("commission", scope=dict(items=[dict(goal="a", short_name="倍增下界")]))
+
+        def hits(q, catalog=True):
+            return search(self.home, "", q, "projects", catalog=catalog)["results"]
+
+        for q in ("每个自然数加倍后都不小于原数", "倍增下界", "Main.weak", "MAIN.we", "Main.Helper"):
+            self.assertEqual([i["key"] for i in hits(q)], ["a"])
+        self.assertEqual({i["decl"] for i in hits("weak")}, {"Main.weak", "Other.weak"})
+        self.assertFalse(hits("隐藏的倍增证据"))
+        self.assertFalse(hits("weak", catalog=False))
+        with patch.object(monitor_data, "_local_owner", return_value=False):
+            self.assertFalse(hits("weak"))
+            self.assertFalse(hits("倍增下界"))
+        with patch.object(monitor_data, "claim_index") as fetch:
+            self.assertFalse(hits("no_such_name"))
+            self.assertFalse(hits("Unknown.weak"))
+            fetch.assert_not_called()
+
+    def test_qualified_search_retains_plan_bindings_without_dynamic_targets(self):
+        root = self.db.project
+        self.goals["a"]["proof"] = "main#old"
+        (root / "plan.json").write_text(encode(dict(goals=self.goals)))
+        (root / ".proof-project.json").write_text(encode(dict(targets={})))
+        nodes = root / "main/.tenon/nodes.json"
+        nodes.parent.mkdir(parents=True)
+        nodes.write_text(encode([dict(id="old", lean_decl_name="Earlier.bound")]))
+        (hit,) = search(self.home, "", "Earlier.bound", "projects", catalog=True)["results"]
+        self.assertEqual((hit["key"], hit["decl"]), ("a", "Earlier.bound"))
+
+    def test_external_inventory_reserves_module_numbers_and_skips_private_declarations(self):
+        root = self.db.project
+        (root / "main").mkdir()
+        (root / "main/A.lean").write_text(
+            "def Main.A : Nat := 0\nprivate theorem hiddenResult : True := by trivial\n"
+            "theorem Main.available : True := by trivial\n"
+        )
+        target = dict(
+            workspace="main",
+            file="Z.lean",
+            decl="Main.Z",
+            header="theorem Main.Z : True := by",
+            modules=[dict(file="Helper.lean", decl="Main.Helper", header="def Main.Helper : Nat := by")],
+        )
+        (root / ".proof-project.json").write_text(
+            encode(
+                dict(
+                    plan="plan.json",
+                    workspaces=["main"],
+                    targets={"a": target},
+                )
+            )
+        )
+        with self.db.connect(write=True) as db:
+            db.execute("UPDATE run SET config=json_set(config, '$.reuse', 'previous')")
+        index = monitor_data.claim_index(self.home, self.run)
+        sources = {row["decl"]: row["display_id"] for row in index["external_blocks"]}
+        self.assertEqual(sources["Main.A"], "D02")
+        self.assertIn("Main.available", sources)
+        self.assertNotIn("hiddenResult", sources)
+        (hit,) = search(self.home, "", "Main.available", "projects", catalog=True)["results"]
+        self.assertEqual((hit["kind"], hit["decl"]), ("block", "Main.available"))
+        self.assertNotIn(
+            "external_blocks", monitor_data.claim_index(self.home, self.run, include_dependencies=False)
+        )
+
+    def test_formula_preserves_order_case_repetition_and_visible_scope(self):
+        self.goals["a"]["statement"] = "证明 (a + b) + 1 = (b + a) + 1。"
+        self.goals["b"]["statement"] = "任意自然数 a 和 b，a + b = b + a。"
+        self.goals["hidden"]["statement"] = "a + b = a + b"
+        (self.db.project / "plan.json").write_text(encode(dict(goals=self.goals)))
+        for scope in ("project", "projects"):
+
+            def keys(q):
+                hits = search(self.home, self.run, q, scope, catalog=True)["results"]
+                return [v["key"] for v in hits if v["kind"] == "claim"]
+
+            for text in (
+                "(a + b) + 1 = (b + a) + 1",
+                "(a+b)+1=(b+a)+1",
+                "（a＋b）＋1＝（b＋a）＋1",
+                "（a＋b）＋１＝（b＋a）＋１",
+                "(a＋b）+1=（b+a)+1",
+            ):
+                self.assertEqual(keys(text), ["a"])
+            self.assertEqual(keys("a+b=b+a"), ["b"])
+            self.assertEqual(keys("a + b = b + a"), ["b"])
+            for q in ("a+b=a+b", "A+b=b+a", "aa+b=b+a", "a+b=b+aa"):
+                self.assertFalse(keys(q))
+        with patch.object(monitor_data, "claim_index") as fetch:
+            search(self.home, "", "a+b=b+a", "projects")
+            fetch.assert_not_called()
+
+    def test_visible_lean_signature_search_only_returns_the_matched_header(self):
+        header = "theorem Main.swap (a b : Nat) : a + b = b + a"
+        targets = {
+            key: dict(
+                workspace="main", file=f"{key}.lean", decl="Main.swap", header=text + " := by secret_body"
+            )
+            for key, text in {
+                "a": header,
+                "b": header.replace("Nat", "Int"),
+                "hidden": header.replace("Nat", "Rat"),
+            }.items()
+        }
+        (self.db.project / ".proof-project.json").write_text(encode(dict(targets=targets)))
+        for scope in ("project", "projects"):
+
+            def hits(text):
+                return search(self.home, self.run, text, scope, catalog=True)["results"]
+
+            for text in (header, "(a b : Nat) : a+b=b+a", "（a b：Nat）：a＋b＝b＋a"):
+                (item,) = hits(text)
+                self.assertEqual((item["key"], item["statement"]), ("a", header))
+                self.assertNotIn("header", item)
+                self.assertNotIn("secret_body", encode(item))
+            for text in (
+                "(a b : Rat) : a+b=b+a",
+                "theorem Main.swap (a b : Int) : a+b=a+b",
+                "theorem Main.swap (a b : Nat) : a + b = b",
+                "(a b : nat) : a+b=b+a",
+                "a₁+b=b+a",
+            ):
+                self.assertEqual(hits(text), [])
+            self.assertEqual({i["key"] for i in hits("Main.swap")}, {"a", "b"})
+            with patch.object(monitor_data, "_local_owner", return_value=False):
+                if scope == "projects":
+                    self.assertFalse(hits(header))
+        self.assertFalse(search(self.home, self.run, header, "projects")["results"])
+
+    def test_project_catalog_search_respects_ownership_and_model_scope(self):
+        index = {
+            "goals": {
+                "a": dict(decl="Main.answer", display_id="T01", statement="A"),
+                "b": dict(decl="Main.answer_refutation", refutes="a"),
+            }
+        }
+        with patch.object(monitor_data, "claim_index", return_value=index) as fetch:
+
+            def query(text):
+                return search(self.home, "", text, "projects", catalog=True)["results"]
+
+            self.assertFalse(
+                self.tools.lookup(dict(kind="lookup", scope="projects", query="Main.answer"))["results"]
+            )
+            self.assertFalse(query("ordinary"))
+            fetch.assert_not_called()
+            for text in ("Main.answer", "Main.answer_refutation", "t01"):
+                (item,) = query(text)
+                self.assertEqual((item["kind"], item["run"], item["key"]), ("claim", self.run, "a"))
+            with patch.object(monitor_data, "_local_owner", return_value=False):
+                self.assertFalse(query("Main.answer"))
+
+    def test_catalog_keeps_reused_claims_and_legacy_source_blocks_separate(self):
+        pin = dict(name="Natural", version=1)
+        index = dict(
+            goals={"a": dict(decl="Main.answer", display_id="T01", statement="A")},
+            proof_dependencies=dict(nodes={"prior": dict(decl="Main.old", display_id="L01")}),
+            external_blocks=[dict(id="lib", display_id="T02", decl="Main.even", preset=pin)],
+        )
+        with patch.object(monitor_data, "claim_index", return_value=index) as fetch:
+            imports = dict(public={"Main.even": {}})
+            (self.db.project / ".proof-project.json").write_text(encode(dict(imports=imports)))
+            for term in ("t02", "Main.even", "even"):
+                (item,) = search(self.home, self.run, term, "projects", catalog=True)["results"]
+                self.assertEqual((item["kind"], item["key"], item["preset"]), ("block", "lib", pin))
+            (prior,) = search(self.home, self.run, "L01", "projects", catalog=True)["results"]
+            self.assertEqual((prior["kind"], prior["key"]), ("claim", "prior"))
+            fetch.assert_called_with(self.home, self.run, include_dependencies=True)
+            with patch.object(monitor_data, "_local_owner", return_value=False):
+                self.assertFalse(search(self.home, self.run, "T02", "projects", catalog=True)["results"])
+            fetch.reset_mock()
+            self.assertFalse(search(self.home, self.run, "T02", "projects")["results"])
+            fetch.assert_not_called()
+
+    def test_mathlib_short_name_confirms_all_candidates_before_substrings(self):
+        with patch("tenon_runtime.pilot_tools.LeanTools") as mock:
+            tools = mock.return_value
+            longer = {"name": "Finset.sum_range_succ_mul_sum_range_succ"}
+            tools.search.return_value = dict(
+                results=[
+                    {"matches": [longer]},
+                    {
+                        "matches": [
+                            dict(name=f"{ns}.prod_range_succ", module="Mathlib.Basic")
+                            for ns in ("Finset", "List", "FalseHit")
+                        ]
+                    },
+                ]
+            )
+            tools.types.return_value = dict(
+                diagnostics=[],
+                results=[
+                    dict(name="Finset.sum_range_succ", type="first"),
+                    dict(name="List.sum_range_succ", type="second"),
+                    dict(name="FalseHit.sum_range_succ", error="unavailable"),
+                ],
+            )
+            hits = _mathlib_hits(self.home, "sum_range_succ", probe=False)
+            self.assertEqual(
+                [i["name"] for i in hits], ["Finset.sum_range_succ", "List.sum_range_succ", longer["name"]]
+            )
+            self.assertEqual(tools.search.call_args.kwargs["queries"], ["sum_range_succ", "prod_range_succ"])
+            tools.types.assert_called_once_with(
+                self.home,
+                ["Finset.sum_range_succ", "List.sum_range_succ", "FalseHit.sum_range_succ"],
+                header="import Mathlib.Basic",
+            )
+            tools.definition.assert_not_called()
+
+    def test_mathlib_short_name_outranks_unqualified_prefix(self):
+        hits = [dict(name=name, file=None, line=None, text="x") for name in ("foo_extra", "Finset.foo")]
+        with (
+            patch("tenon_runtime.pilot_tools.monitor_report.workspace", return_value=self.home),
+            patch("tenon_runtime.pilot_tools._mathlib_hits", return_value=hits),
+        ):
+            results = search(self.home, self.run, "foo", "mathlib")["results"]
+            self.assertEqual([r["decl"] for r in results], ["Finset.foo", "foo_extra"])
+
+    def test_exact_mathlib_cache_is_local_success_only_and_tracks_imports(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        query = "Finset.sum_range_succ"
+        package = self.home / ".lake/packages/mathlib"
+        files = [
+            self.home / "lean-toolchain",
+            self.home / "lake-manifest.json",
+            package / "Mathlib/Basic.lean",
+            package / ".lake/build/lib/lean/Mathlib/Basic.olean",
+        ]
+        for path in files:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("original")
+        with patch("tenon_runtime.pilot_tools.LeanTools") as mock:
+            tools = mock.return_value
+            tools.search.return_value = dict(
+                results=[
+                    {"matches": []},
+                    {"matches": [dict(name="Finset.prod_range_succ", module="Mathlib.Basic")]},
+                ]
+            )
+            tools.definition.return_value = dict(ok=False, matches=[])
+            self.assertEqual(_mathlib_hits(self.home, query, probe=False), [])
+            tools.definition.return_value = dict(ok=True, type="good", matches=[])
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                hits = list(pool.map(lambda _: _mathlib_hits(self.home, query), range(4)))
+            self.assertEqual(tools.search.call_count, 2)
+            self.assertEqual(tools.definition.call_count, 2)
+            hits[0][0]["text"] = "altered"
+            self.assertEqual(_mathlib_hits(self.home, query)[0]["text"], "good")
+            for index, path in enumerate(files, 3):
+                path.write_text("updated revision")
+                _mathlib_hits(self.home, query)
+                self.assertEqual(tools.definition.call_count, index)
+            _mathlib_hits(self.home / "other", query)
+            self.assertEqual(tools.definition.call_count, 7)
+
+    def test_qualified_mathlib_name_reuses_only_confirmed_signature_for_same_revision(self):
+        with (
+            patch("tenon_runtime.pilot_tools.LeanTools") as mock,
+            patch("tenon_runtime.pilot_tools._mathlib_revision", return_value="v1") as stamp,
+        ):
+            tools = mock.return_value
+            longer = dict(name="Finset.sum_range_succ_long")
+            tools.search.return_value = dict(
+                results=[
+                    dict(matches=[longer]),
+                    dict(
+                        matches=[
+                            dict(name=f"{ns}.prod_range_succ", module="Mathlib." + ns)
+                            for ns in ("Finset", "List")
+                        ]
+                    ),
+                ]
+            )
+            tools.types.return_value = dict(
+                diagnostics=[],
+                results=[
+                    dict(name="Finset.sum_range_succ", type="sum"),
+                    dict(name="List.sum_range_succ", type="list"),
+                ],
+            )
+            _mathlib_hits(self.home, "sum_range_succ")
+            query = "Finset.sum_range_succ"
+            first, suffix = _mathlib_hits(self.home, query)
+            self.assertEqual((first["text"], suffix), ("sum", longer))
+            tools.definition.assert_not_called()
+            stamp.return_value = "v2"
+            tools.definition.return_value = dict(ok=True, type="updated", matches=[])
+            self.assertEqual(_mathlib_hits(self.home, query)[0]["text"], "updated")
+            tools.definition.assert_called_once()
+
+    def test_generated_mathlib_declaration_needs_exact_lean_confirmation(self):
+        query = "Finset.sum_range_succ"
+        with patch("tenon_runtime.pilot_tools.LeanTools") as mock:
+            tools = mock.return_value
+            longer = {"name": query + "_mul_sum_range_succ"}
+
+            def results(*args, **kwargs):
+                return dict(
+                    results=[
+                        {"matches": [longer]},
+                        {"matches": [dict(name="Finset.prod_range_succ", module="Mathlib.Finset.Basic")]},
+                    ]
+                )
+
+            tools.search.side_effect = results
+            tools.definition.return_value = dict(ok=True, type="checked by Lean", matches=[])
+            self.assertEqual(_mathlib_hits(self.home, query, probe=False)[0]["name"], query)
+            tools.definition.assert_called_once_with(
+                self.home, query, library="mathlib", header="import Mathlib.Finset.Basic"
+            )
+            tools.definition.return_value = dict(ok=False, type="unusable", matches=[])
+            self.assertEqual(_mathlib_hits(self.home, query), [longer])
+            tools.definition.reset_mock()
+            tools.search.side_effect = None
+            tools.search.return_value = dict(results=[dict(matches=[])])
+            for text in ("Finset.part", "Bad.name; #check foo"):
+                self.assertEqual(_mathlib_hits(self.home, text, probe=False), [])
+            tools.definition.assert_not_called()
+            tools.close.assert_called()
+
+    def test_installed_mathlib_search_does_not_rebind_workspace(self):
+        from tenon_runtime import presets
+
+        with (
+            patch("tenon_runtime.pilot_tools.monitor_report.workspace") as project,
+            patch.object(presets, "mathlib_environment", side_effect=RunError("missing")),
+        ):
+            with self.assertRaisesRegex(RunError, "本机 Mathlib"):
+                search(self.home, self.run, "Finset.card", "system_mathlib")
+            project.assert_not_called()
 
     def test_scope_readonly_and_sources(self):
         original = self.db.database.read_bytes()

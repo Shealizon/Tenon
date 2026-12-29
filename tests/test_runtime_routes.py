@@ -168,6 +168,31 @@ class RouteTests(unittest.TestCase):
         self.assertIn("shared", plan.projects["main"].closure("right", actual=True))
         self.assertNotIn("import Main.shared", p.targets["left"]["header"])
 
+    def test_narrow_completed_split_keeps_history_and_requires_real_calls(self):
+        p = self.p
+        p.route("left", "split", [child("needed"), child("unused")], steps=[])
+        p.submit("needed", "trivial")
+        p.submit("unused", "trivial")
+        old = p.load_plan().items["unused"]
+        body = p.root / "main/Main/unused.lean"
+        previous = body.read_bytes()
+        with self.assertRaisesRegex(ProofError, "路线变更原因"):
+            p.route("left", "adjust", ["needed"], steps=[])
+        change = p.route("left", "adjust", ["needed"], steps=[], reason="only needed is used")
+        self.assertEqual(change["detached"], ["unused"])
+        plan = p.load_plan()
+        self.assertEqual(plan.items["unused"], old)
+        self.assertEqual(body.read_bytes(), previous)
+        self.assertEqual(plan.items["left"]["routes"][-1]["children"], ["needed", "unused"])
+        self.assertNotIn("import Main.unused", p.targets["left"]["header"])
+        from tenon_runtime.proof import UnusedInputs
+
+        with self.assertRaises(UnusedInputs) as raised:
+            p.submit("left", "trivial")
+        self.assertEqual(raised.exception.inputs, ["main#needed"])
+        p.submit("left", "exact Main.needed")
+        self.assertEqual(p.load_plan().states["left"], "done")
+
     def test_replan_can_release_a_verified_shared_input_without_orphaning_it(self):
         p = self.p
         p.route("left", "reuse", ["right"], steps=[])

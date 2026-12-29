@@ -229,7 +229,7 @@ def parser():
     pause.add_argument("--after-step", action="store_true", help="等待在途任务交接后暂停，保留队列")
     resume = add("resume", "只恢复指定的同一轮", wait=True)
     resume.add_argument("--extra-turns", type=positive, default=0)
-    resume.add_argument("--recheck", action="store_true", help="只重验已有成果，不派发证明任务")
+    resume.add_argument("--recheck", action="store_true", help="仅本地核验已有成果或可恢复候选，不调用模型")
     resume.add_argument("--plan-task", help="单独恢复被上层阻塞的规划分支，保留上层阻塞与其余任务")
     fresh = resume.add_mutually_exclusive_group()
     fresh.add_argument("--fresh-agents", action="store_true", help="原会话不可用时重建角色，保留本轮工作")
@@ -709,6 +709,11 @@ def main(argv=None):
     ) as exc:
         if args.json:
             error = {"error": str(exc)}
+            if args.command == "preset" and args.operation == "install":
+                from .presets import MathlibInstallError
+
+                if isinstance(exc, MathlibInstallError):
+                    error["diagnostic"] = exc.diagnostic
             if hasattr(exc, "current"):
                 error["current"] = exc.current
             print(encode(error), file=sys.stderr)

@@ -82,12 +82,20 @@ def resource_failure(returncode, output):
     )
 
 
+def located_errors(output):
+    """Match both Lake and Lean locations, retaining columns and diagnostic offsets."""
+    # Lake prefixes 'error:' to the file, whereas Lean puts it after the column.
+    for hit in re.finditer(
+        r"^(error: )?((?:[A-Za-z]:[\\/])?[^:\n]+):(\d{1,10}):(\d{1,10}): (.+)$", output, re.MULTILINE
+    ):
+        if hit[1] or hit[5].startswith(("error: ", "error(")):
+            yield hit
+
+
 def lean_errors(output):
     """Yield located errors, ignoring Lake traces and warnings for other modules."""
-    # Lake prefixes 'error:' to the file, whereas Lean puts it after the column.
-    for hit in re.finditer(r"^(error: )?([^:\n]+):(\d{1,10}):\d+: (.+)$", output, re.MULTILINE):
-        if hit[1] or hit[4].startswith(("error: ", "error(")):
-            yield hit[2], int(hit[3]), hit[4].removeprefix("error: ")
+    for hit in located_errors(output):
+        yield hit[2], int(hit[3]), hit[5].removeprefix("error: ")
 
 
 def heartbeat_timeout(output, file="<stdin>", limit=200000):
@@ -210,6 +218,25 @@ def probe_source():
     )
 
 
+def _import_probe(modules, imported):
+    # One command for the whole preset. Only encode signatures actually used
+    # by the audited declarations. Keep the shared proof-body cache unchanged.
+    return f"""
+run_cmd do
+  let env ← getEnv
+  let mut used : NameSet := {{}}
+  for key in "{' '.join(modules)}".splitOn " " do
+    let some c := env.find? key.toName | continue
+    used := used ++ c.getUsedConstantsAsSet
+  for key in "{' '.join(imported)}".splitOn " " do
+    unless used.contains key.toName do continue
+    let some c := env.find? key.toName | continue
+    let some idx := env.getModuleIdxFor? c.name | continue
+    let mod := env.header.moduleNames[idx.toNat]!
+    IO.println ("TENON_IMPORTED " ++ (Json.mkObj (("module", toJson mod.toString) :: TenonProbe.header c)).compress)
+"""
+
+
 def inspect(root, targets, phases=None, external=(), after_build=None, *, incremental=False, export=False):
     """A build callback may return a final check to run before accepting audit rows."""
 
@@ -247,7 +274,10 @@ def inspect(root, targets, phases=None, external=(), after_build=None, *, increm
     for name in sorted(external):
         if not NAME.fullmatch(name) or name in modules:
             raise ValueError(f"Invalid or ambiguous imported declaration: {name}")
-        source.append("#tenonImported " + name)
+        if not isinstance(external, dict):
+            source.append("#tenonImported " + name)
+    if isinstance(external, dict):
+        source.append(_import_probe(modules, external))
     for name, mod in modules.items():
         hint = ' "' + bodies.get(name, "") + '"' if mod in keys else ""
         source += ["#print axioms " + name, "#tenon " + name + hint]
@@ -263,6 +293,9 @@ def inspect(root, targets, phases=None, external=(), after_build=None, *, increm
             rows[row["name"]] = row
         elif line.startswith("TENON_IMPORTED "):
             row = json.loads(line[len("TENON_IMPORTED ") :])
+            expected = external.get(row["name"]) if isinstance(external, dict) else None
+            if expected and row.get("module") != expected:
+                continue
             imported[row["name"]] = header_hash(row)
         else:
             messages.append(line)
@@ -408,6 +441,7 @@ def verify(store, *, add_refs=False, external=(), after_build=None, incremental=
                 error or row["output"],
                 direct_refs=sorted(direct[n.id]) if row else None,
                 external_refs=row.get("external"),
+                mathlib_refs=row.get("mathlib") or None,
             ),
         )
     issues = [f"{k}={v}" for k, v in result.items() if v != "fully_verified"]
@@ -448,13 +482,26 @@ class Evidence(NamedTuple):
     review: str
     direct: Optional[List[str]]
     external: Optional[Dict[str, str]]
+    mathlib: Optional[List[str]] = None
 
 
 # Reuse decoded history only, never the verdict about today's files. An
 # isolated verification copy can have the same prefix as its parent. Paths
 # and mtimes alone cannot identify that prefix after a rollback or rewrite.
+# Keep extended prefixes in a separate LRU for rollback. Repeated appends to
+# one log should not displace the latest snapshots of other active logs.
 _histories = OrderedDict()
+_history_prefixes = OrderedDict()
 _history_lock = Lock()
+_HISTORY_LIMIT = 4
+
+
+def _remember_history(cache, key, snapshot):
+    """Called under _history_lock with a complete, validated prefix."""
+    cache[key] = snapshot
+    cache.move_to_end(key)
+    if len(cache) > _HISTORY_LIMIT:
+        cache.popitem(last=False)
 
 
 def _latest_verifications(store):
@@ -465,9 +512,11 @@ def _latest_verifications(store):
         if not stat.S_ISREG(before.st_mode):
             raise ValueError("核验记录必须是普通文件")
         with _history_lock:
-            sizes = sorted({n for n, _ in _histories if n <= before.st_size})
+            candidates = {**_history_prefixes, **_histories}
+        sizes = sorted({n for n, _ in candidates if n <= before.st_size})
         checksum = hashlib.sha256()
         records, reviews = {}, {}
+        matched = None
         start, prefix = 0, checksum.copy()
         for size in sizes:
             while stream.tell() < size:
@@ -476,11 +525,10 @@ def _latest_verifications(store):
                     raise ValueError("核验记录在读取时被截断")
                 checksum.update(chunk)
             key = (size, checksum.digest())
-            with _history_lock:
-                if key in _histories:
-                    _histories.move_to_end(key)
-                    records, reviews = _histories[key]
-                    start, prefix = size, checksum.copy()
+            if key in candidates:
+                matched = key
+                records, reviews = candidates[key]
+                start, prefix = size, checksum.copy()
 
         line = b""
         if start < before.st_size:
@@ -504,11 +552,17 @@ def _latest_verifications(store):
             or before.st_ctime_ns != after.st_ctime_ns
         ):
             raise ValueError("核验记录在读取时已变化")
-        if line.endswith(b"\n"):
-            with _history_lock:
-                _histories[before.st_size, prefix.digest()] = records, reviews
-                if len(_histories) > 4:
-                    _histories.popitem(last=False)
+        with _history_lock:
+            if line.endswith(b"\n"):
+                if matched in _histories:
+                    _remember_history(_history_prefixes, matched, _histories.pop(matched))
+                key = (before.st_size, prefix.digest())
+                _history_prefixes.pop(key, None)
+                _remember_history(_histories, key, (records, reviews))
+            elif matched in _histories:
+                _histories.move_to_end(matched)
+            elif matched in _history_prefixes:
+                _history_prefixes.move_to_end(matched)
     return records, reviews
 
 
@@ -544,7 +598,11 @@ def evidence(store, ws, nodes):
             else:
                 semantic = "已审" if opinion.get("statement_hash") else "历史审查"
         states[n.id] = Evidence(
-            status, semantic, deepcopy(latest.get("direct_refs")), deepcopy(latest.get("external_refs"))
+            status,
+            semantic,
+            deepcopy(latest.get("direct_refs")),
+            deepcopy(latest.get("external_refs")),
+            deepcopy(latest.get("mathlib_refs")),
         )
     return states
 

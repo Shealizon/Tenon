@@ -4,7 +4,7 @@ The owner may be a detached supervisor or a local user command. The journal
 records the conversation and work in flight. Proof status belongs to Tenon.
 """
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 import hashlib
@@ -98,6 +98,41 @@ class BudgetExhausted(RunError):
     """A new turn cannot start. Already admitted turns may still finish."""
 
 
+class JournalBusy(sqlite3.OperationalError):
+    """A known busy timeout at an identified journal boundary."""
+
+    def __init__(self, phase):
+        self.phase = phase
+        super().__init__("运行数据库正被占用。请稍后重试。")
+
+
+def _write_boundary(db, *, begin):
+    # Only repeat the boundary statement. Python's connection context rolls
+    # back a failed implicit commit, so retry *inside* it, before __exit__.
+    for attempt in range(2):
+        try:
+            if begin:
+                db.execute("BEGIN IMMEDIATE")
+            else:
+                db.commit()
+            return
+        except sqlite3.OperationalError as exc:
+            code = getattr(exc, "sqlite_errorcode", None)
+            busy = (
+                code == getattr(sqlite3, "SQLITE_BUSY", 5)
+                if code is not None
+                else str(exc) == "database is locked"
+            )
+            # A failed BEGIN must not own a transaction. A failed COMMIT must
+            # still own it. Never repeat a write with an uncertain outcome.
+            if not busy or db.in_transaction != (not begin):
+                raise
+            # Each statement already has SQLite's bounded busy wait.
+            if attempt:
+                raise JournalBusy("begin" if begin else "commit") from exc
+            time.sleep(0.05)
+
+
 class JournalOpenError(sqlite3.OperationalError):
     """Transient I/O persisted before control reached the transaction body."""
 
@@ -139,7 +174,9 @@ def journal_diagnostic(error):
     """A public, path-free description. Keep raw exceptions in supervisor.log."""
     if transient_io(error):
         return JOURNAL_IO_DETAIL
-    if str(error) == "database is locked":
+    if isinstance(error, JournalBusy) and error.phase == "has_messages":
+        return "读取待办消息超时，运行数据库正被占用。请在占用解除后继续。"
+    if isinstance(error, JournalBusy) or str(error) == "database is locked":
         return "运行数据库正被占用。请稍后重试。"
     if str(error) == "database or disk is full":
         return "运行数据库或磁盘已满。请释放空间后重试。"
@@ -154,6 +191,63 @@ def now():
 
 def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def archive_handoff(db, version, task, revision, source, *, legacy=False):
+    """Append inside the draft transaction. Only a verified legacy import can be idempotent."""
+    if type(version) is not int or version < 1:
+        raise RunError("草稿交接的委托版本无效")
+    db.execute("""CREATE TABLE IF NOT EXISTS draft_handoff_history(
+        commission_revision INTEGER NOT NULL, task TEXT NOT NULL, revision INTEGER NOT NULL,
+        source TEXT NOT NULL, source_hash TEXT NOT NULL,
+        PRIMARY KEY(commission_revision, task, revision))""")
+    key = (version, task, revision)
+    digest = hashlib.sha256(source.encode()).hexdigest()
+    previous = db.execute(
+        "SELECT source,source_hash FROM draft_handoff_history "
+        "WHERE commission_revision=? AND task=? AND revision=?",
+        key,
+    ).fetchone()
+    if previous:
+        if legacy and tuple(previous) == (source, digest):
+            return digest
+        raise RunError("本委托的该版草稿已有交接记录，拒绝重复接手")
+    db.execute(
+        "INSERT INTO draft_handoff_history(commission_revision,task,revision,source,source_hash) "
+        "VALUES(?,?,?,?,?)",
+        (*key, source, digest),
+    )
+    return digest
+
+
+def preserve_legacy_handoffs(db, version):
+    """The old table spans commissions, but its audit events only span the current one."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='draft_handoffs'").fetchone():
+        return
+    # Leave all original rows intact for downgrade. Never guess the version of an older orphan.
+    for (data,) in db.execute("SELECT data FROM events WHERE kind='draft_handoff'"):
+        try:
+            event = json.loads(data)
+            if "commission_revision" in event:
+                continue
+            task, revision = event["task"], event["source_revision"]
+            row = db.execute(
+                "SELECT source FROM draft_handoffs WHERE task=? AND revision=?", (task, revision)
+            ).fetchone()
+            if not row or hashlib.sha256(row[0].encode()).hexdigest() != event["source_hash"]:
+                raise RunError("旧稿交接来源与审计记录不符")
+            old = json.loads(row[0])
+            if (
+                old["task"] != task
+                or old["revision"] != revision
+                or event["revision"] != revision + 1
+                or old["author"] != event["source_author"]
+                or old["base"] != event["source_base"]
+            ):
+                raise RunError("旧稿交接身份与审计记录不符")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RunError("无法核对旧稿交接记录") from exc
+        archive_handoff(db, version, task, revision, row[0], legacy=True)
 
 
 def check_database(path, error, *, create=True):
@@ -174,6 +268,10 @@ def check_database(path, error, *, create=True):
                 if delay:
                     time.sleep(delay)
                 info = file.lstat()
+                if suffix and info.st_nlink == 0:
+                    # A concurrent SQLite commit can unlink a sidecar during
+                    # lstat on macOS. Validate any replacement from scratch.
+                    info = file.lstat()
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     raise RunError(error)
                 if owned(file, info):
@@ -411,14 +509,14 @@ class Journal:
         temp.replace(self.database)
 
     @contextmanager
-    def connect(self, *, write=False):
+    def connect(self, *, write=False, timeout=15):
         uri = self.database.as_uri() + "?mode=rw"
         for attempt, delay in enumerate((0.05, 0.2, None), 1):
             db = None
             try:
-                db = sqlite3.connect(uri, uri=True, timeout=15)
+                db = sqlite3.connect(uri, uri=True, timeout=timeout)
                 if write:
-                    db.execute("BEGIN IMMEDIATE")
+                    _write_boundary(db, begin=True)
             except sqlite3.OperationalError as exc:
                 if not transient_io(exc):
                     raise
@@ -426,10 +524,12 @@ class Journal:
                     phase = "connect" if db is None else "begin"
                     raise JournalOpenError(phase, attempt, exc) from exc
             else:
-                # Keep the caller and commit outside the retry handler.
+                # The transaction body runs exactly once, even after a busy commit.
                 db.row_factory = sqlite3.Row
                 with db:
                     yield db
+                    if write and db.in_transaction:
+                        _write_boundary(db, begin=False)
                 return
             finally:
                 if db is not None:
@@ -495,8 +595,18 @@ class Journal:
                     row["activity"] = f"{data['actor']} / {data['tool']} / {data.get('task') or row['goal']}"
         return row
 
-    def state(self, state, detail="", pid=None):
+    def state(self, state, detail="", pid=None, *, delivery_record=None):
         with self.connect(write=True) as db:
+            if delivery_record is not None:
+                # Publish the export epoch and stop together. No history scan on list refresh.
+                try:
+                    progress = json.loads(db.execute("SELECT progress FROM run").fetchone()[0])
+                except (ValueError, TypeError):
+                    progress = {}
+                progress = progress if isinstance(progress, dict) else {}
+                progress["delivery_epoch"] = delivery_record["epoch"]
+                db.execute("UPDATE run SET progress=?", (encode(progress),))
+                record(db, "delivery_boundary", "system:runtime", **delivery_record)
             db.execute("UPDATE run SET state=?, detail=?, pid=?, updated=?", (state, detail, pid, now()))
             record(db, "state", state=state, detail=detail, pid=pid)
             if state not in LIVE:
@@ -536,7 +646,7 @@ class Journal:
                 config["budget_version"] = config.get("budget_version", 0) + 1
             db.execute(
                 """UPDATE run SET state='starting', request='run', pid=NULL,
-                          detail='', config=?, updated=?""",
+                          progress=json_remove(progress,'$.delivery_epoch'), detail='', config=?, updated=?""",
                 (encode(config), now()),
             )
             db.execute("UPDATE agents SET status='idle',task=NULL WHERE status='busy'")
@@ -607,7 +717,7 @@ class Journal:
             if kind in ("turn_started", "token_usage", "rate_limits", "request_rejected"):
                 from .budget import observe
 
-                observe(db, agent, kind, data)
+                observe(db, agent, kind, data, home=self.home)
             record(db, kind, agent, **data)
 
     def events(self, after=0, limit=200):
@@ -804,7 +914,7 @@ class Journal:
                     current = json.loads(raw)
                     if selected(current, role) != route:
                         raise SlotsChanged(current.get("max_agents", 4))
-                config = admit(db, name, pricing=pricing)
+                config = admit(db, name, pricing=pricing, home=self.home)
                 if alternative:
                     # Refusal rolls the admission back, including its debit.
                     active = config["meter"]["active"]
@@ -1143,9 +1253,48 @@ class Journal:
                 row["result"] = json.loads(row["result"])
         return rows
 
-    def has_messages(self):
-        """Check the inbox without loading text or decoding attachments."""
-        return bool(self.rows("SELECT 1 FROM messages WHERE reply IS NULL LIMIT 1"))
+    def has_messages(self, control=None):
+        """Retry only this read. Never turn a busy inbox into an empty one."""
+        deadline = time.monotonic() + 2.0
+        last = None
+        while True:
+            # Control.poll() would open a second, potentially blocking database read.
+            if last is not None and control and (control.signal.is_set() or control.cancel_workers.is_set()):
+                raise Halt("paused", "已保存本轮进度")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise JournalBusy("has_messages") from last
+            with ExitStack() as reader:
+                try:
+                    db = reader.enter_context(self.connect(timeout=min(0.15, remaining)))
+                except JournalBusy as exc:
+                    if exc.phase != "local_lock":
+                        raise
+                    # The local wait already used this slice. Recheck control and deadline.
+                    last = exc
+                    continue
+                try:
+                    if last is None:
+                        row = db.execute("SELECT 1 FROM messages WHERE reply IS NULL LIMIT 1").fetchone()
+                        return row is not None
+                    request, pending = db.execute(
+                        "SELECT request, EXISTS(SELECT 1 FROM messages WHERE reply IS NULL) FROM run"
+                    ).fetchone()
+                except sqlite3.OperationalError as exc:
+                    code = getattr(exc, "sqlite_errorcode", None)
+                    busy = (
+                        code == getattr(sqlite3, "SQLITE_BUSY", 5)
+                        if code is not None
+                        else str(exc) == "database is locked"
+                    )
+                    if not busy:
+                        raise
+                    last = exc
+                else:
+                    Halt.check(request, boundary=False)
+                    return bool(pending)
+            # Close the failed reader before waiting. The next read sees any committed pause.
+            time.sleep(min(0.05, max(0, deadline - time.monotonic())))
 
     def messages(self, pending=True):
         clause = " WHERE reply IS NULL" if pending else ""

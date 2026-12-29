@@ -4,6 +4,7 @@ Only use trusted local sources, Lake packages and case templates. This
 adapter limits candidate input and isolates files. It is not a sandbox.
 """
 
+from collections import OrderedDict
 from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from graphlib import TopologicalSorter
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from threading import Lock
 
 from tenon.portable import (
     handoff,
@@ -30,7 +32,7 @@ from tenon.portable import (
 )
 from tenon.kernel_gate import memory_pressure as _memory_pressure, resource_failure
 from tenon.models import Node, Workspace
-from tenon.plan import Plan, unique_keys
+from tenon.plan import Plan, WorkspaceEvidence, unique_keys
 from tenon.store import Store, digest, file_digest, validate
 from .packages import build_background, export_packages, git
 from .declarations import (
@@ -39,6 +41,8 @@ from .declarations import (
     StaleCandidate,
     _DECL,
     _masked,
+    _signature_parts,
+    basic_arithmetic_target,
     block_file,
     caller_source,
     check_signature,
@@ -74,8 +78,22 @@ LOGS = ("operations.jsonl", "verifications.jsonl")
 LAKE_FILES = {"lean-toolchain", "lakefile.toml", "lakefile.lean", "lake-manifest.json"}
 
 
+def elan_toolchain(spec):
+    """Resolve the active Elan installation without invoking a downloading shim."""
+    home = Path(os.environ.get("ELAN_HOME") or Path.home() / ".elan").expanduser()
+    return home / "toolchains" / spec.replace("/", "--").replace(":", "---")
+
+
 class NoWorkspace(ProofError):
     """A bare plan needs an initial Lake workspace."""
+
+
+class UnavailableReuse(ProofError):
+    """A saved import has lost its current evidence."""
+
+    def __init__(self, missing):
+        self.missing = missing
+        super().__init__("只能复用已合入本工作区的声明")
 
 
 class RouteBusy(ProofError):
@@ -159,10 +177,14 @@ class _Acceptance:
             raw = json.loads((self.folder / "progress.json").read_bytes())
             if (
                 raw["phase"] in ("build", "audit", "downstream", "consistency")
+                and raw.get("fallback_reason", "")
+                in ("", "heartbeat", "lean", "evidence", "unmapped", "changed")
                 and raw["total"] == self.total
                 and self.last["done"] <= raw["done"] <= self.total
                 and all(
-                    type(v) in (int, float, bool) and 0 <= v < 1e12 for k, v in raw.items() if k != "phase"
+                    type(v) in (int, float, bool) and 0 <= v < 1e12
+                    for k, v in raw.items()
+                    if k not in ("phase", "fallback_reason")
                 )
             ):
                 self.report(raw)
@@ -180,6 +202,14 @@ class _Acceptance:
                 f"{reason}（{int(elapsed)} 秒，已检查 {self.last['done']}/{self.total} 项）"
             )
         return min(idle, self.limit - elapsed)
+
+
+class UnusedInputs(ProofError):
+    """A successful kernel check did not support the planned composition."""
+
+    def __init__(self, plan, goal):
+        self.inputs = plan.uncovered[goal]
+        super().__init__(plan.reasons[goal])
 
 
 class DependencyError(ProofError):
@@ -200,7 +230,7 @@ class _DownstreamLimit:
 
     def __init__(self):
         self.workers = 3
-        self.level = self.swapouts = self.last = None
+        self.level = self.swapouts = self.last = self.checked_at = None
         self.stable = False
 
     def sample(self):
@@ -208,6 +238,7 @@ class _DownstreamLimit:
         if self.last is not None and now - self.last < 5:
             return False
         level, swapouts = _memory_pressure(sample_swap=True)
+        self.checked_at = int(time.time() * 1000)
         self.stable = (
             level == self.level == 1
             and self.workers == 3
@@ -264,10 +295,16 @@ def write(path, text):
 
 @contextmanager
 def _proof_lock(root):
-    try:
-        fd = lease_fd(inside(root, ".proof.lock"))
-    except BlockingIOError as exc:
-        raise ProofError("a proof command is still active") from exc
+    # A concurrent fork can hold a copy of the previous writer's fd until exec,
+    # even with CLOEXEC. Retry acquisition briefly, never unlock a worker's lease.
+    for delay in (0.001, 0.002, 0.004, 0.008, 0.016, 0):
+        try:
+            fd = lease_fd(inside(root, ".proof.lock"))
+            break
+        except BlockingIOError as exc:
+            if not delay or os.name != "posix":
+                raise ProofError("a proof command is still active") from exc
+            time.sleep(delay)
     try:
         yield fd
     finally:
@@ -389,6 +426,22 @@ def recover_workspace_files(project: "ProofProject", *, apply=False):
 
 def lake_root(path):
     return any((path / filename).is_file() for filename in ("lakefile.toml", "lakefile.lean"))
+
+
+def _basic_workspace(root):
+    """Only recognize Tenon's own package-free template, including saved presets."""
+    from .protocol import BASIC_LAKEFILE
+
+    config = root / "lakefile.toml"
+    manifest = root / "lake-manifest.json"
+    return (
+        not any((root / f).exists() for f in ("lakefile.lean", "Mathlib.lean", "Mathlib"))
+        and config.is_file()
+        and not config.is_symlink()
+        and config.read_text(encoding="utf-8") == BASIC_LAKEFILE
+        and not manifest.is_symlink()
+        and (not manifest.exists() or read(manifest).get("packages") == [])
+    )
 
 
 def local_paths(workspace):
@@ -596,7 +649,7 @@ def _package_inputs(workspace, checked):
         yield ".lake/packages/" + name, str(path)
 
 
-def copy_pinned_packages(source, dest):
+def copy_pinned_packages(source, dest, *, metrics=None):
     """Reuse local git checkouts without linking to the originals' build trees."""
     output, packages = git_packages(dest)
     # Local projects can use one common packages directory (e.g. ../shared).
@@ -604,7 +657,7 @@ def copy_pinned_packages(source, dest):
     local = (source / output.relative_to(dest)).resolve()
     pins = {name: (pkg["rev"], pkg["url"]) for name, pkg in packages.items() if (local / name).is_dir()}
     if pins:
-        export_packages(local, output, pins)
+        export_packages(local, output, pins, metrics=metrics)
 
 
 def _pending_claims(targets, goals, workspace):
@@ -684,6 +737,26 @@ def condition_key(targets, goal, ids, *, internal=None):
     return hashlib.sha256(json.dumps(raw).encode()).hexdigest()
 
 
+_IMPORTS = OrderedDict()
+_IMPORTS_LOCK = Lock()
+
+
+def _source_imports(data, digest):
+    """Memoize parsing only. Every base still reads and hashes every reachable file."""
+    with _IMPORTS_LOCK:
+        if digest in _IMPORTS:
+            _IMPORTS.move_to_end(digest)
+            return _IMPORTS[digest]
+    names = frozenset(module_imports(data.decode("utf8")))
+    # Keep neither proof text nor arbitrarily large import lists.
+    if len(data) <= 128 * 1024 and len(names) <= 256 and sum(map(len, names)) <= 8192:
+        with _IMPORTS_LOCK:
+            _IMPORTS[digest] = names
+            if len(_IMPORTS) > 256:
+                _IMPORTS.popitem(last=False)
+    return names
+
+
 def draft_base(goal, goals, original, target, load):
     """The editor and read-only monitor use the same revision with different file readers."""
     inputs, todo = {}, [goal]
@@ -725,8 +798,9 @@ def draft_base(goal, goals, original, target, load):
         for name in roots:
             data = load(name, path)
             if data is not None:
-                sources[name + "/" + path] = hashlib.sha256(data).hexdigest()
-                modules.update(module_imports(data.decode("utf8")) - seen)
+                digest = hashlib.sha256(data).hexdigest()
+                sources[name + "/" + path] = digest
+                modules.update(_source_imports(data, digest) - seen)
     payload = json.dumps([original, target, inputs, sources], sort_keys=True)
     return hashlib.sha256(payload.encode()).hexdigest()
 
@@ -760,11 +834,79 @@ def _block_library(target):
             return library
 
 
+def _route_signature(target):
+    """Compare generated leaves syntactically. This is never kernel evidence."""
+    if (
+        not target
+        or target.get("refutes")
+        or target.get("kind") == "definition"
+        or target.get("modules")
+        or not _block_library(target)
+        or not generated_caller(target)
+    ):
+        return None
+    header = target["header"].rstrip()
+    command = _DECL.search(header)
+    if not command or "«" in header or _masked(header) != header or not header.endswith(":= by"):
+        return None
+    try:
+        binders, result = _signature_parts(header[command.end() : -len(":= by")].strip())
+    except ProofError:
+        return None
+    context = tuple(s.strip() for s in header[: command.start()].splitlines() if s.strip())
+    return target["workspace"], context, [b.split() for b in binders], result.split()
+
+
+def _retries_blocked(old, new, negative):
+    if old == new:
+        return True
+    if not negative:
+        return False
+    # A failed counterexample search does not justify upgrading almost
+    # everywhere to everywhere under the same or fewer hypotheses.
+    ws, context, params, result = old
+    space, imports, args, claim = new
+    if ws != space or result[:1] != ["∀ᵐ"] or claim != ["∀", *result[1:]]:
+        return False
+    if tuple(s for s in context if s in imports or not s.startswith("open scoped ")) != imports:
+        return False
+    remaining = iter(params)
+    return all(arg in remaining for arg in args)
+
+
 def _parts(target):
     yield target
     yield from support_modules(target)
     if target.get("core"):
         yield target["core"]
+
+
+def _open_check_host(scope, root, goal, targets, protected):
+    """Only a unique, reachable direct consumer may host a shared leaf's explicit request."""
+    seen, todo, hosts = set(), [root], []
+    while todo:
+        key = todo.pop()
+        if key in seen or scope[key].get("blocked"):
+            continue
+        seen.add(key)
+        children = scope[key].get("children", ())
+        if goal in children:
+            hosts.append(key)
+        todo.extend(children)
+    if len(hosts) != 1:
+        return None
+    other = hosts[0]
+    target = targets.get(other, {})
+    if (
+        other in protected
+        or scope[other].get("kind") in ("group", "definition")
+        or scope[other].get("proof")
+        or target.get("workspace") != targets[goal]["workspace"]
+        or target.get("refutes")
+        or other + "-refutation" in targets
+    ):
+        return None
+    return other
 
 
 class ProofProject:
@@ -780,10 +922,13 @@ class ProofProject:
         self.targets = {}
         self.workspaces = []
         self.environment = None
+        self.imports = None
         self._built = set()
         self.lean_queue = None
         self._standalone = _DownstreamLimit()
         self.extended_callers = {}
+        # Only a negative filter for textual suggestions. Never cache readiness.
+        self.statement_shapes = {}
         self.reopened_scopes = set()
         self.background_cache = background_cache
         self.audit_home = self.audit_event = self.audit_checkpoint = None
@@ -812,6 +957,8 @@ class ProofProject:
         workspaces=None,
         environment=None,
         claim_environment=None,
+        package_metrics=None,
+        imports=None,
         **options,
     ):
         """Accept a case directory or an explicit unfinished plan to continue."""
@@ -854,6 +1001,7 @@ class ProofProject:
             project = cls(staging, plan, target, **options)
             project.workspaces = names
             project.environment = environment.name if environment else None
+            project.imports = imports
             allowed = {inside(plan_copy.parent, w) for w in names}
             for name in names:
                 local = inside(plan_copy.parent, name)
@@ -863,7 +1011,7 @@ class ProofProject:
                 copy_workspace(original, local, continuing and not environment)
                 attach_packages(local, case.get("packages", {}).get(name), allowed)
                 if name == project.environment:
-                    copy_pinned_packages(original, local)
+                    copy_pinned_packages(original, local, metrics=package_metrics)
             for name, entry in case.get("targets", {}).items():
                 if data["goals"].get(name, {}).get("kind") == "definition":
                     entry = dynamic_target(entry)
@@ -912,6 +1060,7 @@ class ProofProject:
         project = cls(root, meta["plan"], meta["goal"], **options)
         project.workspaces = meta["workspaces"]
         project.environment = meta.get("environment")
+        project.imports = meta.get("imports")
         project.targets = meta["targets"]
         return project
 
@@ -924,6 +1073,8 @@ class ProofProject:
         )
         if self.environment:
             data["environment"] = self.environment
+        if self.imports:
+            data["imports"] = self.imports
         write(self.root / META, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
     @contextmanager
@@ -966,8 +1117,7 @@ class ProofProject:
                 elan, lake = shutil.which("elan"), shutil.which("lake")
                 if elan and lake and os.path.samefile(elan, lake):
                     toolchain = (Path(cwd) / "lean-toolchain").read_text(encoding="utf-8").strip()
-                    name = toolchain.replace("/", "--").replace(":", "---")
-                    prefix = Path(env.get("ELAN_HOME") or Path.home() / ".elan") / "toolchains" / name / "bin"
+                    prefix = elan_toolchain(toolchain) / "bin"
                     command[0] = str(prefix / "lake")
                     env["PATH"] = str(prefix) + os.pathsep + env.get("PATH", "")
         else:
@@ -1052,6 +1202,11 @@ class ProofProject:
                 and re.match(r"(?:lake [^\n]+ exited (?:-9|137)(?:\n|$)|TENON_VERIFY_LIMIT )", stderr)
             ):
                 raise VerificationLimit(f"核验进程被终止或内存不足。{message[-1500:]}", memory=True)
+            if args[0] == "verify" and len(message) > 4000:
+                # stderr contains the actual failing declaration/caller. Preserve
+                # the first cause as well as the trailing caller recovery marker.
+                detail = stderr.strip() or message
+                message = detail if len(detail) <= 4000 else detail[:2450] + "\n…\n" + detail[-1500:]
             raise ProofError(f"tenon {args[0]} failed ({proc.returncode})\n{message[-4000:]}")
         return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
 
@@ -1082,7 +1237,7 @@ class ProofProject:
     def _scope(self):
         return self.show()["goals"]
 
-    def _new_claim(self, goal, *, allow_group=False, early=False, plan=None):
+    def _new_claim(self, goal, *, allow_group=False, early=False, plan=None, refuting=False):
         scope = plan.view(self.goal)["goals"] if plan else self._scope()
         claim = scope.get(goal)
         if not claim or claim.get("proof") or (not allow_group and claim.get("kind") == "group"):
@@ -1090,6 +1245,8 @@ class ProofProject:
         if claim["state"] not in ("prove", "compose", "split") and not (
             early and claim["state"] == "waiting" and self.premises(goal, plan)
         ):
+            if refuting and claim["state"] == "waiting" and claim.get("children"):
+                raise ProofError("本项 waiting，已有子项。否定检验只接受未绑定的叶项，等待结束也不会自动移除子项。")
             raise ProofError(f"{goal} is not ready for a new proof: {claim['state']}")
         return scope
 
@@ -1244,6 +1401,37 @@ class ProofProject:
                     f"{key} 与未完成的上级目标 {parent} 的 Lean 声明类型相同。"
                     "请直接证明原目标或拆分出更小的步骤，不能反向依赖上级。"
                 )
+        if not new:
+            return
+        stalled = {}
+        for old, item in plan.goals.items():
+            if not item.get("blocked") or item.get("proof") or old in plan.retired:
+                continue
+            check = old + "-refutation"
+            negative = self.targets.get(check, {}).get("refutes") == old
+            if negative and not plan.items.get(check, {}).get("blocked"):
+                continue
+            signature = _route_signature(self.targets.get(old))
+            if signature:
+                stalled[old] = signature, negative
+        if not stalled:
+            return
+        for key in sorted(new):
+            # Never restrict commissioned goals, checks or a new decomposition.
+            if plan.items[key].get("children") or not any(
+                plan.items[p].get("kind") != "group" for p in plan.parents.get(key, ())
+            ):
+                continue
+            proposed = _route_signature(self.targets[key])
+            if proposed:
+                for old, (previous, negative) in stalled.items():
+                    if old != key and _retries_blocked(previous, proposed, negative):
+                        raise ProofError(
+                            f"{key} 重复或加强了受阻的 {old}，没有引入新前提。"
+                            + ("否定检验受阻不代表已证伪。" if negative else "")
+                            + "请从原目标继续，或拆出更小的步骤。"
+                            + str(plan.items[old]["blocked"])[:240]
+                        )
 
     def route_info(self, goal, plan=None):
         """Return the active scope and its consumers, not retired branches."""
@@ -1283,7 +1471,62 @@ class ProofProject:
                 todo.extend(route["children"])
         return seen & plan.detached & self.targets.keys()
 
-    def route(self, goal, via, children, *, steps, target=None, reason="", protected=()):
+    def route_basis(self, plan, goal):
+        """Pin the scope read by the Manager, without opening or caching proof files."""
+        keys = [goal, *plan.items[goal].get("children", ())]
+        view = [(k, plan.items[k], plan.states[k], self.targets.get(k)) for k in keys]
+        return digest(json.dumps(view, sort_keys=True).encode())
+
+    def _narrow_pending(self, plan, goal, removed, detached, names):
+        """Retire only planning edges. All proof objects and their old routes must survive."""
+        target = self.targets[goal]
+        workspace = target["workspace"]
+        if target.get("kind") == "definition" or target.get("modules") or target.get("core"):
+            return False
+        for key in removed | detached:
+            item = plan.items[key]
+            spec = self.targets.get(key)
+            if (
+                plan.states[key] != "done"
+                or item.get("kind", "claim") not in ("claim", "leaf")
+                or item.get("retired")
+                or key + "-refutation" in self.targets
+            ):
+                return False
+            ref = item.get("proof")
+            if not ref or ref.partition("#")[0] != workspace:
+                return False
+            ws, node = plan._resolve(ref)
+            if (
+                node.kind not in ("theorem", "lemma")
+                or not node.lean_decl_name
+                or not node.lean_file
+                or ws.states[node.id].direct is None
+                or node.lean_decl_name.rsplit(".", 1)[-1] in names
+            ):
+                return False
+            # Nested workspace references are not themselves direct edges.
+            if key in removed or key in plan.goals:
+                if (
+                    not spec
+                    or spec.get("refutes")
+                    or spec.get("modules")
+                    or spec.get("core")
+                    or spec.get("kind") == "definition"
+                    or spec["workspace"] != workspace
+                    or ref != f"{workspace}#{key}"
+                    or node.lean_decl_name != spec["decl"]
+                    or node.lean_file != spec["file"]
+                ):
+                    return False
+                source = inside(self._workspace(workspace), node.lean_file)
+                header = spec["header"].rstrip() + "\n"
+                with source.open(encoding="utf-8") as stream:
+                    if stream.read(len(header)) != header:
+                        return False
+        return True
+
+    def route(self, goal, via, children, *, steps, target=None, reason="", protected=(), _review=None):
         """Atomically publish one level of interfaces and the plan that consumes them."""
         if not isinstance(children, list) or not isinstance(reason, str):
             raise ProofError("路线需要完整子项列表和文本说明")
@@ -1457,6 +1700,17 @@ class ProofProject:
             caller = self.targets.get(goal, target)
             header = caller.get("header") if isinstance(caller, dict) else None
             refs = signature_refs(header) if isinstance(header, str) else set()
+            # A short theorem name can also be in scope via open or namespace.
+            # Ignore generated import rows: they are not uses in the caller type.
+            names = set()
+            if (
+                removed
+                and header
+                and (plan.states[goal] == "waiting" or re.search(r"(?m)^\s*(?:namespace|open)\s+", header))
+            ):
+                for line in _masked(header).splitlines():
+                    if not line.lstrip().startswith("import "):
+                        names.update(re.findall(r"[\w']+", line))
 
             # The plan may omit real edges (e.g. a helper introduced in
             # another branch). A verified active consumer still preserves
@@ -1477,18 +1731,85 @@ class ProofProject:
                             return True
                 return False
 
+            # An unbound caller can narrow a completed split. No replacement
+            # interfaces or new proof are published by this edit. The existing
+            # route journal keeps each binding, and submit checks actual calls.
+            narrowing = (
+                removed
+                and not declarations
+                and not item.get("proof")
+                and not opposite
+                and header
+                and reason.strip()
+                and set(info["children"]) < set(item["children"])
+                and any(self.targets.get(k, {}).get("kind") != "definition" for k in info["children"])
+                and all(
+                    plan.states[k] == "done"
+                    and k in self.targets
+                    and plan.items[k].get("proof") == f"{workspace}#{k}"
+                    for k in item["children"]
+                )
+            )
             required = [
                 k
                 for k in removed
                 if (plan.items[k].get("proof") or plan.states[k] == "done")
                 and (
-                    (k in detached and not still_used(k))
+                    (
+                        k in detached
+                        and not (narrowing and self.targets[k].get("kind") != "definition")
+                        and not still_used(k)
+                    )
                     or k not in self.targets
                     or plan.states[k] != "done"
                     or self.targets[k]["decl"] in refs
+                    or self.targets[k]["decl"].rsplit(".", 1)[-1] in names
                 )
             ]
-            if required:
+            removed_keys = set(removed)
+            # Early composition is still available on a partial split. Only a
+            # Manager who read this version may remove verified claims from it.
+            mixed = (
+                required
+                and _review
+                and plan.states[goal] == "waiting"
+                and not declarations
+                and not opposite
+                and not item.get("proof")
+                and goal in self.targets
+                and header
+                and reason.strip()
+                and info["children"] == [k for k in item["children"] if k not in removed_keys]
+                and all(
+                    k in self.targets and plan.states[k] in ("done", "waiting", "prove", "compose", "split")
+                    for k in info["children"]
+                )
+                and all(revised.states.get(k) == "done" for k in removed_keys | detached)
+                and self._narrow_pending(plan, goal, removed_keys, detached, names)
+            )
+            if _review:
+                # Check contract and read-version against this locked plan.
+                _review(plan, removed_keys, detached if mixed else None)
+            if required and not mixed:
+                # Explain a visible mismatch only after the original rejection.
+                # Do not try a sorted proposal or predict the other checks.
+                if (
+                    _review
+                    and plan.states[goal] == "waiting"
+                    and not declarations
+                    and not opposite
+                    and not item.get("proof")
+                    and header
+                    and set(info["children"]) < set(item["children"])
+                    and all(plan.states[k] == "done" for k in removed_keys)
+                    and info["children"] != [k for k in item["children"] if k not in removed_keys]
+                ):
+                    raise ProofError(
+                        "保留项的相对顺序已改变。请用 task.context 传本层 task、省略 view，核对 task.children。"
+                        "只删已证边须按原顺序保留其余项，未结项必须全留。"
+                        "Manager 的 route 用 reuse，children 留空。直接调用 plan.route 用 children。"
+                        "仍须核对其余条件，不满足时须保留已绑定或通过的直接依赖。"
+                    )
                 raise ProofError("改换路线须保留已绑定或通过的直接依赖 " + "、".join(required))
             for k in removed:
                 check = k if self.targets.get(k, {}).get("refutes") else k + "-refutation"
@@ -1624,13 +1945,14 @@ class ProofProject:
                         paths.pop(moved.pop((t["workspace"], name)))
                         known.pop((t["workspace"], name.casefold()), None)
 
-        updates, report = {}, {}
+        updates, report, basic = {}, {}, {}
         for key in sorted(keys):
             target = self.targets[key]
             workspace = target["workspace"]
+            imported = module_imports(target["header"])
             aliases = {
                 name: canonical
-                for name in module_imports(target["header"]) | module_imports(target["check"])
+                for name in imported | module_imports(target["check"])
                 if (canonical := known.get((workspace, name.casefold()))) and name != canonical
             }
             if aliases and not generated_caller(target):
@@ -1643,11 +1965,34 @@ class ProofProject:
                     header=rename_imports(target["header"], aliases),
                     check=rename_imports(target["check"], aliases),
                 )
+            # A manager can propose the umbrella import even when the selected
+            # preset contains only local modules. Never change a custom caller.
+            if any(m.partition(".")[0] == "Mathlib" for m in imported) and _block_library(updated):
+                root = self._workspace(workspace)
+                if workspace not in basic:
+                    basic[workspace] = _basic_workspace(root)
+                if (
+                    basic[workspace]
+                    and not updated.get("modules")
+                    and not updated.get("refutes")
+                    and not (root / updated["file"]).exists()
+                    and generated_caller(updated)
+                ):
+                    arithmetic = basic_arithmetic_target(updated)
+                    if arithmetic is None:
+                        if persist:
+                            continue
+                        raise ProofError(
+                            "当前工程未配置 Mathlib，请核对所需导入和声明类型，或选择含依赖的预设"
+                        )
+                    updated = arithmetic
             scoped = with_notation_scopes(updated)
             if scoped != target:
                 self._validate(key, scoped, plan=plan)
                 updates[key] = scoped
                 report[key] = sorted(set(aliases.values()))
+                if "Mathlib" in imported and "Mathlib" not in module_imports(scoped["header"]):
+                    report[key].append("removed import Mathlib")
                 if scoped != updated:
                     report[key].append("declaration environment")
         if updates:
@@ -1733,19 +2078,28 @@ class ProofProject:
                 self.targets = original
                 raise
 
-    def refute(self, goal, reason):
+    def refute(self, goal, reason, *, _protected=None):
         """Open a *sibling* check. A refuted goal never becomes a proved goal."""
         target = self.targets.get(goal)
         if not target or target.get("refutes") or target.get("modules"):
             raise ProofError("需要先固定原命题，不能对反例任务重复取否定")
         extra = goal + "-refutation"
         with self._transaction(target["workspace"]):
-            scope = self._new_claim(goal)
+            if self.targets.get(extra, {}).get("refutes") == goal:
+                raise ProofError("已有配对的否定检验，不能重复建立。配对本身不代表已证伪。")
+            scope = self._new_claim(goal, refuting=True)
             claim = scope[goal]
             parent = next((k for k, item in scope.items() if goal in item.get("children", [])), None)
+            original = parent
+            if parent and scope[parent].get("blocked") and _protected is not None:
+                parent = _open_check_host(scope, self.goal, goal, self.targets, _protected) or original
             if not parent or claim.get("children") or extra in self.targets:
                 raise ProofError("只能对尚无子项的未证命题另设一次同级否定检验")
-            self._route_imports(Plan.load(self.plan), goal)
+            if scope[parent].get("blocked"):
+                raise ProofError("承载同级检验的直接父项已挂起，不能扩展。单独开放子项不会解除父项挂起。")
+            changed = self._route_imports(Plan.load(self.plan), goal)
+            if parent != original and changed:
+                raise ProofError("共享检验需要同时更新原声明的导入，已取消本次变更")
             check = dict(negative_target(self.targets[goal]), refutes=goal)
             child = dict(
                 id=extra,
@@ -2016,8 +2370,17 @@ class ProofProject:
                 self._save()
             return self.next()
 
-    def base(self, goal, target=None):
+    def base(self, goal, target=None, *, original=None):
         """Bind a draft to its declaration, plan inputs, Lake environment and local import graph."""
+        return self._input_base(goal, read(self.plan)["goals"], target, original)
+
+    def attempted_base(self, goal):
+        """Historical evidence only. Ignore solely this task's subsequent wait."""
+        goals = read(self.plan)["goals"]
+        goals[goal].pop("blocked", None)
+        return self._input_base(goal, goals, None, None)
+
+    def _input_base(self, goal, goals, target, original):
         if goal not in self.targets:
             raise ProofError(f"no target for {goal}")
 
@@ -2025,26 +2388,122 @@ class ProofProject:
             path = inside(self._workspace(name), file)
             return path.read_bytes() if path.is_file() else None
 
-        original = self.targets[goal]
-        return draft_base(goal, read(self.plan)["goals"], original, target or original, load)
+        original = original or self.targets[goal]
+        return draft_base(goal, goals, original, target or original, load)
 
-    def checked_modules(self, workspace):
-        """Expose signatures of integrated LeanBlocks, never their acceptance probes."""
-        goals = read(self.plan)["goals"]
-        return {
-            part["decl"]: {k: part[k] for k in ("file", "decl", "header")}
-            for key, target in self.targets.items()
-            if target["workspace"] == workspace and goals[key].get("proof") == f"{workspace}#{key}"
-            for part in outputs(target)
-        }
+    def editor_base(self, goal, target):
+        """Optional guard for header probes on the package-free Main template."""
 
-    def extended(self, goal, modules=(), reuse=()):
+        def simple_imports(text):
+            # draft_base follows one ordinary module per import command.
+            # Never narrow the watch set if the header might require more.
+            for line in text.splitlines():
+                if "import" in line and not re.fullmatch(
+                    r"[ \t]*(?:public[ \t]+)?import[ \t]+(?:Init|Main(?:\.[\w']+)*)[ \t]*", line
+                ):
+                    raise ValueError("non-simple import")
+
+        ws = target["workspace"]
+        root = self._workspace(ws)
+
+        def load(name, file):
+            if name != ws:
+                raise ValueError("another workspace")
+            path = inside(root, file)
+            data = path.read_bytes() if path.is_file() else None
+            if file not in LAKE_FILES:
+                if data is None:
+                    if file != "Init.lean":
+                        raise ValueError("unresolved import")
+                else:
+                    simple_imports(data.decode("utf8"))
+            return data
+
+        try:
+            if not _basic_workspace(root) or target.get("modules") or target.get("core"):
+                return None
+            simple_imports(target["header"])
+            return draft_base(goal, read(self.plan)["goals"], self.targets[goal], target, load)
+        except (KeyError, ValueError, OSError, ProofError, TypeError, AttributeError):
+            return None
+
+    def checked_modules(self, workspace, requested=(), *, plan=None):
+        """Use the same live evidence for suggestions and explicit imports."""
+        plan = plan or self.load_plan()
+        ws = plan.projects.get(workspace)
+        current = {}
+        if ws:
+            # A binding alone does not certify a helper or its source file.
+            registered = {(n.lean_decl_name, n.lean_file): n.id for n in ws.nodes.values()}
+            for key, target in self.targets.items():
+                if (
+                    target["workspace"] != workspace
+                    or plan.states.get(key) != "done"
+                    or plan.goals[key].get("proof") != f"{workspace}#{key}"
+                ):
+                    continue
+                for part in outputs(target):
+                    name = part["decl"]
+                    node = registered.get((name, part["file"]))
+                    if not node or (node != key and node not in ws.closure(key, actual=True)):
+                        continue
+                    current[name] = {k: part[k] for k in ("file", "decl", "header")}
+        missing = set(requested) - current.keys()
+        if missing:
+            current.update(self._historical_modules(workspace, missing, plan=plan))
+        return current
+
+    def _historical_modules(self, workspace, names, *, hints=False, plan=None):
+        """A revision may retain verified modules outside the new goal list.
+
+        Resolve only requested names. Never promote a file or a stale ledger
+        entry to a proof. The normal submit gate still checks actual use.
+        """
+        root = self._workspace(workspace)
+        index = inside(root, ".tenon/nodes.json")
+        if not index.is_file():
+            return {}
+        reserved = {part["decl"] for t in self.targets.values() for part in outputs(t)}
+
+        def wanted(name):
+            return (
+                name
+                and name not in reserved
+                and (name in names or (hints and name.rsplit(".", 1)[-1] in names))
+            )
+
+        if not any(wanted(n.get("lean_decl_name")) for n in read(index)):
+            return {}
+        ws = (plan and plan.projects.get(workspace)) or WorkspaceEvidence(root)
+        result = {}
+        for key, node in ws.nodes.items():
+            name, file = node.lean_decl_name, node.lean_file
+            if (
+                not wanted(name)
+                or key in self.targets
+                or key.startswith("core:")
+                or not file
+                or not re.fullmatch(r"[\w']+(?:/[\w']+)*\.lean", file)
+                or ws.readiness(key, reviewed=bool(plan and plan.validation == "reviewed"))[0] != "done"
+            ):
+                continue
+            source = inside(root, file).read_text(encoding="utf-8")
+            header = source_header(source, name)
+            if header:
+                result[name] = dict(decl=name, file=file, header=header)
+                if hints:
+                    result[name]["ref"] = f"{workspace}#{key}"
+        return result
+
+    def extended(self, goal, modules=(), reuse=(), *, plan=None):
         if goal not in self.targets:
             raise ProofError(f"no target for {goal}")
         original = self.targets[goal]
-        available = self.checked_modules(original["workspace"]) if reuse else {}
-        if len(reuse) > 8 or any(name not in available for name in reuse):
+        if len(reuse) > 8 or not all(isinstance(name, str) for name in reuse):
             raise ProofError("只能复用已合入本工作区的声明")
+        available = self.checked_modules(original["workspace"], reuse, plan=plan) if reuse else {}
+        if missing := [name for name in reuse if name not in available]:
+            raise UnavailableReuse(missing)
         return extend_target(original, list(modules), [available[name] for name in reuse])
 
     def candidate(self, goal, proof="", parts=None, *, required=False):
@@ -2060,8 +2519,7 @@ class ProofProject:
         files = self.candidate(goal, proof, parts)
         return preview(self.targets[goal], files)
 
-    @staticmethod
-    def block_hints(available, context, diagnostic, instruction):
+    def block_hints(self, available, context, diagnostic, instruction):
         """Suggest only named, checked interfaces. Other lookups use project search."""
         task = context["task"]
         mentioned = set(
@@ -2078,6 +2536,9 @@ class ProofProject:
                 ),
             )
         )
+        workspace = context.get("target", {}).get("workspace")
+        if workspace and (self.root.parent / "revisions").is_dir():
+            available = available | self._historical_modules(workspace, mentioned, hints=True)
         supplied = set(context.get("interfaces", {}).values())
         hints = []
         for name, item in available.items():
@@ -2707,6 +3168,8 @@ class ProofProject:
 
     def _audit(self, workspace, checks, incremental, workers):
         opts = ["--downstream"] if checks else []
+        if self.imports and workspace == self.environment:
+            opts.extend(("--import-index", self.root / META))
         if checks:
             opts.extend(
                 f"--generated-caller={key}"
@@ -2845,7 +3308,7 @@ class ProofProject:
                     shutil.copytree(build, output, symlinks=True)
         return copy
 
-    def staged_submit(self, queue, goal, proof, *, parts, base, modules=(), reuse=()):
+    def staged_submit(self, queue, goal, proof, *, parts, base, modules=(), reuse=(), before_publish=None):
         """Called by the single verifier with the writer gate held at both ends."""
         started = time.monotonic()
         trace, receipt = self._call.get()
@@ -2875,6 +3338,8 @@ class ProofProject:
                     raise ProofError("核验期间候选文件发生变化")
                 verified = time.monotonic()
 
+            if before_publish:
+                before_publish()
             if self.extended(goal, modules, reuse) != target:
                 raise StaleCandidate("核验期间辅助模块已改变")
             acquired = time.monotonic()
@@ -3050,6 +3515,8 @@ class ProofProject:
         self._verify(name, {k: caller_source(t) for k, t in targets.items()}, incremental=True)
         checked = Plan.load(self.plan)
         for goal, target in targets.items():
+            if goal in checked.uncovered:
+                raise UnusedInputs(checked, goal)
             if checked.states[goal] not in ("done", "review"):
                 raise ProofError(f"{goal} 实际引用检查失败 {checked.reasons.get(goal, checked.states[goal])}")
             self._check_modules(goal, target, plan=checked)
@@ -3116,6 +3583,8 @@ class ProofProject:
             self._verify(name, {goal: caller_source(target)}, incremental=True)
             checked = self.load_plan()
             self._check_modules(goal, target, plan=checked)
+            if goal in checked.uncovered:
+                raise UnusedInputs(checked, goal)
             if checked.states[goal] not in ("done", "review"):
                 raise ProofError(json.dumps(checked.report(goal), ensure_ascii=False)[-4000:])
             return self._ready(checked.report(self.goal))

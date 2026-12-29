@@ -126,7 +126,10 @@ class ExactTests(unittest.TestCase):
                     elif len(calls) == 2:
                         action = dict(kind="task.propose", message="split")
                     else:
-                        action = "rfl" if proof == "same" else "exact Main.same (n+1)"
+                        if proof == "problem" and calls.count("prover:problem") == 3:
+                            action = dict(kind="leanblock.reset")
+                        else:
+                            action = "rfl" if proof == "same" else "exact Main.same (n+1)"
                     return name, dict(message="candidate", proof=action)
                 if not proof:
                     self.assertTrue(handoff)
@@ -156,7 +159,7 @@ class ExactTests(unittest.TestCase):
 
     def test_bad_input_is_not_replaced(self):
         db, calls = self.run_trial(TEXT.replace("exact n + 1", "exact True"), "auto")
-        self.assertEqual(db.info()["state"], "blocked")
+        self.assertEqual(db.info()["state"], "paused")
         self.assertEqual(calls, [])
 
     def test_auto_handoff(self):

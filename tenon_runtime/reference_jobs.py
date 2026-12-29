@@ -60,13 +60,16 @@ def _status(db, job):
     for r in rows:
         if state == "completed" and r["state"] in ("pending", "running"):
             state = "running" if alive(r["pid"]) else "interrupted"
+        result = json.loads(r["result"]) if r["result"] else None
+        if result and r["op"] == "copy":
+            result.pop("_copy", None)
         items.append(
             dict(
                 index=r["pos"],
                 action=r["op"],
                 id=r["doc"],
                 state=r["state"],
-                result=json.loads(r["result"]) if r["result"] else None,
+                result=result,
                 error=r["error"],
             )
         )
@@ -192,11 +195,16 @@ def _start(db, home, run, job, language):
             (job,),
         ).fetchone()
     )
+    # On Windows the venv launcher and the interpreter can have different
+    # PIDs. Bind this launch to the private worker input, even on PID reuse.
+    db.execute("CREATE TABLE IF NOT EXISTS batch_launch (job TEXT PRIMARY KEY, token TEXT, pid INTEGER)")
+    token = uuid4().hex
     pid = background.spawn(
         _work,
-        dict(home=str(home), run=run, job=job, language=language),
+        dict(home=str(home), run=run, job=job, language=language, launch=token),
         key_home=home if needs_model else None,
     )
+    db.execute("INSERT OR REPLACE INTO batch_launch(job,token,pid) VALUES(?,?,?)", (job, token, pid))
     db.execute(
         """UPDATE batches SET pid=?, state='pending', error=''
            WHERE job=? AND state!='done'""",
@@ -207,6 +215,21 @@ def _start(db, home, run, job, language):
 def _work(payload):
     home, run, job = Path(payload["home"]), payload["run"], payload["job"]
     folder = _folder(home, run)
+    # Consume once under the same writer lock as retry. A delayed worker
+    # must never take a newer launch, including the shared links queue.
+    with refs._store(folder) as db:
+        db.execute("BEGIN IMMEDIATE")
+        launch = db.execute(
+            "SELECT pid FROM batch_launch WHERE job=? AND token=?", (job, payload["launch"])
+        ).fetchone()
+        if not launch or launch[0] not in (os.getpid(), os.getppid()):
+            return
+        db.execute("DELETE FROM batch_launch WHERE job=?", (job,))
+        if launch[0] != os.getpid():
+            db.execute(
+                "UPDATE batches SET pid=? WHERE job=? AND pid=? AND state='pending'",
+                (os.getpid(), job, launch[0]),
+            )
     credential_issue = None
     while True:
         with refs._store(folder) as db:
@@ -244,13 +267,17 @@ def _work(payload):
             # Continue local imports and parsing. Retry denied Pilot work only on batch_retry.
             if item["action"] == "deep" and credential_issue:
                 raise RunError(credential_issue)
-            doc = refs.dispatch(home, dict(item, run=run), language=payload.get("language"))
+            copied = {} if op == "copy" else None
+            doc = refs.dispatch(home, dict(item, run=run), language=payload.get("language"), copied=copied)
             if op == "recognize":
                 if not doc["items"]:
                     raise RunError("未匹配到文献")
                 result = doc
             else:
-                result = {k: doc[k] for k in ("id", "status", "parsed", "resolving") if k in doc}
+                fields = ("id", "status", "parsed", "resolving", "existing", "newFile", "bibfiles")
+                result = {k: doc[k] for k in fields if k in doc}
+                if copied:
+                    result["_copy"] = copied
                 if op in ("parse", "deep") and result.get("status") == "failed":
                     raise RunError("解析失败" if doc.get("parsed") else "未提取到正文")
         except _ERRORS as exc:
@@ -264,6 +291,15 @@ def _work(payload):
                    WHERE job=? AND pos=? AND pid=?""",
                 ("failed" if error else "done", encode(result), error, error, *key),
             )
+            if (
+                row["op"] == "copy"
+                and not db.execute(
+                    "SELECT 1 FROM batches WHERE job=? AND op='copy' AND state='pending'", (job,)
+                ).fetchone()
+            ):
+                from .reference_library import restore_matches
+
+                restore_matches(db, job)
 
 
 def resolving(db, key):

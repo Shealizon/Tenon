@@ -375,7 +375,13 @@ def _inspect(home, op, message):
         # The model supplies a goal ID, never a file, command, workspace or declaration.
         block = monitor_library.Library(home).goal(run, key)
         part = _excerpt(block["code"], start, terms)
-        result = dict(decl=block["name"], file=block["file"], line_unit="declaration", **part)
+        result = dict(
+            decl=block["name"],
+            file=block["file"],
+            line_unit="declaration",
+            revision=config.get("revision", 1),
+            **part,
+        )
         src = [_source(row, "lean", key, block["name"], line=part["line"])]
     elif section == "axiom_path":
         result = delivery_tools.axiom_audit(home, run, goal=key, axiom=query)
@@ -437,6 +443,10 @@ def _active_goals(goals, root):
 
 
 _CLAIM = re.compile(r"\[\[(?:project:(" + RUN_ID.pattern + r"):)?claim:(" + _KEY.pattern + r")\]\]")
+
+
+def active_keys(view):
+    return {key for key, _ in _active_goals(view["goals"], view.get("goal"))}
 
 
 def _source_runs(card):

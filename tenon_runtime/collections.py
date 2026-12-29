@@ -11,10 +11,11 @@ from tenon.portable import file_lock, open_local, private_dir
 from tenon.store import write
 
 from . import monitor_data as monitor
+from .report import usage_segments
 from .state import RUN_ID, RunError, run_ids, run_path
 
 COLORS = ("blue", "violet", "teal", "amber", "rose", "slate")
-ICONS = ("folder", "book", "layers", "target", "tree", "star")
+ICONS = ("collection", "folder", "book", "layers", "target", "tree", "star")
 STALE = "项目集已更新，请刷新后重试"
 INVALID = "项目集设置无效"
 MISSING = "项目集不存在，请重新选择"
@@ -38,13 +39,19 @@ def read(home):
         raise RunError("无法读取本机项目集") from None
 
 
+def _name(text):
+    # Keep joiners inside names (e.g. emoji and Persian names).
+    edge = r"[\s\u200b-\u200d\ufeff]"
+    return re.sub(rf"^{edge}+|(?<!{edge}){edge}+$", "", text)
+
+
 def _clean(fields):
     name, description = fields.get("name"), fields.get("description", "")
-    icon, color = fields.get("icon", "folder"), fields.get("color", "blue")
+    icon, color = fields.get("icon", ICONS[0]), fields.get("color", "blue")
+    name = _name(name) if isinstance(name, str) else ""
     if (
-        not isinstance(name, str)
-        or not 1 <= len(name.strip()) <= 64
-        or not name.isprintable()
+        not 1 <= len(name) <= 64
+        or not re.sub(r"[\u200c\u200d]", "", name).isprintable()
         or not isinstance(description, str)
         or len(description) > 600
         or any(not line.isprintable() for line in description.split("\n"))
@@ -52,7 +59,7 @@ def _clean(fields):
         or color not in COLORS
     ):
         raise RunError(INVALID)
-    return dict(name=name.strip(), description=description.strip(), color=color, icon=icon)
+    return dict(name=name, description=description.strip(), color=color, icon=icon)
 
 
 def _validate(groups, members):
@@ -122,50 +129,68 @@ def attach(home, key, dest):
             _bump(data)
 
 
-def _item(home, key):
+def _item(home, key, *, usage=False):
     with monitor._read(home, key) as (folder, db, row):
         if not monitor._local_owner(folder, db):
             raise RunError("仅项目所有者可操作")
         config = monitor._json(row["config"])
+        if usage:
+            return dict(id=key, usage=usage_segments(db, key, config))
         request = config.get("request") or row.get("statement") or row["goal"]
         title = monitor._visible(config.get("title") or request, 80, boundary=None)
-        meter = config.get("meter") or {}
-        turns = config.get("charged_turns", 0)
-        invalid = not isinstance(meter, dict) or any(
-            type(value) is not int or value < 0
-            for value in (turns, meter.get("tokens", 0), meter.get("api_cents", 0))
-        )
-        if invalid:
-            turns, meter = 0, {}
         return dict(
             id=key,
             title=title,
             summary=monitor._visible(request, 160, boundary=None),
             archived=bool(config.get("archived")),
             state=row["state"],
-            turns=turns,
-            tokens=meter.get("tokens", 0),
-            partial=bool(invalid or meter.get("incomplete") or turns and not meter),
-            cents=meter.get("api_cents", 0),
-            cost_partial=bool(meter.get("api_incomplete")),
         )
 
 
-def _projects(home, ids=None):
+def _projects(home, ids=None, *, usage=False):
     for key in ids if ids is not None else run_ids(home):
         try:
-            yield _item(home, key)
+            yield _item(home, key, usage=usage)
         except (RunError, TypeError, ValueError, KeyError):
             continue
 
 
+def _rollup(rows):
+    # A fork only ever retains a prefix of each ancestor's own work.
+    # The longest prefix covers all siblings, even if the ancestor has moved.
+    origins = {}
+    fields = ("turns", "tokens", "cents")
+    result = dict(count=len(rows), partial=False, uncertain=False, shared=False)
+    for totals, parts in rows:
+        result["partial"] |= totals["partial"] or totals["cost_partial"]
+        for part in parts:
+            if len(rows) > 1 and part.get("uncertain"):
+                result["uncertain"] = True
+            previous = origins.get(part["id"])
+            if previous:
+                result["shared"] = True
+                if previous["through"] > part["through"]:
+                    previous, part = part, previous
+                if previous["through"] == part["through"] and previous != part:
+                    result["uncertain"] = True
+                if any(previous[k] > part[k] for k in fields):
+                    result["uncertain"] = True
+            origins[part["id"]] = part
+    if not result["uncertain"]:
+        for key in fields:
+            result[key] = sum(part[key] for part in origins.values())
+    return result
+
+
 def overview(home):
     data = read(home)
-    usage = {
-        p["id"]: {k: p[k] for k in ("turns", "tokens", "partial", "cents", "cost_partial")}
-        for p in _projects(home)
-    }
-    return dict(_public(data), usage=usage)
+    usage, groups = {}, {}
+    for p in _projects(home, usage=True):
+        key = p["id"]
+        usage[key] = p["usage"][0]
+        if dest := data["members"].get(key):
+            groups.setdefault(dest, []).append(p["usage"])
+    return dict(_public(data), usage=usage, group_usage={k: _rollup(v) for k, v in groups.items()})
 
 
 def example_links(data):
@@ -348,7 +373,9 @@ def proposal(home, run, op):
     seen = set()
     for move in op["moves"]:
         key = move["id"]
-        dest = move["collection"].strip()
+        dest = _name(move["collection"])
+        if not dest and move["collection"]:
+            raise RunError(INVALID)
         dest = dest if not dest or dest in allowed else names.get(dest.casefold())
         if dest is None or key in seen:
             raise RunError(INVALID)

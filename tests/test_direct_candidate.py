@@ -1,15 +1,20 @@
 """One proposed declaration and proof. Only Codex is simulated in the Lean tests."""
 
+import json
 from pathlib import Path
 import shutil
+import time
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from tenon_runtime import budget
 from tenon_runtime.codex import _matches
-from tenon_runtime.proof import ProofError, ProofProject
+from tenon_runtime.declarations import block_file, original_layout
+from tenon_runtime.recovery import can_recheck
+from tenon_runtime.proof import DependencyError, ProofError, ProofProject
 from tenon_runtime.protocol import manager_request, new_input
-from tenon_runtime.runtime import Supervisor, _direct_body
+from tenon_runtime.runtime import Agents, Supervisor, _direct_body
 from tenon_runtime.scope import delivery, materialize
 from tenon_runtime.state import Journal, RunError
 
@@ -71,6 +76,177 @@ class DirectCandidateTests(unittest.TestCase):
             instruction="Use reflexivity",
             proof="rfl",
         )
+
+    def _saved_candidate(self, tactic):
+        self.create("item")
+        project, db = self.runner.project, self.db
+        target = {k: self.action[k] for k in ("workspace", "decl", "header")}
+        target["file"] = block_file("Main", target["decl"])
+        project.declare("item", target)
+        proof = f"have h : n = n := rfl\n  exact {tactic}"
+        request = f"\x60\x60\x60lean\n{target['header']}\n  {proof}\n\x60\x60\x60"
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "UPDATE run SET config=json_set(config,'$.request',?,'$.max_turns',1,'$.charged_turns',1)",
+                (request,),
+            )
+        (job,) = db.assign([dict(goal="item", agent="prover:item", workspace="main", instruction="try")])
+        base = project.base("item")
+        with self.runner._session(job["agent"], job) as session:
+            session._save_draft("item", proof, 0, base=base)
+        db.job(
+            job,
+            "rejected",
+            f"error: {target['file']}:3:4: Function expected at",
+            dict(proof=proof, revision=1, base=base, message="try"),
+        )
+        db.frontier(project.next())
+        db.state("blocked", "本轮已用完 1 次模型调用。")
+        return target, proof, request
+
+    def test_source_indentation_only_when_the_entire_declaration_matches(self):
+        target, proof, source = self._saved_candidate("h")
+        self.assertEqual(original_layout(source, target, proof), "  " + proof)
+        for changed in (
+            source * 2,
+            source.replace("n = n", "n = 0", 1),
+            source.replace("  exact", "    exact"),
+            source.replace("exact", "apply"),
+        ):
+            self.assertEqual(original_layout(changed, target, proof), proof)
+
+    def test_recheck_requires_exact_current_proof_and_base(self):
+        self._saved_candidate("h")
+        db = self.db
+        progress = db.info()["progress"]
+        with db.connect(write=True) as conn:
+            self.assertTrue(can_recheck(conn, db.path, progress))
+            for change in (
+                "UPDATE drafts SET revision=revision+1",
+                "UPDATE drafts SET proof='rfl'",
+                "UPDATE drafts SET author='prover:other'",
+                "UPDATE jobs SET batch=1",
+                "UPDATE jobs SET state='applying'",
+                "UPDATE drafts SET base='stale'",
+                "UPDATE jobs SET result=json_set(result,'$.base','stale')",
+                "UPDATE jobs SET result=json_set(result,'$.modules','bad')",
+                "UPDATE run SET config=json_set(config,'$.max_turns',2)",
+            ):
+                with self.subTest(change=change):
+                    conn.execute("SAVEPOINT before_change")
+                    conn.execute(change)
+                    self.assertFalse(can_recheck(conn, db.path, progress))
+                    conn.execute("ROLLBACK TO before_change")
+
+    def test_reserve_trigger_survives_launch_without_refreshing_or_charging(self):
+        from tenon_runtime.recovery import budget_candidates
+
+        self._saved_candidate("h")
+        db = self.db
+        config = db.info()["config"]
+        config.update(max_turns=2, min_remaining_percent=15)
+        with db.connect(write=True) as conn:
+            budget.snapshot(conn, config)
+            config["meter"].update(
+                windows=[dict(name="primary", remaining=10, minutes=300)], checked=time.time()
+            )
+            conn.execute("UPDATE run SET config=?", (json.dumps(config),))
+            self.assertTrue(can_recheck(conn, db.path, db.info()["progress"]))
+        with db.lock():
+            db.start(recheck=True)
+            with db.connect() as conn:
+                self.assertFalse(budget.snapshot(conn)["hit"])
+                self.assertIn("item", budget_candidates(conn, db.path, db.info()["progress"]))
+
+    def test_dependency_failure_during_recheck_does_not_request_delivery(self):
+        self._saved_candidate("h")
+        with (
+            self.db.lock(),
+            patch.object(ProofProject, "restore_packages", side_effect=DependencyError("offline")),
+            patch.object(Supervisor, "_deliver") as deliver,
+            patch.object(Agents, "turn", side_effect=AssertionError) as model,
+        ):
+            self.db.start(recheck=True)
+            Supervisor(self.db, launched=True).run()
+        self.assertEqual(self.db.info()["state"], "paused")
+        deliver.assert_not_called()
+        model.assert_not_called()
+
+    @requires_lean
+    def test_local_recheck_is_strict_and_uses_no_turns(self):
+        for tactic, state in (("h", "completed"), ("False.elim h", "paused")):
+            with self.subTest(tactic=tactic):
+                self._saved_candidate(tactic)
+                db = self.db
+                with db.connect() as conn:
+                    before = budget.snapshot(conn)
+                with db.lock(), patch.object(Agents, "turn", side_effect=AssertionError) as model:
+                    db.start(recheck=True)
+                    Supervisor(db, launched=True).run()
+                model.assert_not_called()
+                self.assertEqual(db.info()["state"], state, db.info()["detail"])
+                with db.connect() as conn:
+                    after = budget.snapshot(conn)
+                    self.assertFalse(can_recheck(conn, db.path, db.info()["progress"]))
+                for field in ("turns", "max_turns", "tokens", "responses", "api_cents"):
+                    self.assertEqual(before[field], after[field])
+                events = db.events()
+                self.assertFalse(any(e["kind"] == "model_request" for e in events))
+                self.assertEqual(any(e["kind"] == "verified" for e in events), state == "completed")
+                self.assertEqual(delivery(db)["accepted"], state == "completed")
+
+    @requires_lean
+    def test_prepared_reuse_review_requires_actual_contract_and_only_one_receipt(self):
+        for mode, expected in (("direct", "paused"), ("prefer", "completed")):
+            with self.subTest(mode=mode):
+                self.create("item")
+                project, db = self.runner.project, self.db
+                target = {k: self.action[k] for k in ("workspace", "decl", "header")}
+                project.declare("item", dict(target, file=block_file("Main", target["decl"])))
+                db.frontier(project.submit("item", "rfl"))
+                db.state("paused")
+                progress = db.info()["progress"]
+                self.assertEqual(progress["state"], "done")
+                contract = json.dumps(
+                    dict(
+                        single=False,
+                        sources=[
+                            dict(
+                                mode=mode,
+                                goal="source",
+                                decl="Main.source",
+                                proof="main#source",
+                                header_hash="old",
+                            )
+                        ],
+                    )
+                )
+                with db.connect(write=True) as conn:
+                    self.assertFalse(can_recheck(conn, db.path, progress))
+                    # A revised commission can change only its own terms.
+                    conn.execute(
+                        "UPDATE run SET config=json_set(config,'$.revision_contract',json(?))", (contract,)
+                    )
+                    conn.execute(
+                        "UPDATE events SET data=json_set(data,'$.scope.revision_contract',json(?)) WHERE kind='commission'",
+                        (contract,),
+                    )
+                    conn.execute(
+                        "UPDATE events SET data=json_set(data,'$.reuse_review',json('true')) WHERE kind='prepared'"
+                    )
+                    self.assertTrue(can_recheck(conn, db.path, progress))
+                    self.assertFalse(budget.snapshot(conn)["hit"])
+                with db.lock(), patch.object(Agents, "turn", side_effect=AssertionError) as model:
+                    db.start(recheck=True)
+                    Supervisor(db, launched=True).run()
+                model.assert_not_called()
+                self.assertEqual(db.info()["state"], expected, db.info()["detail"])
+                self.assertEqual(delivery(db)["accepted"], expected == "completed")
+                if expected == "completed":
+                    with db.connect() as conn:
+                        self.assertFalse(can_recheck(conn, db.path, progress))
+                else:
+                    self.assertIn("未直接调用", db.info()["detail"])
 
     def test_one_unplanned_item_only_and_no_owner_tool(self):
         for keys in [("one",), ("one", "two")]:
@@ -169,6 +345,16 @@ class DirectCandidateTests(unittest.TestCase):
             (event["actor"], event["submitter"], event["revision"]), ("manager:problem", "prover:problem", 1)
         )
         self.assertEqual(delivery(self.db)["items"][0]["evidence"]["decl"], "Main.identity")
+
+    @requires_lean
+    def test_direct_candidate_preserves_the_exact_tactic_layout_at_first_submission(self):
+        self.create()
+        proof = "have h : n = n := by\n    rfl\n  exact h"
+        self.runner.config["request"] = f"```lean\n{self.action['header']}\n  {proof}\n```"
+        calls = self.execute(dict(message="try", action=dict(self.action, proof=proof)))
+        self.assertEqual([c["outcome"] for c in calls if c["tool"] == "proof.submit"], ["success"])
+        (draft,) = self.db.rows("SELECT proof FROM drafts WHERE task='problem'")
+        self.assertEqual(draft["proof"], "  " + proof)
 
     @requires_lean
     def test_direct_candidate_removes_only_outer_by_and_still_verifies(self):

@@ -15,8 +15,9 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
-from threading import Lock
+from threading import Lock, local
 
+from tenon.kernel_gate import located_errors
 from tenon.portable import lease_fd, open_local, owned, relative_path, user_id
 from .declarations import MODULE, source_header
 from .report import RunClock
@@ -31,6 +32,7 @@ RECENT_EVENTS = 64
 # process can fail at BEGIN IMMEDIATE. Only serialize the short DB sections
 # of the same project. File reads, response writes and other runs stay free.
 _journal_locks = defaultdict(Lock)
+_journal_thread = local()
 _EVENT_FIELDS = (
     "actor actor_type role channel task goal job job_id workspace tool assignee "
     "author submitter assigned_by verifier duration_ms success ok outcome "
@@ -56,6 +58,16 @@ def _redact_link(match):
     # A slash after a mathematical numerator often introduces a denominator,
     # e.g. N(c₀/D,w) or (s+1)/((a-b)(a+bs)). Keep absolute paths private.
     previous = match.string[max(match.start() - 1, 0) : match.start()]
+    # A typed map in inline math can look like a Windows drive followed
+    # by folders. Only admit a complete, narrowly specified TeX signature.
+    if (
+        re.fullmatch(
+            r"[A-Za-z]:\\mathbb\{[A-Z]\}(?:\^\w)?\\(?:to|rightarrow)\\mathbb\{[A-Z]\}(?:\^\w)?\$",
+            token,
+        )
+        and match.string[: match.start()].count("$") % 2
+    ):
+        return token
     if re.match(r"[a-zA-Z]:\\(?:mathbb|mathcal|mathbf|mathrm|mathfrak)\{", token) and not re.search(
         r"[/\\][\w.-]+[/\\]", token
     ):
@@ -71,7 +83,9 @@ def _redact_link(match):
         and not re.search(r"[/\\][\w.-]+[/\\]", token)
     ):
         return token
-    return "…"
+    # Do not let a redacted token swallow the closing math delimiter and
+    # pair the opening dollar with a different equation further down.
+    return "…$" if token.endswith("$") and match.string[: match.start()].count("$") % 2 else "…"
 
 
 def _visible(value, limit=1200, *, boundary=_BODY, chat=False):
@@ -91,6 +105,12 @@ def _visible(value, limit=1200, *, boundary=_BODY, chat=False):
 def _statement(value):
     if not isinstance(value, str):
         return ""
+    from .scope import validate_math_text
+
+    try:
+        validate_math_text(value)
+    except RunError:
+        return "原文含损坏字符，请对照委托原文和 Lean 声明"
     return _short_statement(value) if len(value) <= 2048 else _visible(value, 20000, boundary=_PROOF)
 
 
@@ -117,6 +137,64 @@ def _instruction(data):
         return ""
     text = re.split(r"`(?:by|exact|apply|simp|rw|have|intro|refine|theorem|lemma|def)\b", text, 1)[0]
     return _visible(text, 280)
+
+
+def _diagnosis(text):
+    """Keep the target error visible when a long Lake trace precedes it."""
+    if not isinstance(text, str) or "error" not in text:
+        return {}
+    target = re.search(r"(?m)^lake build \+([\w.']+)", text)
+    module = target[1].replace(".", "/") + ".lean" if target else ""
+    errors = []
+    matches = list(located_errors(text))
+    for index, hit in enumerate(matches):
+        name = hit[2].replace("\\", "/").removeprefix("./")
+        if not name.endswith(".lean"):
+            continue
+        if module and name.endswith("/" + module):
+            name = module
+        if not re.fullmatch(r"[\w.'/\-]+", name) or name.startswith("/") or ".." in name:
+            name = name.rsplit("/", 1)[-1]
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        message = hit[5].removeprefix("error: ")
+        if path := _PATH.search(message):
+            message = message[: path.start()] + "…"
+        lines = [f"{name}:{hit[3]}:{hit[4]}  {message}"]
+        for line in text[hit.end() : end].splitlines()[1:]:
+            if (
+                line.startswith(
+                    ("error:", "warning:", "info:", "trace:", "Some required targets", "lake build ")
+                )
+                or "LEAN_PATH=" in line
+                or _SECRET.search(line)
+                or _PATH.search(line)
+            ):
+                break
+            lines.append(line)
+        errors.append((name != module, _visible("\n".join(lines).rstrip())))
+    if not errors:
+        return {}
+    errors.sort(key=lambda entry: entry[0])
+    detail = _visible(errors[0][1].splitlines()[0], 180)
+    full = "\n".join(dict.fromkeys(item[1] for item in errors))[:4500]
+    return {"detail": detail, **({"diagnostic": full} if full != detail else {})}
+
+
+def checkpoint_diagnosis(text):
+    """The journal is durable. Record just one safe line, never the Lake transcript."""
+    detail = _diagnosis(text).get("detail")
+    if detail:
+        return detail
+    # An unlocated failure may be a short Tenon explanation. Do not expose
+    # command lines, absolute paths, credentials or the build environment.
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith(("lake ", "lean ", "warning:", "trace:", "info:", "LEAN_PATH=")):
+            continue
+        if _PATH.search(line) or _SECRET.search(line) or _BODY.search(line):
+            continue
+        return _visible(line, 180)
+    return ""
 
 
 def _fields(data, names):
@@ -166,11 +244,36 @@ class SnapshotUnavailable(RunError):
     """The journal exists but cannot currently provide a consistent snapshot."""
 
 
+class JournalReentryError(RuntimeError):
+    """Programming error, not a missing project or transient SQLite failure."""
+
+
+@contextmanager
+def _journal_entry(run_id):
+    """Reject recursion before either a timed or an untimed lock acquisition."""
+    if not hasattr(_journal_thread, "held"):
+        _journal_thread.held = set()
+    held = _journal_thread.held
+    if run_id in held:
+        raise JournalReentryError("同一线程不能重复进入当前项目的日志事务")
+    held.add(run_id)
+    try:
+        yield
+    finally:
+        held.remove(run_id)
+
+
+@contextmanager
+def _journal_guard(run_id):
+    with _journal_entry(run_id), _journal_locks[run_id]:
+        yield
+
+
 @contextmanager
 def _read(home, run_id):
     if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
         raise RunError("无效的运行 ID")
-    with _journal_locks[run_id], _read_folder(run_path(home, run_id), run_id) as data:
+    with _journal_guard(run_id), _read_folder(run_path(home, run_id), run_id) as data:
         yield data
 
 
@@ -207,8 +310,24 @@ def _read_folder(folder, run_id):
         raise SnapshotUnavailable("暂时无法读取运行记录") from exc
 
 
+def _stop_kind(data):
+    """Classify project state changes independently of proof-task incidents."""
+    if data.get("state") not in ("blocked", "paused"):
+        return None
+    detail = str(data.get("detail") or "")
+    if detail.startswith("无法读取有效的订阅剩余额度"):
+        return "quota_stops"
+    if re.match(r"已收到 [\d,]+ 轮响应", detail) or detail.startswith(
+        ("本轮已用完 ", "Token 已用 ", "Token 用量记录不完整", "API 费用", "API 预估费用", "订阅剩余 ")
+    ):
+        return "budget_stops"
+    return "project_blocks" if data.get("state") == "blocked" else None
+
+
 def _summary(row):
     fields = _fields(row, ("id", "goal", "statement", "created", "updated", "state"))
+    if _stop_kind(row) == "budget_stops":
+        fields["budget_paused"] = True
     config = _json(row.get("config"))
     title = config.get("title")
     if config.get("language") in ("en", "zh-CN"):
@@ -259,11 +378,28 @@ def list_runs(home: Path) -> list[dict]:
         try:
             with _read(home, key) as (folder, db, row):
                 item = _summary(row)
-                if row["state"] == "blocked":
-                    receipt = _delivery(folder, row)
-                    if receipt and receipt.get("all_answered") and receipt.get("counts", {}).get("refuted"):
-                        item["verdict"] = "refuted"
+                if row["state"] in ("blocked", "paused"):
+                    # A catalog entry has no current proof evidence. Keep the
+                    # saved receipt separate from the live project verdict.
+                    receipt = _delivery(folder, row, catalog=db)
+                    if receipt and receipt.get("all_answered") is True and "refutation_record" in receipt:
+                        item["refutation_record"] = receipt["refutation_record"]
                 config = _json(row.get("config"))
+                # A restored copy may carry both IDs. The last segment identifies
+                # the direct parent without looking up any other project.
+                parents = (config.get("duplicated_from"), config.get("restored_from"))
+                prefix = config.get("usage_prefix")
+                if isinstance(prefix, list) and prefix and isinstance(prefix[-1], dict):
+                    source = prefix[-1].get("id")
+                else:
+                    source = None if all(parents) else parents[0] or parents[1]
+                if (
+                    isinstance(source, str)
+                    and RUN_ID.fullmatch(source)
+                    and source in parents
+                    and source != key
+                ):
+                    item["copy_source"] = source
                 if row["state"] in ("paused", "running") and _budget_near_limit(config):
                     item["budget_near_limit"] = True
                 if row["state"] == "paused":
@@ -283,46 +419,87 @@ def list_runs(home: Path) -> list[dict]:
     return sorted(runs, key=lambda r: r["created"], reverse=True)
 
 
-def claim_index(home, key):
+def _external_claims(config):
+    return (
+        config.get("preset")
+        or config.get("reuse")
+        or (config.get("environment") and not config.get("system_env"))
+    )
+
+
+def _numbering_history(db):
+    scope = db.execute(
+        "SELECT id,time,data FROM events WHERE kind='commission' ORDER BY id LIMIT 1"
+    ).fetchone()
+    history = db.execute(
+        "SELECT * FROM events WHERE kind IN ('split','replanned','route') "
+        "OR (kind='tool_call' AND json_extract(data,'$.tool')='plan.split') ORDER BY id"
+    ).fetchall()
+    return scope, [_event(dict(e)) for e in history]
+
+
+def claim_index(home, key, *, include_dependencies=True, include_headers=False):
     """Only the fields needed by the browser's existing Claim numbering, on explicit search."""
     with _read(home, key) as (folder, db, row):
         if not _local_owner(folder, db):
             raise RunError("无法查阅此项目")
         config = _json(row.get("config"))
         plan = config.get("plan")
-        scope = db.execute(
-            "SELECT id,time,data FROM events WHERE kind='commission' ORDER BY id LIMIT 1"
-        ).fetchone()
-        events = [
-            _event(dict(e))
-            for e in db.execute(
-                "SELECT * FROM events WHERE kind IN ('split','replanned','route') "
-                "OR (kind='tool_call' AND json_extract(data,'$.tool')='plan.split') ORDER BY id"
-            )
-        ]
+        scope, events = _numbering_history(db)
     meta = _file(folder / "project", ".proof-project.json")
     goals = _goals(folder, plan, row["goal"], meta)
-    fields = ("kind", "statement", "children", "refutes", "decl", "source")
-    from .graph import number
+    fields = ("kind", "statement", "children", "refutes", "decl", "source", "file")
+    from .graph import external_blocks, number
 
     view = dict(
         id=key,
         goal=row["goal"],
-        scope=_scope(scope),
+        scope=_scope(scope, folder),
         events=events,
         goals=goals,
     )
-    number(view)
-    view["goals"] = {k: {field: g.get(field) for field in (*fields, "display_id")} for k, g in goals.items()}
-    if (config.get("prior_proofs") or {}).keys() - {g.get("proof") for g in goals.values()}:
-        prior = snapshot(home, key).get("proof_dependencies", {}).get("nodes", {})
+    refutations = include_dependencies and any(g.get("refutes") for g in goals.values())
+    if include_dependencies and (
+        refutations
+        or config.get("preset_digest")
+        or (config.get("prior_proofs") or {}).keys() - {g.get("proof") for g in goals.values()}
+    ):
+        current = snapshot(home, key)
+        if refutations and not current.get("integrity"):
+            for k, g in goals.items():
+                g["proof_status"] = current["goals"].get(k, {}).get("proof_status")
+        prior = current.get("proof_dependencies", {}).get("nodes", {})
         if prior:
             view["proof_dependencies"] = dict(
                 nodes={
-                    k: _fields(g, (*fields, "display_id", "version", "short_name", "verified"))
+                    k: _fields(
+                        g, (*fields, "workspace", "display_id", "version", "short_name", "verified", "paper")
+                    )
+                    | ({"preset": g["preset"]} if g.get("preset") else {})
                     for k, g in prior.items()
                 }
             )
+    counts = number(view)
+    external = _external_claims(config)
+    if include_dependencies and (external or refutations):
+        from .monitor_library import Library, source_blocks
+
+        try:
+            blocks = Library(home).read(key)["blocks"] if refutations else source_blocks(home, key)
+            view["external_blocks"] = [
+                b for b in external_blocks(view, counts, blocks) if external or b.get("refutes")
+            ]
+        except (OSError, RunError):
+            # An unavailable source snapshot must not hide the active goals.
+            pass
+    if include_headers:
+        fields += ("header",)
+    view["goals"] = {k: {field: g.get(field) for field in (*fields, "display_id")} for k, g in goals.items()}
+    for k, goal in goals.items():
+        if goal.get("paper"):
+            view["goals"][k]["paper"] = goal["paper"]
+        if goal.get("modules"):
+            view["goals"][k]["modules"] = [_fields(m, ("file", "decl")) for m in goal["modules"]]
     return view
 
 
@@ -348,6 +525,44 @@ def _route(data):
 def _event(row):
     data = _json(row["data"])
     result = _fields(data, _EVENT_FIELDS)
+    if row["kind"] == "state" and (stop := _stop_kind(data)):
+        result["stop"] = stop
+    if row["kind"] == "stall_assessed":
+        for key in ("work_ms", "attempts", "since_event", "minimum_ms", "minimum_attempts"):
+            if type(data.get(key)) is int and data[key] >= 0:
+                result[key] = data[key]
+        for key in ("eligible", "prolonged", "unavailable"):
+            if type(data.get(key)) is bool:
+                result[key] = data[key]
+    if row["kind"] == "rejected":
+        result.update(_diagnosis(data.get("detail")))
+    if row["kind"] == "prepared" and isinstance(data.get("previous_usage"), dict):
+        result["previous_usage"] = {
+            k: n
+            for k, n in data["previous_usage"].items()
+            if k in ("requests", "tokens", "responses", "api_cents") and type(n) in (int, float) and n >= 0
+        }
+    if row["kind"] == "token_usage":
+        # No raw provider turn or thread identifiers cross the monitor boundary.
+        for key in ("charged_tokens", "last"):
+            if type(data.get(key)) is int and data[key] >= 0:
+                result[key] = data[key]
+    if row["kind"] == "request_rejected":
+        from .budget import local_denial
+
+        result["local_denial"] = local_denial(data)
+    if data.get("tool") == "verify.run" and row["kind"] in ("tool_started", "tool_call"):
+        if isinstance(data.get("call_id"), str) and re.fullmatch(r"[\w-]{1,64}", data["call_id"]):
+            result["call_id"] = data["call_id"]
+    if data.get("operation") == "replan" and (
+        row["kind"] in ("brief_status", "resume_failed")
+        or (
+            row["kind"] == "brief"
+            and data.get("approved_by") == "local"
+            and data.get("actor") in ("pilot", "local")
+        )
+    ):
+        result["operation"] = "replan"
     if row["kind"] == "intake_stalled" and type(data.get("count")) is int:
         result["count"] = data["count"]
     if row["kind"] == "route_wait":
@@ -369,6 +584,7 @@ def _event(row):
                     "batches",
                     "resumed",
                     "fallback",
+                    "fallback_reason",
                     "rechecking",
                     "attempt",
                     "workers",
@@ -410,7 +626,7 @@ def _event(row):
     if row["kind"] == "model_recovery" and data.get("stage") in ("split", "doctor", "retry", "pause"):
         result["stage"] = data["stage"]
     # Earlier releases recorded a name and task, but no role.
-    name = row["agent"]
+    name = row["agent"] if "agent" in row.keys() else None
     if "role" not in result and name and row["kind"] in ("model_request", "model_result", "chat_request"):
         result["role"] = "prover" if name.startswith("worker-") else name.partition(":")[0]
     if row["kind"] == "budget_changed" and isinstance(data.get("changes"), dict):
@@ -427,6 +643,11 @@ def _event(row):
                 val = "关闭" if n is None else f"{n:,}" + ("%" if key == "min_remaining_percent" else "")
                 parts.append(names[key] + " " + val)
         result["detail"] = " · ".join(parts)
+        for field in ("previous", "changes"):
+            if isinstance(data.get(field), dict):
+                result[field] = {
+                    key: n for key, n in data[field].items() if key in names and (n is None or type(n) is int)
+                }
     if row["kind"] == "mode_changed":
         result.update(_fields(data, ("previous", "mode")))
     if row["kind"] == "concurrency_changed":
@@ -441,6 +662,31 @@ def _event(row):
         result["alternative_job"] = data["alternative_job"]
     if row["kind"] == "model_request" and type(data.get("read_warn")) is int and data["read_warn"] > 0:
         result["read_warn"] = data["read_warn"]
+    # repair_mathlib requeues a rejected job directly, without another
+    # assignment. Expose only the link from that runtime receipt. The
+    # journal reader checks the predecessor against its visible goal.
+    if row["kind"] == "delivered" and data.get("recovered") is True:
+        goal, job, previous = data.get("goal"), data.get("job"), data.get("previous_job")
+        if (
+            data.get("actor") == "system:runtime"
+            and data.get("actor_type") == "system"
+            and data.get("role") == "runtime"
+            and isinstance(name, str)
+            and name.strip()
+            and isinstance(goal, str)
+            and goal.strip()
+            and result.get("goal") == goal
+            and data.get("task_id") == result.get("task_id") == "prove:" + goal
+            and data.get("task", goal) == goal
+            and "job_id" not in data
+            and "proposed_by" not in data
+            and type(job) is int
+            and 0 < job < 2**53
+            and type(previous) is int
+            and 0 < previous < 2**53
+            and previous != job
+        ):
+            result["previous_job"] = previous
     if row["kind"] == "delivered" and data.get("proposed_by"):
         result.update(_fields(data, ("proposed_by", "source")))
     if row["kind"] == "delivered" and type(data.get("read_streak")) is int and data["read_streak"] > 0:
@@ -502,6 +748,16 @@ def _event(row):
         row["kind"] == "split" or (row["kind"] == "tool_call" and data.get("tool") == "plan.split")
     ) and isinstance(data.get("children"), list):
         result["children"] = [c for c in data["children"] if isinstance(c, str)]
+    if row["kind"] == "tool_call" and data.get("tool") == "proof.edit" and data.get("outcome") == "waiting":
+        # Waiting conveys no write or check. Keep routing metadata but never
+        # forward a proposal, its confirmation, or an arbitrary message.
+        keys = (
+            "actor", "actor_type", "role", "channel", "task", "goal", "job", "job_id", "workspace",
+            "tool", "task_id", "parent_task_id", "duration_ms", "outcome", "model_action",
+        )
+        result = {k: result[k] for k in keys if k in result}
+        if data.get("edit_stage") in ("confirm", "readback"):
+            result["edit_stage"] = data["edit_stage"]
     return dict(_fields(row, ("id", "time", "agent", "kind")), data=result)
 
 
@@ -547,7 +803,11 @@ def _input(row, config, goals, *, owner_view=False):
         else:
             kind = "plan"
     tex = _TEX.fullmatch(source)
-    if kind == "case":
+    if kind == "paper" and not config.get("files"):
+        from .commission import paper_name
+
+        name = paper_name(name, config)
+    elif kind == "case":
         name = Path(tex[1]).name if tex else "case.json"
     elif kind == "problem":
         name = None
@@ -588,7 +848,7 @@ def _contract_view(contract):
         )
 
 
-def _scope(record):
+def _scope(record, folder=None):
     if not record:
         return None
     data = _json(record["data"]).get("scope")
@@ -604,6 +864,13 @@ def _scope(record):
                     statement=_statement(item.get("statement")),
                 )
             )
+    if folder:
+        from .source import paper_claims
+
+        paper = paper_claims(folder, data.get("document"), items)
+        for item in items:
+            if item["goal"] in paper:
+                item["paper"] = paper[item["goal"]]
     result = dict(
         _fields(data, ("root", "owner", "assumptions")),
         event_id=record["id"],
@@ -744,13 +1011,17 @@ def _environments(project, meta):
     return items
 
 
-def _goals(folder, plan_name, root, meta):
+def _goals(folder, plan_name, root, meta, *, originals=None):
     project = folder / "project"
     plan = _file(project, plan_name)
     nodes = plan.get("goals")
     targets = meta.get("targets")
     if not isinstance(nodes, dict):
         return {}
+    if originals is not None:
+        # A real Lean call may outlive a removed plan edge. Keep the full
+        # identity index private, while projecting only the selected branch.
+        originals.update(nodes)
     # --goal may select one branch of a much larger plan.
     reachable, todo = set(), [root]
     while todo:
@@ -851,13 +1122,23 @@ def _timeline(goals, events, fixed, truncated):
 
 def earlier_events(home, run_id, before):
     """Read one bounded, immutable page. The exclusive cursor survives concurrent appends."""
-    with _read(home, run_id) as (_, db, _):
+    with _read(home, run_id) as (_, db, row):
+        # A revision can reuse event IDs. Bind the page to the same read transaction as its rows.
+        row = row or {}
+        identity = _fields(row, ("id", "created"))
+        try:
+            config = json.loads(row.get("config"))
+        except (ValueError, TypeError, RecursionError):
+            config = None
+        # Only a valid legacy config defaults to revision 1, as in snapshot().
+        revision = config.get("revision", 1) if isinstance(config, dict) else None
+        identity["revision"] = revision if type(revision) is int and 0 < revision <= 2**53 - 1 else None
         rows = db.execute(
             "SELECT * FROM events WHERE id<? ORDER BY id DESC LIMIT ?", (before, EVENT_LIMIT)
         ).fetchall()
     events = [_event(dict(row)) for row in reversed(rows)]
     declarations = _timeline({}, events, set(), True)
-    return dict(events=events, declarations={k: v for k, v in declarations.items() if isinstance(k, str)})
+    return dict(identity, events=events, declarations={k: v for k, v in declarations.items() if isinstance(k, str)})
 
 
 def _commission(db):
@@ -917,7 +1198,77 @@ def _matches_commission(report, commission):
     return len(goals) == len(expected) and goals == inventory(items)
 
 
-def _delivery(folder, row, commission=None):
+def _same_delivery_stop(row, report):
+    """Historical exports have no epoch. Never mix a marked and unmarked stop."""
+    if row["state"] not in ("blocked", "paused"):
+        return True
+    progress = row.get("progress")
+    if not isinstance(progress, dict):
+        progress = _json(progress)
+    if "delivery_epoch" not in progress and "delivery_epoch" not in report:
+        if row["state"] == "paused":
+            return not report.get("accepted") and not any(
+                isinstance(item, dict) and item.get("status") == "refuted" for item in report.get("items", ())
+            )
+        return not report.get("accepted")
+    epoch = progress.get("delivery_epoch")
+    return (
+        isinstance(epoch, str) and re.fullmatch("[0-9a-f]{32}", epoch) is not None
+        and report.get("delivery_epoch") == epoch
+        and report.get("accepted") is False
+    )
+
+
+def _refutation_record(report, commission, goals, targets):
+    """Match a saved negative receipt. The graph checks current evidence separately."""
+    if (
+        report.get("state") not in ("blocked", "paused")
+        or (report.get("state") == "paused" and not report.get("delivery_epoch"))
+        or report.get("all_answered") is not True
+        or report.get("accepted") is not False
+        or report.get("all_proved") is not False
+        or report.get("reuse_error")
+        or not report.get("fingerprint")
+        or (report.get("scope") and not commission)
+        or not _matches_commission(report, commission)
+    ):
+        return False
+    seen, counts = set(), {"proved": 0, "refuted": 0}
+    for item in report["items"]:
+        key, status, evidence = item.get("goal"), item.get("status"), item.get("evidence")
+        if not isinstance(key, str) or not key or key in seen or status not in ("proved", "refuted"):
+            return False
+        seen.add(key)
+        counts[status] += 1
+        if not isinstance(evidence, dict) or not all(
+            isinstance(evidence.get(k), str) and evidence[k] for k in ("proof", "file", "decl")
+        ):
+            return False
+        source = key
+        if status == "refuted":
+            source += "-refutation"
+            if evidence.get("refutes") != key or not evidence["proof"].endswith("#" + source):
+                return False
+        if goals is not None:
+            original = goals.get(key, {})
+            if (
+                not item.get("statement") or original.get("statement") != item["statement"]
+                or original.get("source", "") != item.get("source", "")
+                or (item.get("header") and item["header"] != targets.get(key, {}).get("header"))
+            ):
+                return False
+            if goals.get(source, {}).get("proof") != evidence["proof"]:
+                return False
+            if status == "refuted":
+                target = targets.get(source, {})
+                if any(not target.get(k) or target[k] != evidence.get(k) for k in ("refutes", "decl", "file", "header")):
+                    return False
+    return bool(counts["refuted"]) and all(
+        type(n) is int and n == counts.get(k, 0) for k, n in report["counts"].items()
+    ) and all(report["counts"].get(k, 0) == n for k, n in counts.items())
+
+
+def _delivery(folder, row, commission=None, *, catalog=None, goals=None, targets=None):
     if row["state"] in LIVE:
         return None  # The last pause's export is stale once resumed.
     data = _file(folder, "delivery.json")
@@ -928,27 +1279,46 @@ def _delivery(folder, row, commission=None):
         or not isinstance(data.get("counts"), dict)
     ):
         return None
-    if row["state"] == "completed" and not _matches_commission(data, commission):
+    if not _same_delivery_stop(row, data):
         return None
-    fields = ("goal", "statement", "status", "reason", "source", "plan_state")
+    if (row["state"] in ("completed", "blocked") or data.get("delivery_epoch")) and not _matches_commission(data, commission):
+        return None
+    from .scope import missing_explanations
+
+    scope = data.get("scope")
+    request = scope.get("request") if isinstance(scope, dict) else ""
+    fields = ("goal", "status", "reason", "source", "plan_state")
+    extra = {}
+    if data["counts"].get("refuted") or any(
+        isinstance(item, dict) and item.get("status") == "refuted" for item in data["items"]
+    ):
+        try:
+            if catalog is not None:
+                commission = _commission(catalog)
+            extra["refutation_record"] = _refutation_record(data, commission, goals, targets)
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+            extra["refutation_record"] = False
     return dict(
         _fields(data, ("accepted", "all_answered", "all_proved", "note", "fingerprint", "reuse_error")),
+        **extra,
+        missing_explanations=missing_explanations(request, data.get("note")),
         reuse=[
             _fields(s, ("goal", "decl", "mode", "usage"))
             for s in data.get("reuse", [])
             if isinstance(s, dict)
         ],
         counts=_fields(data["counts"], ("proved", "refuted", "blocked", "pending")),
-        items=[_fields(item, fields) for item in data["items"] if isinstance(item, dict)],
+        items=[
+            _fields(item, fields)
+            | ({"statement": _statement(item["statement"])} if item.get("statement") else {})
+            for item in data["items"]
+            if isinstance(item, dict)
+        ],
     )
 
 
-def _task_prefix(db, before):
-    """Seed the live view and its display numbering in the same history scan."""
-    pending, managers, issues = {}, {}, {}
-    checkpoint = []
-    order = {}
-    for row in db.execute(
+def _task_history(db, before):
+    return db.execute(
         """SELECT * FROM events WHERE id<? AND (kind IN
             ('route','split','replanned','task_ready','task_preparing','task_queued','assigned','model_request','model_result','proof_batch',
              'model_retry','task_deferred','model_recovery','reference_requested','reference_result','dispatch_wait',
@@ -958,7 +1328,15 @@ def _task_prefix(db, before):
              'doctor_requested','doctor_decision','awaiting_review','released','rejected')
              OR (kind='tool_call' AND instr(data,'plan.split')>0)) ORDER BY id""",
         (before,),
-    ):
+    ).fetchall()
+
+
+def _task_prefix(history):
+    """Seed the live view and its display numbering in the same history scan."""
+    pending, managers, issues = {}, {}, {}
+    checkpoint = []
+    order = {}
+    for row in history:
         data, kind = _json(row["data"]), row["kind"]
         if kind in ("route", "split", "replanned", "tool_call"):
             if kind == "tool_call" and data.get("tool") != "plan.split":
@@ -1108,8 +1486,7 @@ def owner_activity(home, run_id):
         return view
 
 
-def _owner_history(db):
-    history = db.execute("SELECT * FROM messages ORDER BY id DESC LIMIT 200").fetchall()
+def _owner_history(history):
     for m in reversed(history):
         files = _json(m["files"], list) if "files" in m.keys() else []
         yield dict(
@@ -1140,18 +1517,18 @@ def _actions(folder, db, row, pending, delegated):
         actions = []
     elif state in ("paused", "blocked", "interrupted", "failed", "waiting"):
         actions = ["approve", "reject", "stop"] if pending else ["resume", "stop"]
+        from .recovery import can_recheck
+
         progress = row.get("progress") or {}
         if (
             not pending
             and delegated
             and state in ("blocked", "paused")
-            and progress.get("blocked")
-            and not progress.get("ready")
             and db.execute("SELECT 1 FROM events WHERE kind='commission' LIMIT 1").fetchone()
-            and not db.execute(
-                "SELECT 1 FROM jobs WHERE state IN ('assigned','delivered','applying') LIMIT 1"
-            ).fetchone()
+            and can_recheck(db, folder, progress)
         ):
+            if progress.get("state") == "done":
+                actions.remove("resume")
             actions.append("recheck")
     else:
         return []
@@ -1251,13 +1628,32 @@ def _resources(folder, row):
                 result[name][field] = [_visible(t, 120) for t in tasks[:64] if isinstance(t, str)]
         if isinstance(counts.get("reason"), str):
             result[name]["reason"] = _visible(counts["reason"], 120)
+        sample = counts.get("pressure_checked_at")
+        if name == "lean" and type(sample) is int and 0 < sample < 10**13:
+            result[name]["pressure_checked_at"] = sample
     return result
+
+
+def can_revise(config):
+    return (
+        config.get("owner") == "llm"
+        and bool(config.get("inventory"))
+        and config.get("input") in ("problem", "paper")
+    )
+
+
+def _budget_view(db, config, home):
+    from .budget import snapshot as budget_snapshot
+
+    try:
+        return budget_snapshot(db, config, home=home)
+    except (RunError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        # A damaged meter must not hide the proof or imply zero usage.
+        return None
 
 
 def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, after=0, pilot=False) -> dict:
     """Return projected statuses, never a command interface or raw DB dump."""
-    from .budget import snapshot as budget_snapshot
-
     if interactive and isinstance(run_id, str) and RUN_ID.fullmatch(run_id):
         base = Path(home).expanduser().resolve()
         if (run_path(base, run_id) / "revision.pending").exists():
@@ -1266,13 +1662,11 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
             Journal.select(base, run_id)
     with _read(Path(home).expanduser().resolve(), run_id) as (folder, db, row):
         config = _json(row.get("config"))
-        try:
-            limits = budget_snapshot(db, config, home=home)
-        except (RunError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
-            # A damaged meter must not hide the proof or imply zero usage.
-            limits = None
+        # Only legacy journals reconstruct missing counters from events.
+        legacy = "meter" not in config
+        if legacy:
+            limits = _budget_view(db, config, home)
         owner = (edit_budget or interactive or pilot) and _local_owner(folder, db)
-        editable = owner and limits is not None and row["state"] not in FINISHED + UNPREPARED
         raw_events = db.execute(
             "SELECT * FROM events ORDER BY id DESC LIMIT ?", (EVENT_LIMIT + 1,)
         ).fetchall()
@@ -1293,7 +1687,7 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
             # Keep the clock accurate even when a client cannot load older pages.
             states = db.execute(
                 "SELECT time,kind,data FROM events WHERE kind IN ('setup','start','state','brief','brief_status') ORDER BY id"
-            )
+            ).fetchall()
             if not commission:
                 commission = db.execute(
                     "SELECT id,time,data FROM events WHERE kind='commission' ORDER BY id LIMIT 1"
@@ -1302,32 +1696,8 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
             count = len(raw_events)
             calls = sum(e["kind"] == "model_request" for e in raw_events)
             states = reversed(raw_events)
-        clock = RunClock()
-        receipts = {}
-        for event in states:
-            if event["kind"] in ("start", "state"):
-                clock.observe(event)
-            elif event["kind"] in ("brief", "brief_status") and (interactive or pilot) and owner:
-                data = _json(event["data"])
-                key = data.get("pilot")
-                if not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{32}", key):
-                    continue
-                if event["kind"] == "brief":
-                    if data.get("approved_by") == "local" and data.get("actor") in ("pilot", "local"):
-                        receipts[key] = dict(_fields(data, ("operation", "goal")), status="recorded")
-                elif data.get("status") in ("active", "received", "applied", "skipped", "finished"):
-                    entry = receipts.pop(key, {})
-                    receipts[key] = dict(entry, **_fields(data, ("status", "count", "goal")))
-                    if data.get("detail"):
-                        receipts[key]["detail"] = _visible(data["detail"], 160)
-            if truncated and not started_at and (event["kind"] == "setup" or clock.first):
-                started_at = event["time"]
-        if raw_events and count != raw_events[0]["id"]:
-            clock.valid = False
         recent = recent and count == raw_events[0]["id"]
-        prefix, order = (
-            _task_prefix(db, raw_events[EVENT_LIMIT - 1]["id"]) if truncated and not recent else ([], {})
-        )
+        history = _task_history(db, raw_events[EVENT_LIMIT - 1]["id"]) if truncated and not recent else []
         agents = db.execute("SELECT name,status,task,turns,updated FROM agents ORDER BY name").fetchall()
         jobs = db.execute(
             "SELECT id,agent,goal,workspace,state,updated,detail FROM jobs ORDER BY id"
@@ -1339,8 +1709,8 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
         )
         decisions = db.execute("SELECT id,time,question,state,note FROM decisions ORDER BY id").fetchall()
         controls = {}
+        delegated = config.get("owner") == "llm"
         if interactive:
-            delegated = config.get("owner") == "llm"
             pending = any(d["state"] == "pending" for d in decisions)
             controls = dict(
                 interactive=True,
@@ -1348,26 +1718,60 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
                 actions=_actions(folder, db, row, pending, delegated) if owner else [],
             )
             if owner:
-                from .role_models import snapshot as models_snapshot
                 from .commission import editable as can_edit_intake
 
                 controls.update(manageable=True, can_edit=can_edit_intake(db, row, config))
-                controls["models"] = models_snapshot(
-                    config, home=home, editable=row["state"] not in FINISHED + UNPREPARED
-                )
-            if owner and delegated:
-                # Chat content is separate from the redacted collaboration timeline.
-                controls["messages"] = list(_owner_history(db))
-        if owner and (interactive or pilot) and config.get("owner") == "llm":
-            queued = any(
-                i["status"] == "recorded" and i.get("operation") == "replan" for i in receipts.values()
-            )
-            controls["planning"] = dict(
-                receipts=receipts,
-                replan=config.get("management") == "layered"
-                and not queued
-                and "recheck" in controls.get("actions", []),
-            )
+                if delegated:
+                    messages = db.execute("SELECT * FROM messages ORDER BY id DESC LIMIT 200").fetchall()
+
+    # Release SQLite's shared lock before replaying JSON, redacting chat or
+    # reading account files. Every journal row still comes from one snapshot.
+    prefix, order = _task_prefix(history) if history else ([], {})
+    del history
+    if not legacy:
+        limits = _budget_view(None, config, home)
+    editable = owner and limits is not None and row["state"] not in FINISHED + UNPREPARED
+    if interactive and owner:
+        from .role_models import snapshot as models_snapshot
+
+        controls["models"] = models_snapshot(
+            config, home=home, editable=row["state"] not in FINISHED + UNPREPARED
+        )
+        if delegated:
+            controls["messages"] = list(_owner_history(messages))
+    clock = RunClock()
+    receipts = {}
+    for event in states:
+        if event["kind"] in ("start", "state"):
+            clock.observe(event)
+        elif event["kind"] in ("brief", "brief_status") and (interactive or pilot) and owner:
+            data = _json(event["data"])
+            key = data.get("pilot")
+            if not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{32}", key):
+                continue
+            if event["kind"] == "brief":
+                if data.get("approved_by") == "local" and data.get("actor") in ("pilot", "local"):
+                    receipts[key] = dict(_fields(data, ("operation", "goal")), status="recorded")
+            elif data.get("status") in ("active", "received", "applied", "skipped", "finished"):
+                entry = receipts.pop(key, {})
+                receipts[key] = dict(entry, **_fields(data, ("status", "count", "goal")))
+                if data.get("detail"):
+                    receipts[key]["detail"] = _visible(data["detail"], 160)
+        if truncated and not started_at and (event["kind"] == "setup" or clock.first):
+            started_at = event["time"]
+    if raw_events and count != raw_events[0]["id"]:
+        clock.valid = False
+    if owner and (interactive or pilot) and delegated:
+        queued = any(i["status"] == "recorded" and i.get("operation") == "replan" for i in receipts.values())
+        controls["planning"] = dict(
+            receipts=receipts,
+            pending_replan=queued,
+            replan=config.get("management") == "layered"
+            and not queued
+            and not row["progress"].get("ready")
+            and bool(row["progress"].get("blocked"))
+            and "recheck" in controls.get("actions", []),
+        )
 
     events = [_event(dict(r)) for r in reversed(raw_events[:EVENT_LIMIT])]
     _legacy_failure(folder, row, events)
@@ -1389,23 +1793,57 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
             else []
         )
     activity = _activity(events, agents, row["goal"]) if row["state"] in LIVE else ""
+    from .monitor_library import _binding_stamp
+
+    binding = _binding_stamp(folder / "project", config.get("plan"))
     meta = _file(folder / "project", ".proof-project.json")
-    goals = _goals(folder, config.get("plan"), row["goal"], meta)
-    jobs = [_fields(dict(r), r.keys()) for r in jobs]
+    # Identity checks must see the original statement, not a redacted or
+    # truncated rendering. Keep these local to this read, outside the view.
+    originals = {}
+    goals = _goals(folder, config.get("plan"), row["goal"], meta, originals=originals)
+    jobs = [dict(r) for r in jobs]
     for job in jobs:
+        if job["state"] == "rejected":
+            job["detail"] = _diagnosis(job["detail"]).get("detail", job["detail"])
+        job.update(_fields(job, job))
         saved = held.get(job["goal"])
         if saved and saved["id"] == job["id"] and job["state"] in ("applying", "delivered"):
             job["premises"] = _current_premises(
                 job["goal"], saved["conditional"], goals, meta.get("targets", {})
             )
     source = _input(row, config, goals, owner_view=interactive and owner)
+    if source["kind"] == "paper" and source["file"] in ("paper.tex", "input") and source.get("files"):
+        # Older portable archives removed the local path, even for a single upload.
+        from .commission import single_upload
+
+        if name := single_upload(folder, config):
+            source["file"] = name
+    if interactive and owner:
+        from .references import library_version
+
+        if version := library_version(folder, config):
+            source["library_version"] = version
+    if interactive and owner and config.get("origins"):
+        from .commission import paper_pages
+
+        pages = paper_pages(home, config)
+        source["pages"] = {
+            name: n
+            for name, n in pages.items()
+            if name in source.get("files", ()) and isinstance(n, int) and 0 < n <= 2000
+        }
     fixed = config.get("fixed")
     if not isinstance(fixed, list):
         # Before the fixed inventory field, only case templates supplied targets.
         fixed = [k for k, v in goals.items() if v["decl"]] if source["kind"] == "case" else []
     fixed = [k for k in fixed if isinstance(k, str)]
     _timeline(goals, events, set(fixed), truncated)
-    receipt = _delivery(folder, row, commission)
+    receipt = _delivery(folder, row, commission, goals=originals, targets=meta.get("targets", {}))
+    if receipt and receipt.get("note"):
+        boundary = next((e for e in raw_events if e["kind"] in ("start", "delivery_note")), None)
+        if boundary and boundary["kind"] == "start":
+            receipt["note"] = None
+            receipt["missing_explanations"] = []
     integrity = None
     checked = {}
     if row["state"] == "completed":
@@ -1420,6 +1858,7 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
         _summary(row),
         **controls,
         revision=config.get("revision", 1),
+        can_revise=can_revise(config),
         revision_requests_start=(config.get("revisions") or [{}])[-1].get("requests"),
         revision_contract=None if commission else _contract_view(config.get("revision_contract")),
         detail=_visible(row.get("detail", "")),
@@ -1440,7 +1879,7 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
         layered=config.get("management") == "layered",
         fixed=fixed,
         input=source,
-        scope=_scope(commission),
+        scope=_scope(commission, folder),
         system_env=config.get("system_env") if config.get("system_env") in ("mathlib", "basic") else None,
         preset=(
             _fields(config["preset"], ("id", "name", "version"))
@@ -1468,8 +1907,13 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
     from .graph import add_reuse, project
 
     # A delta has no split prefix. Its recipient already has the original order.
-    add_reuse(folder, config, meta, view, checked)
-    project(view, meta.get("targets", {}), held, numbered=not recent)
+    current = add_reuse(folder, config, meta, view, checked, originals)
+    if binding != _binding_stamp(folder / "project", config.get("plan")):
+        current = set()
+        view["reference_scope"] = "refresh"
+        view.pop("proof_dependencies", None)
+        view.pop("evidence_scope", None)
+    project(view, meta.get("targets", {}), held, current=current, numbered=not recent)
     return view
 
 
@@ -1555,10 +1999,15 @@ def _index_refs(index, decl, source, text, *, header=False):
             # LSP columns are UTF-16 code units.
             raw = source[row].encode("utf-16-le")
             word = raw[2 * start : 2 * end].decode("utf-16-le", errors="ignore")
+            # Accept ranges with or without the explicit root qualifier.
+            if word == name and raw.endswith("_root_.".encode("utf-16-le"), 0, 2 * start):
+                word = "_root_." + word
+            if word.startswith("_root_."):
+                matches_name = word.removeprefix("_root_.") == name
+            else:
+                matches_name = word == name or name.endswith("." + word)
             # A constant may be followed by field notation (e.g. chart.symm.trans).
-            if (word == name or name.endswith("." + word)) and (
-                word in tokens or any(t.startswith(word + ".") for t in tokens)
-            ):
+            if matches_name and (word in tokens or any(t.startswith(word + ".") for t in tokens)):
                 matches.append((row, start, word, name, module))
     return [(word, name, module) for _, _, word, name, module in sorted(matches)]
 
@@ -1741,7 +2190,7 @@ def definitions(home, run_id, goal):
     if not plan or meta.get("plan") != plan:
         raise RunError("未找到目标计划")
     entry = _goals(folder, plan, root, meta).get(goal)
-    if entry is None and config.get("prior_proofs"):
+    if entry is None and (config.get("prior_proofs") or config.get("preset_digest")):
         dependencies = snapshot(home, run_id).get("proof_dependencies", {})
         entry = dependencies.get("nodes", {}).get(goal)
     workspaces = meta.get("workspaces", [])

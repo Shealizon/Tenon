@@ -15,14 +15,35 @@ import sys
 import tempfile
 import unicodedata
 
-from tenon.portable import directory_fd, file_lock, mount_directory, private_dir, relative_path
+from tenon.portable import (
+    directory_fd,
+    extended_path,
+    file_lock,
+    mount_directory,
+    open_local,
+    private_dir,
+    relative_path,
+)
 from . import background, budget, role_models, connections
 from .startup import STRATEGIES, StartOptions, start
 from .proof import LAKE_FILES, META, PENDING, ProofError, inside, lake_root, workspace_names
-from .report import delivery_markdown, save_review
+from .report import delivery_markdown, save_review, usage_segments
 from .scheduling import MODES, DEFAULT_MODE
 from .slots import validate_slots
-from .state import FINISHED, LIVE, UNPREPARED, Journal, RUN_ID, RunError, encode, home_path, now, record, run_ids
+from .state import (
+    FINISHED,
+    LIVE,
+    UNPREPARED,
+    Journal,
+    RUN_ID,
+    RunError,
+    check_database,
+    encode,
+    home_path,
+    now,
+    record,
+    run_ids,
+)
 
 
 _EXTENSIONS = {".tex", ".txt", ".md", ".lean"}
@@ -206,6 +227,76 @@ def _verified_environment(home, row, stage=None):
     return root
 
 
+def paper_name(source, config):
+    """A legacy one-file submission stores its text only in input/paper.tex."""
+    name = Path(str(config.get("paper_name") or source).replace("\\", "/")).name
+    return name if Path(name).suffix.lower() in _EXTENSIONS else "paper.tex"
+
+
+def single_upload(folder, config):
+    """Resolve an anonymized package source only from this run's verified input."""
+    from .monitor_library import _document_hash, _read_bytes, _stamp
+
+    files = config.get("files")
+    if config.get("input") != "paper" or config.get("file_ranges"):
+        return None
+    if not isinstance(files, list) or len(files) != 1:
+        return None
+    name = files[0]
+    try:
+        validate_documents([dict(name=name, content="x")])
+        paper = folder / "input/paper.tex"
+        upload = folder / "input/.uploads" / name
+        proof = _document_hash(paper, _stamp(paper))
+        doc = config.get("document")
+        if not proof or (isinstance(doc, dict) and doc.get("sha256") and doc["sha256"] != proof):
+            return None
+        stamp = _stamp(upload)
+        if proof == _document_hash(upload, stamp):
+            return name
+        # new_input normalizes Windows line endings in the private proof copy.
+        original = _read_bytes(upload, stamp)
+        normalized = original.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        if original and hashlib.sha256(normalized).hexdigest() == proof:
+            return name
+    except (OSError, RunError, ValueError):
+        pass
+    return None
+
+
+def paper_pages(home, config):
+    """Older projects have page counts only on their local upload receipts."""
+    pages = dict(config["paper_pages"]) if isinstance(config.get("paper_pages"), dict) else {}
+    origins = config.get("origins")
+    if pages or not isinstance(origins, dict) or not (home / "pilot" / "papers").is_dir():
+        return pages
+    from .references import _origin
+
+    for name, key in origins.items():
+        if not name.lower().endswith(".pdf.txt"):
+            continue
+        try:
+            meta = _origin(home, key, None)
+            if isinstance(meta, dict) and meta.get("format") == "pdf" and meta.get("pages"):
+                pages[name] = meta["pages"]
+        except (RunError, OSError, ValueError):
+            continue
+    return pages
+
+
+def _pdf_id(home, origin, content):
+    """Resolve a local PDF receipt, including its binding to the extracted text."""
+    from .references import _origin
+
+    try:
+        meta = _origin(home, origin, content)
+        if meta.get("format") == "pdf" and re.fullmatch("[0-9a-f]{64}", meta.get("id", "")):
+            return meta["id"]
+    except (OSError, ValueError, RunError):
+        pass
+    return None
+
+
 def template(home, run_id):
     """Return material for an independent commission. Never copy runtime state or read external inputs."""
     from .monitor_library import _bytes
@@ -215,7 +306,7 @@ def template(home, run_id):
     files, missing = [], []
     uploads = config.get("files")
     if not uploads and config.get("input") == "paper":
-        uploads = [Path(row["source"]).name]
+        uploads = [paper_name(row["source"], config)]
     for name in uploads or []:
         try:
             validate_documents([dict(name=name, content="x")])
@@ -260,6 +351,12 @@ def template(home, run_id):
         problem=config.get("request", "")
         or ("" if uploads else row["statement"].removeprefix("用户委托范围 · ")),
         files=files,
+        rawDigests={
+            f["name"]: digest
+            for f in files
+            if f.get("origin") and (digest := _pdf_id(home, f["origin"], f["content"]))
+        },
+        pages=paper_pages(home, config),
         environment=original,
         environment_missing=unavailable or bool(original and not lake_root(Path(original))),
         missing=missing,
@@ -278,6 +375,43 @@ def template(home, run_id):
     )
 
 
+def _request_hash(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _reattached_retry(home, data, previous):
+    """Recheck a retry against the original request, allowing only renewed PDF receipts."""
+    retry = dict(data)
+    changed = False
+    for field in ("files", "reference_files"):
+        if field not in data:
+            continue
+        items = data[field]
+        if not isinstance(items, list) or len(items) > 8:
+            return False
+        retry[field] = []
+        keys = (
+            previous.get("origins", {})
+            if field == "files"
+            else {f["name"]: f["origin"] for f in previous.get("reference_files", [])}
+        )
+        for item in items:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                return False
+            new, old = item.get("origin"), keys.get(item["name"])
+            if new and old and new != old:
+                text = item.get("content", "")
+                if not isinstance(text, str):
+                    return False
+                digest = _pdf_id(home, new, text)
+                if not digest or digest != _pdf_id(home, old, text):
+                    return False
+                item = dict(item, origin=old)
+                changed = True
+            retry[field].append(item)
+    return changed and _request_hash(retry) == previous.get("request_hash")
+
+
 @contextmanager
 def _submission(home, data):
     """Treat retries as a single request across tabs and local monitor processes."""
@@ -289,7 +423,7 @@ def _submission(home, data):
         return
     if not isinstance(token, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{16,80}", token):
         raise RunError("提交编号无效")
-    digest = hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    digest = _request_hash(data)
     folder = home / "runs"
     private_dir(folder, parents=True)
     fd = directory_fd(folder)
@@ -311,7 +445,7 @@ def _submission(home, data):
                 continue
             if not owned:
                 raise RunError("仅本机项目所有者可操作")
-            if previous.get("request_hash") != digest:
+            if previous.get("request_hash") != digest and not _reattached_retry(home, data, previous):
                 raise RunError("提交内容已更改，请重新提交")
             yield {}, key
             return
@@ -323,7 +457,7 @@ def _submission(home, data):
 def _publish_edit(current, stage, original):
     """Keep the run ID, lock, user settings and journal. Only replace a prepared input and project."""
     from .checkpoints import checkpoint
-    from .monitor_data import _journal_locks
+    from .monitor_data import _journal_guard
 
     item = stage.info()
     source = str(current.path / Path(item["source"]).relative_to(stage.path))
@@ -336,11 +470,19 @@ def _publish_edit(current, stage, original):
     save_review(stage, project_path=current.project)
     # Even a prepared workspace may contain local file edits. Keep it recoverable.
     checkpoint(current, automatic=True)
-    with _journal_locks[current.id], ExitStack() as undo:
+    with _journal_guard(current.id), ExitStack() as undo:
         with current.connect(write=True) as db:
             row = db.execute("SELECT * FROM run WHERE id=?", (current.id,)).fetchone()
             if not row or json.loads(row["config"]) != original or not editable(db, row, original):
                 raise RunError("项目状态或设置已变化，请刷新后重试")
+            if config.get("mathlib_startup", {}).get("cache") == "existing":
+                # Move the unchanged environment inside the existing rollback
+                # transaction. It is never shared with another run.
+                old_main = inside(current.project, "main")
+                new_main = inside(stage.project, "main")
+                shutil.rmtree(new_main)
+                old_main.rename(new_main)
+                undo.callback(new_main.rename, old_main)
             for name in ("input", "project", "delivery.json", "delivery.md", "review.md"):
                 active, updated = inside(current.path, name), inside(stage.path, name)
                 if active.exists():
@@ -360,10 +502,21 @@ def _publish_edit(current, stage, original):
         undo.pop_all()
 
 
+_editing = {}
+
+
+def edit_stage(home, run, request_id):
+    """Only ephemeral stage names. No pending papers or account data."""
+    return _editing.get((home_path(home), run, request_id))
+
+
 def _prepare(args, data, title, intake, location, *, reserved=None):
     home = args.home
 
     def progress(phase, **metrics):
+        if reserved is None:
+            _editing[edit_key] = phase
+            return
         with reserved.connect(write=True) as db:
             if db.execute("SELECT state FROM run").fetchone()[0] != "preparing":
                 raise RunError("已取消准备")
@@ -384,6 +537,9 @@ def _prepare(args, data, title, intake, location, *, reserved=None):
                 raise RunError("已创建的项目不支持迁移保存位置")
             current = Journal(folder, home=home)
             ctx.enter_context(current.lock())
+            edit_key = (home, current.id, data.get("request_id"))
+            ctx.callback(_editing.pop, edit_key, None)
+            progress("files")
         else:
             current = None
             config = {}
@@ -407,7 +563,12 @@ def _prepare(args, data, title, intake, location, *, reserved=None):
 
             if data.get("reuse") or data.get("environment"):
                 raise RunError("Lean 预设与本机工程、已有项目不可同时作为环境")
-            args.environment, selected = environment(home, tmp / "preset", data["preset"])
+            imports = {}
+            args.environment, selected = environment(home, tmp / "preset", data["preset"], imports=imports)
+            if imports:
+                from tenon.kernel_gate import fingerprint
+
+                intake.update(imports=imports, preset_digest=fingerprint([selected, imports]))
             # Never persist a path to the temporary mount or follow a future version.
             intake.update(preset=selected, environment=None)
         elif data.get("reuse"):
@@ -451,21 +612,31 @@ def _prepare(args, data, title, intake, location, *, reserved=None):
         try:
             if not reserved:
                 ctx.enter_context(stage.lock())
+            if not reserved and "reference_sources" in data:
+                from .reference_library import seed_intake
+
+                seed_intake(stage, data)
             start(
                 args,
                 title=title,
                 uploads=uploads,
                 journal=stage,
                 intake=intake,
-                progress=progress if reserved else None,
+                progress=progress if reserved or current else None,
+                previous_mathlib=(current.project / "main", config["mathlib_seal"])
+                if current and config.get("system_env") == "mathlib" and config.get("mathlib_seal")
+                else None,
             )
             if current:
+                progress("save")
                 _publish_edit(current, stage, config)
             elif not reserved:
                 stage.register_location()
             if uploads or intake.get("reference_files"):
                 from .references import seed
 
+                if current:
+                    progress("references")
                 try:
                     seed(current or stage)
                 except (RunError, OSError, sqlite3.Error, ValueError):
@@ -507,10 +678,15 @@ def _prepare_and_start(request):
             _setup_failed(stage, exc)
             return
         shutil.rmtree(stage.path / ".submitted", ignore_errors=True)
-    _finish_submission(stage)
+    if request.get("start") is True:
+        _finish_submission(stage)
+    elif args.system_env == "mathlib":
+        from .mathlib_warm import prewarm
+
+        prewarm(stage.home, wait=True)
 
 
-def _reserve(args, data, title, intake, location, publish):
+def _reserve(args, data, title, intake, location, publish, *, start):
     """Save one recovery copy. Only the private descriptor supplies input to Lean."""
     stage = Journal.new(args.home, location=location)
     with stage.lock() as fd:
@@ -537,6 +713,10 @@ def _reserve(args, data, title, intake, location, publish):
                 evaluate_on_completion=data.get("evaluate_on_completion", False),
                 **budget.validate({"max_turns": args.max_turns, **data.get("budget", {})}),
             )
+            if "reference_sources" in data:
+                from .reference_library import seed_intake
+
+                seed_intake(stage, data)
             stage.init(None, uploads[0] if uploads else "", config)
             stage.register_location()
         except BaseException:
@@ -548,9 +728,13 @@ def _reserve(args, data, title, intake, location, publish):
             _setup_failed(stage, exc)
             raise
         options = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
-        request = dict(fd=fd, id=stage.id, data=data, title=title, intake=intake, options=options)
+        request = dict(
+            fd=fd, id=stage.id, data=data, title=title, intake=intake, options=options, start=start
+        )
         try:
-            background.spawn(_prepare_and_start, request, pass_fds=(fd,), key_home=args.home)
+            background.spawn(
+                _prepare_and_start, request, pass_fds=(fd,), key_home=args.home if start else None
+            )
         except (OSError, RuntimeError, ValueError) as exc:
             # The receipt was committed. A retry must show the failed project, never auto-launch it.
             _setup_failed(stage, exc)
@@ -558,13 +742,29 @@ def _reserve(args, data, title, intake, location, publish):
     return {"id": stage.id, "preparing": True}
 
 
-def create(home, data, *, start=False, thread=None, expected_domains=None, language=None, _receipt=None):
+def submit(home, data, **kwargs):
+    """Browser clients can follow a setup receipt even for a paused Mathlib project."""
+    return create(home, data, background_setup=True, **kwargs)
+
+
+def create(
+    home,
+    data,
+    *,
+    start=False,
+    thread=None,
+    expected_domains=None,
+    language=None,
+    _receipt=None,
+    background_setup=False,
+):
     """Create a paused project or explicitly hand off its preparation and launch."""
     fields = {
         "title",
         "problem",
         "files",
         "reference_files",
+        "reference_sources",
         "environment",
         "system_env",
         "max_agents",
@@ -592,6 +792,8 @@ def create(home, data, *, start=False, thread=None, expected_domains=None, langu
         raise RunError("仅本机工作区所有者可操作")
     if type(start) is not bool or (thread is not None and not isinstance(thread, str)):
         raise RunError("委托启动参数无效")
+    if "reference_sources" in data and (data.get("edit") or not data.get("files")):
+        raise RunError("仅新建项目可复用文献标注")
     if data.get("edit") and (start or thread):
         raise RunError("修改已有委托后请单独启动")
     title = _text(data.get("title", "")).strip()
@@ -606,7 +808,9 @@ def create(home, data, *, start=False, thread=None, expected_domains=None, langu
         or data.get("environment")
     ):
         raise RunError("请选择一个 Lean 环境，系统预设不可与其他工程叠加")
-    args.problem = _text(data.get("problem", "")).strip()
+    from .scope import validate_math_text
+
+    args.problem = validate_math_text(_text(data.get("problem", ""))).strip()
     if not args.problem and not data.get("files"):
         raise RunError("请填写委托或添加文件")
     if len(args.problem) > 50000:
@@ -714,7 +918,9 @@ def create(home, data, *, start=False, thread=None, expected_domains=None, langu
                 from .references import _origin
 
                 for file in data["files"]:
-                    _origin(args.home, file.get("origin"), file["content"])
+                    meta = _origin(args.home, file.get("origin"), file["content"])
+                    if meta.get("format") == "pdf" and meta.get("pages"):
+                        intake.setdefault("paper_pages", {})[file["name"]] = meta["pages"]
                 intake["origins"] = origins
             destination = data.get("collection")
             if destination:
@@ -734,8 +940,8 @@ def create(home, data, *, start=False, thread=None, expected_domains=None, langu
                 if _receipt:
                     _receipt(key)
 
-            if start:
-                return _reserve(args, data, title, intake, location, publish)
+            if start or (background_setup and args.system_env == "mathlib" and not data.get("edit")):
+                return _reserve(args, data, title, intake, location, publish, start=start)
             result = _prepare(args, data, title, intake, location)
             publish(result["id"])
             if args.system_env == "mathlib":
@@ -764,32 +970,28 @@ def _rewrite_ledger(path, old_id, new_id):
     if not path.is_file() or path.is_symlink():
         return
     needle = old_id.encode("utf-8")
-    out, changed = [], False
-    with path.open("rb") as stream:
-        for line in stream:
-            if needle in line:
-                try:
-                    entry = json.loads(line.decode("utf-8"))
-                except (UnicodeDecodeError, ValueError):
-                    entry = None
-                if isinstance(entry, dict) and entry.get("run_id") == old_id:
-                    entry["run_id"] = new_id
-                    out.append((encode(entry) + "\n").encode("utf-8"))
-                    changed = True
-                    continue
-            out.append(line)
-    if not changed:
-        return
-    mode = path.stat().st_mode & 0o777
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-        temp = Path(tmp.name)
-        try:
-            tmp.writelines(out)
-        except BaseException:
+    temp = None
+    changed = False
+    try:
+        with path.open("rb") as stream, tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            temp = Path(tmp.name)
+            for line in stream:
+                if needle in line:
+                    try:
+                        entry = json.loads(line.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        entry = None
+                    if isinstance(entry, dict) and entry.get("run_id") == old_id:
+                        entry["run_id"] = new_id
+                        line = (encode(entry) + "\n").encode("utf-8")
+                        changed = True
+                tmp.write(line)
+        if changed:
+            os.chmod(temp, path.stat().st_mode & 0o777)
+            temp.replace(path)
+    finally:
+        if temp is not None:
             temp.unlink(missing_ok=True)
-            raise
-    os.chmod(temp, mode)
-    temp.replace(path)
 
 
 def _rewrite_project_ledgers(project_dir, plan_rel, old_id, new_id):
@@ -817,13 +1019,17 @@ def _rewrite_project_ledgers(project_dir, plan_rel, old_id, new_id):
                 _rewrite_ledger(state_dir / ledger, old_id, new_id)
 
 
-def _default_duplicate_title(home, raw_title):
+def _default_duplicate_title(home, raw_title, *, importing=False):
     from .monitor_data import list_runs
 
     cleaned = "".join(ch for ch in " ".join(str(raw_title or "").split()) if ch.isprintable()).strip()
     if not cleaned:
         cleaned = "项目"
     base = re.sub(r"\s+(?:副本|Copy)(?:\s+\d+)?$", "", cleaned, flags=re.I).strip() or cleaned
+    marker = " 副本"
+    if importing and (suffix := re.search(r"(?<=\S)副本(?:\s+\d+)?$", base)):
+        # Keep compound names like 隔离副本 instead of appending a second 副本.
+        base, marker = base[: suffix.start()], "副本"
     existing = set()
     for item in list_runs(home):
         label = item.get("title") or item.get("statement") or item.get("goal") or ""
@@ -832,7 +1038,7 @@ def _default_duplicate_title(home, raw_title):
             existing.add(label.casefold())
     n = 1
     while True:
-        suffix = " 副本" if n == 1 else f" 副本 {n}"
+        suffix = marker if n == 1 else f"{marker} {n}"
         head = base[: 80 - len(suffix)].rstrip() or "项目"
         candidate = head + suffix
         if candidate.casefold() not in existing:
@@ -872,7 +1078,9 @@ def _ensure_dependency_checkpoint(dest_journal, plan_rel):
         return
     saved = checkpoint(dest_journal, automatic=True)
     with dest_journal.connect(write=True) as conn:
-        latest = conn.execute("SELECT id,data FROM events WHERE kind='checkpoint' ORDER BY id DESC LIMIT 1").fetchone()
+        latest = conn.execute(
+            "SELECT id,data FROM events WHERE kind='checkpoint' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
         if latest:
             payload = json.loads(latest["data"])
             payload.update(saved)
@@ -881,9 +1089,15 @@ def _ensure_dependency_checkpoint(dest_journal, plan_rel):
             record(conn, "checkpoint", **saved)
 
 
-def duplicate(home, run_id, *, title=None, request_id=None):
+def _new_copy_database(path):
+    # Give the new file the user's private ACL before SQLite opens it.
+    os.close(open_local(path, os.O_CREAT | os.O_EXCL | os.O_RDWR))
+    return closing(sqlite3.connect(path))
+
+
+def duplicate(home, run_id, *, title=None, request_id=None, _transfer=None):
     """Clone a quiescent project without recompiling Lean, preserving all data and delivery results."""
-    from .monitor_data import _journal_locks
+    from .monitor_data import _journal_guard
     from .roles import Roles, builtin_prover
 
     if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
@@ -905,16 +1119,20 @@ def duplicate(home, run_id, *, title=None, request_id=None):
         with _submission(home, submission) as (intake, previous):
             if previous:
                 return {"id": previous}
-            source_folder, row, config = _owner(home, run_id)
+            source_folder, row, config = _owner(_transfer.home if _transfer else home, run_id)
+            if _transfer and source_folder != _transfer.folder:
+                raise RunError("源项目位置已变更")
             if row["state"] in UNPREPARED:
                 raise RunError("工程尚未准备就绪，暂不可创建副本")
             if row["state"] in LIVE:
                 raise RunError("请先暂停项目再创建副本")
             source_journal = Journal(source_folder, home=home)
             try:
-                lock_ctx = source_journal.lock()
+                lock_ctx = _transfer.lock() if _transfer else source_journal.lock()
                 lock_ctx.__enter__()
             except RunError:
+                if _transfer:
+                    raise
                 raise RunError("请先暂停项目再创建副本") from None
             try:
                 source_project = source_folder / "project"
@@ -923,40 +1141,57 @@ def duplicate(home, run_id, *, title=None, request_id=None):
                 if (source_project / PENDING).exists():
                     raise RunError("源项目存在未完成的工程事务，请先检查工程")
                 resolved_title = title or _default_duplicate_title(
-                    home, config.get("title") or config.get("request") or row.get("statement") or row.get("goal")
+                    home,
+                    config.get("title") or config.get("request") or row.get("statement") or row.get("goal"),
+                    importing=_transfer is not None,
                 )
-                dest_parent = source_folder.parent
+                dest_parent = runs_dir if _transfer else source_folder.parent
                 if dest_parent != runs_dir:
                     if dest_parent.is_symlink() or not os.access(dest_parent, os.W_OK | os.X_OK):
                         dest_parent = runs_dir
                 private_dir(dest_parent, parents=True)
-                with tempfile.TemporaryDirectory(dir=dest_parent, prefix=".tenon-duplicate-") as tmp:
+                with tempfile.TemporaryDirectory(
+                    dir=extended_path(dest_parent), prefix=".tenon-duplicate-"
+                ) as tmp:
                     while True:
                         new_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(5)
                         dest_dir = dest_parent / new_id
                         if not dest_dir.exists() and not (runs_dir / (new_id + ".location")).exists():
                             break
-                    stage_dir = Path(tmp) / new_id
+                    # Only TemporaryDirectory uses the extended namespace. Keep
+                    # canonical paths for containment checks and journal data.
+                    stage_dir = dest_parent / Path(tmp).name / new_id
                     private_dir(stage_dir)
 
                     # 1. Snapshot SQLite databases cleanly via SQLite backup API.
-                    dest_db = stage_dir / "runtime.sqlite3"
-                    with (
-                        _journal_locks[run_id],
-                        source_journal.connect() as src_conn,
-                        closing(sqlite3.connect(dest_db)) as dst_conn,
-                    ):
-                        src_conn.backup(dst_conn)
-                        if dst_conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
-                            raise RunError("源项目数据库校验未通过，无法创建副本")
-
-                    ref_src = source_folder / "references.sqlite3"
-                    if ref_src.is_file() and not ref_src.is_symlink():
+                    if _transfer:
+                        _transfer.snapshot(stage_dir)
+                    else:
+                        dest_db = stage_dir / "runtime.sqlite3"
                         with (
-                            closing(sqlite3.connect(str(ref_src), timeout=5)) as r_src,
-                            closing(sqlite3.connect(stage_dir / "references.sqlite3")) as r_dst,
+                            _journal_guard(run_id),
+                            source_journal.connect() as src_conn,
+                            _new_copy_database(dest_db) as dst_conn,
                         ):
-                            r_src.backup(r_dst)
+                            src_conn.backup(dst_conn)
+                            if dst_conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                                raise RunError("源项目数据库校验未通过，无法创建副本")
+
+                        ref_src = source_folder / "references.sqlite3"
+                        if check_database(ref_src, "源资料库不可用", create=False):
+                            from .references import check_copy
+
+                            ref_dst = stage_dir / "references.sqlite3"
+                            with (
+                                closing(
+                                    sqlite3.connect(ref_src.as_uri() + "?mode=ro", uri=True, timeout=5)
+                                ) as r_src,
+                                _new_copy_database(ref_dst) as r_dst,
+                            ):
+                                r_src.execute("PRAGMA trusted_schema=OFF")
+                                r_dst.execute("PRAGMA trusted_schema=OFF")
+                                r_src.backup(r_dst)
+                            check_copy(ref_dst)
 
                     # 2. Clone project workspace (including .lake build cache) without recompilation.
                     dest_project = stage_dir / "project"
@@ -969,10 +1204,14 @@ def duplicate(home, run_id, *, title=None, request_id=None):
                             else:
                                 leftover.unlink(missing_ok=True)
 
-                    for sub in ("input", "revisions"):
+                    for sub in ("input",) if _transfer else ("input", "revisions"):
                         src_sub = source_folder / sub
                         if src_sub.is_dir() and not src_sub.is_symlink():
                             _copy_tree(src_sub, stage_dir / sub)
+
+                    if _transfer:
+                        _transfer.revisions(stage_dir, config)
+                        _transfer.artifacts(stage_dir, config)
 
                     # 3. Rebind runtime.sqlite3 to the new run ID and clean live-only session state.
                     stage_journal = Journal(stage_dir, home=home)
@@ -986,11 +1225,28 @@ def duplicate(home, run_id, *, title=None, request_id=None):
                         for key in ("archived", "archive_batch", "favorite", "request_id", "request_hash"):
                             new_config.pop(key, None)
                         new_config.update(intake)
+                        new_config["usage_prefix"] = usage_segments(conn, run_id, new_config)[1]
                         new_config["duplicated_from"] = run_id
+                        # Preserve historical logs, never charge the parent's stalled time to its copy.
+                        new_config["progress_origin"] = dict(
+                            revision=new_config.get("revision", 1),
+                            event=conn.execute("SELECT coalesce(max(id),0) FROM events").fetchone()[0],
+                        )
                         if new_config.get("environment"):
-                            new_config["environment"] = _rewrite_path(new_config["environment"], source_folder, dest_dir)
+                            new_config["environment"] = _rewrite_path(
+                                new_config["environment"], source_folder, dest_dir
+                            )
+                        tables = {
+                            t[0] for t in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                        }
+                        if _transfer:
+                            _transfer.rebind(home, new_config, conn, tables)
                         budget.reset(new_config)
-                        new_source = _rewrite_path(raw_row["source"], source_folder, dest_dir)
+                        new_source = (
+                            _transfer.source_path(raw_row["source"], stage_dir, dest_dir, new_config)
+                            if _transfer
+                            else _rewrite_path(raw_row["source"], source_folder, dest_dir)
+                        )
                         new_state = "interrupted" if raw_row["state"] in LIVE else raw_row["state"]
                         new_detail = (
                             "后台进程已退出，可以从本项目的记录恢复。"
@@ -1009,12 +1265,17 @@ def duplicate(home, run_id, *, title=None, request_id=None):
                             except ValueError:
                                 continue
                             if isinstance(payload, dict) and isinstance(payload.get("source"), str):
-                                updated_src = _rewrite_path(payload["source"], source_folder, dest_dir)
+                                updated_src = (
+                                    new_source
+                                    if _transfer
+                                    else _rewrite_path(payload["source"], source_folder, dest_dir)
+                                )
                                 if updated_src != payload["source"]:
                                     payload["source"] = updated_src
-                                    conn.execute("UPDATE events SET data=? WHERE id=?", (encode(payload), ev["id"]))
+                                    conn.execute(
+                                        "UPDATE events SET data=? WHERE id=?", (encode(payload), ev["id"])
+                                    )
                         conn.execute("UPDATE agents SET status='idle', task=NULL, thread_id=NULL")
-                        tables = {t[0] for t in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                         if "prover_threads" in tables:
                             conn.execute("DELETE FROM prover_threads")
                         has_roles = bool({"role_actors", "role_grants"} & tables)
@@ -1066,7 +1327,8 @@ def duplicate(home, run_id, *, title=None, request_id=None):
                             if isinstance(plan_rel, str) and delivery_data.get("plan"):
                                 delivery_data["plan"] = str(dest_dir / "project" / plan_rel)
                             (stage_dir / "delivery.json").write_text(
-                                json.dumps(delivery_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                                json.dumps(delivery_data, ensure_ascii=False, indent=2) + "\n",
+                                encoding="utf-8",
                             )
                             rewritten_delivery = delivery_data
                         else:
@@ -1076,7 +1338,9 @@ def duplicate(home, run_id, *, title=None, request_id=None):
                     delivery_md = source_folder / "delivery.md"
                     if delivery_md.is_file() and not delivery_md.is_symlink():
                         rendered = None
-                        if rewritten_delivery is not None and isinstance(rewritten_delivery.get("items"), list):
+                        if rewritten_delivery is not None and isinstance(
+                            rewritten_delivery.get("items"), list
+                        ):
                             try:
                                 rendered = delivery_markdown(rewritten_delivery)
                             except (KeyError, TypeError, ValueError):
@@ -1091,21 +1355,33 @@ def duplicate(home, run_id, *, title=None, request_id=None):
                         _rewrite_text_file(review_md, stage_dir / "review.md", replacements)
 
                     # 6. Publish atomically.
-                    stage_dir.rename(dest_dir)
-                    dest_journal = Journal(dest_dir, home=home)
-                    try:
-                        dest_journal.register_location()
-                        if new_state == "completed" and isinstance(plan_rel, str):
-                            _ensure_dependency_checkpoint(dest_journal, plan_rel)
-                    except BaseException:
-                        shutil.rmtree(dest_dir, ignore_errors=True)
-                        (runs_dir / (new_id + ".location")).unlink(missing_ok=True)
-                        raise
+                    with ExitStack() as publication:
+                        if _transfer:
+                            _transfer.progress("publish")
+                            if new_state == "completed" and isinstance(plan_rel, str):
+                                _ensure_dependency_checkpoint(
+                                    Journal(stage_dir, home=stage_dir.parent), plan_rel
+                                )
+                            publication.enter_context(_transfer.publish(home, stage_dir))
+                        stage_dir.rename(dest_dir)
+                        dest_journal = Journal(dest_dir, home=home)
+                        try:
+                            dest_journal.register_location()
+                            if not _transfer and new_state == "completed" and isinstance(plan_rel, str):
+                                _ensure_dependency_checkpoint(dest_journal, plan_rel)
+                        except BaseException:
+                            shutil.rmtree(dest_dir, ignore_errors=True)
+                            (runs_dir / (new_id + ".location")).unlink(missing_ok=True)
+                            raise
                     # Keep the duplicate in the same collection if the source belongs to one.
                     try:
                         from .collections import attach, read as read_collections
 
-                        group_id = read_collections(home)["members"].get(run_id)
+                        group_id = (
+                            _transfer.collection
+                            if _transfer
+                            else read_collections(home)["members"].get(run_id)
+                        )
                         if group_id:
                             attach(home, new_id, group_id)
                     except (ImportError, RunError, OSError, ValueError, KeyError):

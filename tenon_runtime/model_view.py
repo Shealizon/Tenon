@@ -1,19 +1,177 @@
 """Bounded, model-facing proof views. The ledger and Lean always use originals."""
 
+import hashlib
 from os.path import commonprefix
 import re
 
 from .declarations import module_name
-from .state import RunError
+from .state import RunError, encode
+
+
+def bundled(draft):
+    return any(draft.get(k) for k in ("parts", "modules", "reuse"))
 
 
 def patchable(draft):
+    if not (
+        draft and draft.get("revision") and draft.get("base")
+        and not any(draft.get(k) for k in ("stale", "deferred", "unavailable_reuse"))
+        and len(draft.get("proof", "")) >= 2000
+    ):
+        return False
+    if not bundled(draft):
+        return True
+    # Only native full views, never a page, projection or incomplete helper.
+    if not draft.get("task") or not draft.get("author") or not draft.get("text"):
+        return False
+    parts = draft.get("parts", [])
+    modules = draft.get("modules", [])
+    reuse = draft.get("reuse", [])
+    if not all(isinstance(items, list) for items in (parts, modules, reuse)):
+        return False
+    if not all(
+        isinstance(p, dict) and isinstance(p.get("decl"), str) and p["decl"]
+        and isinstance(p.get("body"), str) and p["body"].strip()
+        for p in parts
+    ):
+        return False
+    names = {part["decl"] for part in parts}
     return (
+        len(names) == len(parts)
+        and all(isinstance(m, dict) and isinstance(m.get("decl"), str) and m["decl"] in names for m in modules)
+        and all(isinstance(name, str) and name for name in reuse)
+    )
+
+
+def foreign_bundle(draft, agent):
+    return bool(
         draft
         and draft.get("revision")
         and draft.get("base")
-        and not any(draft.get(k) for k in ("stale", "parts", "modules", "reuse"))
+        and draft.get("author")
+        and draft["author"] != agent
+        and (draft.get("parts") or draft.get("reuse"))
+        and not draft.get("stale")
+        and not draft.get("deferred")
+        and not draft.get("unavailable_reuse")
+        and draft.get("proof", "").strip()
+    )
+
+
+def can_keep_body(draft):
+    """Only a stale, complete single-body view can be re-saved verbatim."""
+    return bool(
+        draft
+        and draft.get("stale")
+        and draft.get("task")
+        and draft.get("base")
+        and draft.get("revision")
+        and not any(draft.get(k) for k in ("parts", "modules", "reuse", "deferred", "unavailable_reuse"))
         and len(draft.get("proof", "")) >= 2000
+        and draft["proof"].strip()
+    )
+
+
+def _match_view(draft, revision, base):
+    if (
+        type(revision) is not int or revision != draft.get("revision")
+        or not base or base != draft.get("base")
+    ):
+        raise RunError("草稿版本或输入已变化，请重新 proof.read 核对。")
+
+
+def keep_body(draft, revision, base, keep):
+    _match_view(draft, revision, base)
+    if keep != "body" or not can_keep_body(draft):
+        raise RunError("当前草稿不支持原文重存，请重新 proof.read。")
+    return dict(proof=draft["proof"], base=base, check=False)
+
+
+def body_page(draft, revision, base, offset):
+    _match_view(draft, revision, base)
+    body = draft.get("proof", "")
+    if type(offset) is not int or not 0 <= offset < len(body):
+        raise RunError("草稿正文读取位置越界。")
+    return dict(
+        revision=revision, base=base, stale=bool(draft.get("stale")), **_page(body, offset, 12000)
+    )
+
+
+def _page(body, offset, size):
+    # Fit below the wire cap even for control characters and escaped strings.
+    end = min(offset + size, len(body))
+    while len(encode(body[offset:end])) > 22000:
+        end = offset + (end - offset) // 2
+    return dict(offset=offset, body=body[offset:end], next_offset=end if end < len(body) else None)
+
+
+def _probe_text(check, *, summarize=False):
+    probe = check.get("heartbeat_probe") or {}
+    if not probe.get("diagnostic_only") or not probe.get("diagnostics"):
+        raise RunError("当前没有可分页的复诊记录，请重新读取 lean.diagnostics。")
+    chunks, preview, offset = [], [], 0
+    for i, row in enumerate(probe["diagnostics"], 1):
+        mark = f"{i}. {row['line']}:{row['column']}–{row['end_line']}:{row['end_column']}"
+        text = row["message"]
+        if summarize:
+            preview.append(dict(location=mark, offset=offset, preview=text[:120]))
+        chunk = f"{mark}\n{text}\n\n"
+        chunks.append(chunk)
+        offset += len(chunk)
+    body = "".join(chunks)
+    # A second diagnosis can change even without a new edit. Pin its contents too.
+    identity = [check[k] for k in ("task", "revision", "base", "input_hash")]
+    cursor = hashlib.sha256(encode([identity, probe["limit"], body]).encode()).hexdigest()
+    return cursor, body, preview
+
+
+def probe_view(check):
+    """Keep the error index ahead of the generic wire-size cut, even without check_view."""
+    if not isinstance(check, dict):
+        return check
+    probe = check.get("heartbeat_probe") or {}
+    if not probe.get("diagnostic_only") or not probe.get("diagnostics") or len(encode(check)) <= 20000:
+        return check
+    cursor, body, preview = _probe_text(check, summarize=True)
+    count = len(preview)
+    # Shorten excerpts before omitting locations. Reserve space for the original
+    # failure, identifiers and page controls even with JSON escape expansion.
+    for width in (120, 60, 30, 15, 8):
+        used = 2
+        for i, entry in enumerate(preview):
+            entry["preview"] = entry["preview"][:width]
+            used += len(encode(entry)) + 1
+            if used > 9000:
+                break
+        else:
+            break
+    summary = {k: v for k, v in probe.items() if k != "diagnostics"}
+    if used > 9000:
+        summary["first_omitted_offset"] = preview[i]["offset"]
+        preview = preview[:i]
+    if check.get("diagnostics_saved") is False:
+        # A manager preview during publication is deliberately not persisted.
+        # A cursor here would look up the previous check, not this one.
+        summary.pop("first_omitted_offset", None)
+        summary.update(
+            count=count, omitted=count - len(preview),
+            preview=[{"location": row["location"], "preview": row["preview"]} for row in preview],
+            notice="本次复诊未保存，仅展示定位和摘要，无法翻页。历史记录仍指向先前保存的诊断。",
+        )
+        return dict(check, heartbeat_probe=summary)
+    summary.update(
+        cursor=cursor, offset=0, length=len(body), count=count, preview=preview,
+        read="用 lean.diagnostics 传 cursor 和字符 offset 取完整复诊，按 next_offset 续读。无需重检。",
+    )
+    return dict(check, heartbeat_probe=summary)
+
+
+def probe_page(check, cursor, offset):
+    expected, body, _ = _probe_text(check)
+    if cursor != expected or type(offset) is not int or not 0 <= offset < len(body):
+        raise RunError("复诊记录已变更或位置越界，请重新读取 lean.diagnostics。")
+    return dict(
+        diagnostic_only=True, cursor=cursor, input_hash=check["input_hash"], **_page(body, offset, 21000)
     )
 
 
@@ -49,7 +207,11 @@ def apply_changes(draft, revision, changes):
             raise RunError("修改范围重叠，请合并相邻改动。")
         parts.extend((source[pos:start], replacement))
         pos = end
-    body = "".join([*parts, source[pos:]])
+    parts.append(source[pos:])
+    # Even disjoint edits can cover the whole original, leaving only whitespace.
+    if bundled(draft) and not any(fragment.strip() for fragment in parts[::2]):
+        raise RunError("局部修改覆盖了整份主文。请通过整稿编辑核对并确认。")
+    body = "".join(parts)
     if not body.strip() or body == source:
         raise RunError("局部修改不能清空草稿或保持全文不变。")
     return body
@@ -83,6 +245,7 @@ def check_view(check, *, lazy=False):
     """
     if not isinstance(check, dict):
         return check
+    check = probe_view(check)
     rows = check.get("diagnostics")
     if not isinstance(rows, list):
         return check

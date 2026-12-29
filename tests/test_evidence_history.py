@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-from tenon.kernel_gate import attest, evidence, revision
+from tenon.kernel_gate import _latest_verifications, attest, evidence, revision
 from tenon.models import Node, VerificationRecord, Workspace
 from tenon.portable import local_file_stat
 from tenon.store import Store
@@ -79,6 +79,43 @@ class EvidenceHistoryTests(unittest.TestCase):
         os.utime(self.log, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
         self.assertEqual(self.log.stat().st_size, size)
         self.assertEqual(self.state().status, "需重新核验")
+
+    @patch.dict("tenon.kernel_gate._histories", clear=True)
+    @patch.dict("tenon.kernel_gate._history_prefixes", clear=True)
+    def test_workspace_appends_and_rollback_only_decode_new_rows(self):
+        def record(content):
+            row = dict(verifier="lean_kernel", node_id="t", content_hash=content)
+            return json.dumps(row).encode() + b"\n"
+
+        stores = [Store(self.store.root.parent / str(i)) for i in range(4)]
+        logs = [store.state / "verifications.jsonl" for store in stores]
+        for i, log in enumerate(logs):
+            log.parent.mkdir(parents=True)
+            log.write_bytes(record(str(i)))
+
+        def read_all():
+            return [_latest_verifications(store)[0]["t"]["content_hash"] for store in stores]
+
+        # One busy workspace must not evict the other three histories.
+        self.assertEqual(read_all(), ["0", "1", "2", "3"])
+        for i in range(10):
+            with logs[0].open("ab") as stream:
+                stream.write(record(f"edit-{i}"))
+            _latest_verifications(stores[0])
+        sizes = [log.stat().st_size for log in logs]
+        for log in logs:
+            with log.open("ab") as stream:
+                stream.write(record("new"))
+
+        with patch("tenon.kernel_gate.json.loads", wraps=json.loads) as decode:
+            self.assertEqual(read_all(), ["new"] * 4)
+            self.assertEqual(decode.call_count, 4)
+            for log, size in zip(logs, sizes):
+                with log.open("r+b") as stream:
+                    stream.truncate(size)
+            decode.reset_mock()
+            self.assertEqual(read_all(), ["edit-9", "1", "2", "3"])
+            decode.assert_not_called()
 
     def test_kernel_and_library_agree_after_stable_appends(self):
         # Windows 3.12 can report different path and handle ctimes after a write.

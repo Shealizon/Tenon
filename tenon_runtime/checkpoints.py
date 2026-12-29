@@ -13,11 +13,11 @@ import shutil
 import sqlite3
 import tempfile
 
-from tenon.portable import file_lock, relative_path
+from tenon.portable import file_lock, open_local, relative_path
 from tenon.plan import unique_keys
 from tenon.store import digest, file_digest
 from .proof import META, PENDING, ProofError, ProofProject, inside, _proof_lock
-from .report import save_review
+from .report import save_review, usage_segments
 from .roles import Roles, builtin_prover
 from .state import Journal, RUN_ID, RunError, encode, now, record
 
@@ -215,6 +215,11 @@ def checkpoint(journal, *, automatic=False):
         return _summary(dest, data)
 
 
+def _create_database(path, _flags):
+    # Windows SSH can otherwise assign a group owner, which Roles must reject.
+    return open_local(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+
+
 def _extract(folder, data, journal):
     size = 0
     for name, key in data["entries"].items():
@@ -237,7 +242,8 @@ def _extract(folder, data, journal):
         if not obj.is_file():
             raise RunError(f"检查点缺少文件 {name}")
         target.parent.mkdir(parents=True, exist_ok=True)
-        with obj.open("rb") as source, target.open("xb") as output:
+        opener = _create_database if name == _DB else None
+        with obj.open("rb") as source, open(target, "xb", opener=opener) as output:
             shutil.copyfileobj(source, output)
         if _hash(target) != key:
             raise RunError(f"检查点文件校验失败 {name}")
@@ -275,6 +281,7 @@ def _rebind(db, dest, data, checkpoint_id):
             or old in history
         ):
             raise RunError("检查点来源与运行历史不符")
+        config["usage_prefix"] = usage_segments(conn, old, config)[1]
         config.update(restored_from=old, restored_ancestors=history + [old])
         # Preserve the old commission's CLI policy before dropping its submission identity.
         if config.get("request_id") and config.get("request_hash"):

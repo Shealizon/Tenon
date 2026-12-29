@@ -100,6 +100,17 @@ class GatewayTests(unittest.TestCase):
             time.sleep(0.01)
         self.fail("Pilot timed out")
 
+    def test_corrupted_negation_is_retried_once_and_not_displayed_as_fact(self):
+        self.reply["message"] = "前文$x \notin S$结尾"
+        result = self.send()
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn("前文〔公式转义异常", result["messages"][-1]["text"])
+        self.assertTrue(result["messages"][-1]["text"].endswith("结尾"))
+        self.reply["message"] = r"$x \notin S$"
+        result = self.send()
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(result["messages"][-1]["text"], self.reply["message"])
+
     def test_unsupported_codex_preflight_is_not_a_billable_request(self):
         self.configure(model=DEFAULT_MODEL)
         with (
@@ -204,6 +215,116 @@ class GatewayTests(unittest.TestCase):
             self.ask("send", thread=thread, message="旧项目内容")
         self.assertEqual(self.ask("read", thread=thread)["messages"], final["messages"])
         self.assertEqual(len(self.calls), calls)
+
+    def test_explicit_transfer_keeps_text_without_replaying_files_or_actions(self):
+        first = self.send()
+        key = first["thread"]["id"]
+        with pilot._store(self.home) as db:
+            db.execute(
+                "UPDATE messages SET names=?,files=? WHERE thread=? AND role='user'",
+                (
+                    json.dumps([dict(name="old.txt")]),
+                    json.dumps([dict(name="old.txt", content="private content")]),
+                    key,
+                ),
+            )
+            db.execute(
+                "UPDATE messages SET card=? WHERE thread=? AND role='pilot'",
+                (json.dumps(dict(type="action", action="guide", proposal="old", params={})), key),
+            )
+        self.configure(model=DEFAULT_MODEL)
+        ticket = self.ask("settings", thread=key)["settings"]["transfer"]
+        for bad in (None, dict(ticket, version=8), dict(ticket, through=1), dict(ticket, thread="other")):
+            with self.assertRaises(RunError):
+                self.ask("settings", thread=key, session_model=DEFAULT_MODEL, transfer=bad)
+        self.ask("settings", thread=key, session_model=DEFAULT_MODEL, transfer=ticket)
+        self.assertEqual(len(self.calls), 1)
+        old = self.ask("read", thread=key)["messages"]
+        self.assertNotIn("card", old[-1])
+        self.assertEqual(self.ask("files", thread=key)["files"], [])
+        with self.assertRaises(RunError):
+            self.ask("send", thread=key, retry_at=old[0]["id"])
+        branch = self.ask("fork", thread=key, at=old[-1]["id"])
+        self.assertEqual(self.ask("files", thread=branch["thread"]["id"])["files"], [])
+        self.configure()
+        ticket = self.ask("settings", thread=key)["settings"]["transfer"]
+        self.ask("settings", thread=key, session_model=ROUTE, transfer=ticket)
+        final = self.send(key)
+        self.assertEqual(final["thread"]["id"], key)
+        self.assertEqual(len(final["messages"]), 4)
+        prompt, args = self.calls[-1]
+        self.assertIn("完成", prompt)
+        self.assertNotIn("old.txt", prompt)
+        self.assertNotIn("private content", prompt)
+        self.assertIsNone(args["thread_id"])
+
+    def test_paged_transfer_includes_only_text_of_original_request(self):
+        key = self.send()["thread"]["id"]
+        with pilot._store(self.home) as db:
+            db.execute(
+                "UPDATE messages SET text=?, names=? WHERE thread=? AND role='user'",
+                ("first-constraint" + "x" * 1100 + "private-tail", '[{"quote":"unrelated-quote"}]', key),
+            )
+            db.executemany(
+                "INSERT INTO messages(thread,time,role,text) VALUES(?,?,?,?)",
+                [(key, "", role, f"example-{i}") for i in range(30) for role in ("user", "pilot")],
+            )
+        for model in (DEFAULT_MODEL, ROUTE):
+            self.configure(model=model)
+            ticket = self.ask("settings", thread=key)["settings"]["transfer"]
+            self.ask("settings", thread=key, session_model=model, transfer=ticket)
+        self.send(key)
+        prompt, args = self.calls[-1]
+        self.assertIsNone(args["thread_id"])
+        self.assertEqual(prompt.count("first-constraint"), 1)
+        self.assertIn("example-29", prompt)
+        self.assertNotIn("private-tail", prompt)
+        self.assertNotIn("unrelated-quote", prompt)
+        self.assertNotIn("example-11", prompt)
+
+    def test_download_does_not_cross_transfer_with_same_extracted_text(self):
+        key = self.send()["thread"]["id"]
+        file = dict(name="same.pdf", content="identical text")
+        token = pilot_drafts.reference(file)["key"]
+        with pilot._store(self.home) as db:
+            db.execute(
+                "UPDATE messages SET card=? WHERE thread=? AND role='pilot'",
+                (json.dumps(dict(papers=[dict(files=[dict(key=token, id="old")])])), key),
+            )
+            db.execute("UPDATE threads SET handoff=(SELECT max(id) FROM messages) WHERE id=?", (key,))
+            db.execute(
+                "INSERT INTO messages(thread,time,role,text,files) VALUES(?,0,'user','new',?)",
+                (key, json.dumps([file])),
+            )
+        with patch("tenon_runtime.papers.read") as read:
+            with self.assertRaisesRegex(RunError, "没有该原件"):
+                self.ask("download_file", thread=key, key=token)
+            read.assert_not_called()
+            with pilot._store(self.home) as db:
+                db.execute(
+                    "INSERT INTO messages(thread,time,role,text,card) VALUES(?,1,'pilot','new',?)",
+                    (key, json.dumps(dict(papers=[dict(files=[dict(key=token, id="new")])]))),
+                )
+            self.ask("download_file", thread=key, key=token)
+            read.assert_called_once_with(self.home, "new", "same.pdf")
+
+    def test_structured_revision_preserves_explicit_choices(self):
+        from tenon_runtime.pilot_tools import PilotTools
+
+        tools = PilotTools.__new__(PilotTools)
+        tools.run = "test"
+        tools.view = dict(state="completed", revision=4, scope=dict(items=[dict(goal="a")]))
+        action = dict(
+            kind="amend", value="new task", keep=["a"], single=False, reuse=[dict(goal="b", mode="exclude")]
+        )
+        card = tools.card(action)
+        self.assertEqual(
+            card["params"], dict(value="new task", keep=["a"], single=False, reuse={"b": "exclude"})
+        )
+        self.assertEqual(card["revision"], 4)
+        for bad in (dict(single=True), dict(keep=["absent"]), dict(reuse=action["reuse"] * 2)):
+            with self.assertRaises(RunError):
+                tools.card({**action, **bad})
 
     def test_pilot_inherited_effort_does_not_travel_to_another_connection(self):
         self.configure(efforts=dict(pilot="high"))

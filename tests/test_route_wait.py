@@ -20,7 +20,7 @@ def child(key):
             workspace="main",
             file=f"Main/{key}.lean",
             decl=f"Main.{key}",
-            header=f"import Init\ntheorem Main.{key} : True := by",
+            header=f"import Init\ntheorem Main.{key} : (0 : Nat) = 0 := by",
         ),
     )
 

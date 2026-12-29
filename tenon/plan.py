@@ -169,6 +169,7 @@ class Plan:
         self.parents = defaultdict(list)
         self.states = {}
         self.reasons = {}
+        self.uncovered = {}
         self.targets = {}
         self._validate()
 
@@ -399,6 +400,7 @@ class Plan:
             self.targets[key] = ref
             return "verify"
         if missing:
+            self.uncovered[key] = sorted(missing)
             self.reasons[key] = f"{ref} 的实际引用没有覆盖 {sorted(missing)}"
             return "connect"
         return "done"
@@ -409,19 +411,28 @@ class Plan:
         if start not in self.items:
             raise ValueError(f"未知目标 {start}")
         ready, blocked, visited, scheduled = [], [], set(), {}
-        todo = [(key, []) for key in extra_roots] + [(start, [])]
+        # DFS keeps the ancestors of the next item on one trail. Copy it only
+        # for returned tasks, so a single deep chain takes linear work.
+        trail = []
+        todo = [(key, 0) for key in extra_roots] + [(start, 0)]
         while todo:
-            key, trail = todo.pop()
+            key, depth = todo.pop()
             if key in visited or self.states[key] == "done":
                 continue
             visited.add(key)
             g, state = self.items[key], self.states[key]
-            path = trail + [key]
+            del trail[depth:]
             if state == "waiting" or (state == "blocked" and key not in self.reasons):
-                todo.extend((c, path) for c in reversed(g["children"]))
+                trail.append(key)
+                for child in reversed(g["children"]):
+                    todo.append((child, depth + 1))
                 continue
             packet = dict(
-                id=key, action=state, path=path, parents=self.parents.get(key, []), statement=g["statement"]
+                id=key,
+                action=state,
+                path=trail + [key],
+                parents=self.parents.get(key, []),
+                statement=g["statement"],
             )
             if g.get("kind") == "definition":
                 packet["kind"] = "definition"

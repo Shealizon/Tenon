@@ -46,6 +46,151 @@ class ReferenceBatches(unittest.TestCase):
     def call(self, op, **args):
         return references.dispatch(self.home, {"run": self.run_id, "action": op, **args})
 
+    def test_bibtex_grouping_does_not_split_a_collective_or_change_math(self):
+        text = r"@unpublished{tail,title={{单侧 $\mathbb{R}^{n}$}},author={{Research and Development} and B}}"
+        (row,) = self.call("identify", text=text)["items"]
+        self.assertEqual(row["key"], "tail")
+        self.assertEqual(row["authors"], ["Research and Development", "B"])
+        self.assertEqual(row["title"], r"单侧 $\mathbb{R}^{n}$")
+        self.assertEqual(row["text"], text)
+        (row,) = self.call("identify", text=r"@misc{a,title={{ABC} \{def\} {GHI}}}")["items"]
+        self.assertEqual(row["title"], r"{ABC} \{def\} {GHI}")
+
+    def test_project_only_preview_never_publishes_a_global_copy(self):
+        tex = dict(
+            name="a.tex",
+            content=r"\cite{x} \bibliography{a}",
+            bibfiles=[dict(name="a.bib", text="@misc{x,title={First}}")],
+        )
+        doc = self.call("upload", file=tex)
+        key, digest = doc["id"], doc["files"][0]["digest"]
+        local = self.run_id + "~" + key
+        target = self.call("upload", file=dict(name="t.txt", content="project-specific link"))["id"]
+        self.call(
+            "match", id=key, match_key=doc["index"][digest]["bibliography"][0]["match_key"], target=target
+        )
+        args = dict(run="@library", id=local, digest=digest, name="a.bib", text="@misc{x,title={Final}}")
+        preview = self.call("bibpreview", **args)
+        self.assertEqual(preview["id"], local)
+        self.assertFalse(preview["changes"][0]["linked"])
+        review = self.call(
+            "annotate", run="@library", id=local, review=True, fields={"bibliography": "[x] Corrected"}
+        )
+        self.assertEqual(review["id"], local)
+        self.assertEqual(len(review["review"]), 1)
+        with self.assertRaisesRegex(RunError, "重新核对"):
+            self.call("bibfile", **args, revision="stale")
+        with references._store(self.home / "library") as db:
+            for table in ("docs", "files", "notes"):
+                self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
+        stored = self.call("bibfile", **args, revision=preview["revision"])
+        self.assertEqual(stored["updated"], 1)
+        revised = self.call("detail", run="@library", id=stored["id"])["index"][digest]["bibliography"][0]
+        self.assertEqual(revised["title"], "Final")
+        self.assertNotIn("doc", revised)
+        project = self.call("detail", id=key)["index"][digest]["bibliography"][0]
+        self.assertEqual((project["title"], project["doc"]), ("First", target))
+
+    def test_selected_bibliography_ignores_declared_disk_paths_and_other_projects(self):
+        on_disk = self.home / "refs.bib"
+        on_disk.write_text("@misc{x,title={On disk}}")
+        tex = dict(name="paper.tex", content=r"\cite{x,y} \bibliography{" + on_disk.as_posix() + "}")
+        selected = dict(
+            name="refs.bib", text="@misc{x,title={Selected}}\n@misc{y,title={Removed}}", keys=["x"]
+        )
+        doc = self.call("upload", file=dict(tex, bibfiles=[selected]))
+        digest = references._hash(tex["content"])
+        block = doc["index"][digest]
+        self.assertEqual([e["title"] for e in block["bibliography"]], ["Selected"])
+        self.assertEqual(block["external"]["missing"], ["y"])
+
+        other = self.project()
+        wrong = dict(selected, name="different.bib")
+        sibling = self.call("upload", run=other, file=dict(tex, bibfiles=[wrong]))
+        self.assertEqual(sibling["index"][digest]["external"]["missing"], ["x", "y"])
+        self.assertFalse(sibling["bibfiles"])
+        self.assertEqual(self.call("detail", id=doc["id"])["refCount"], 1)
+        self.arxiv.assert_not_called()
+        self.https.assert_not_called()
+
+    def test_bib_restore_only_selected_key_preserves_match_and_ordered_history(self):
+        source = dict(name="a.bib", text="@misc{x,title={First}}\n@misc{y,title={Tail}}")
+        tex = dict(name="a.tex", content=r"\cite{x,y} \bibliography{a,b}", bibfiles=[source])
+        doc = self.call("upload", file=tex)
+        key, digest = doc["id"], doc["files"][0]["digest"]
+        args = dict(id=key, digest=digest, **source)
+
+        def correct(lines):
+            payload = dict(id=key, review=True, fields=dict(bibliography=lines))
+            review = self.call("annotate", **payload)
+            tokens = [r["token"] for r in review["review"]]
+            self.call("annotate", **payload, revision=review["revision"], corrections=tokens)
+
+        correct("[x] Final\n[other] Supplement")
+        correct("[x] First\n[other] Supplement")
+        self.call("annotate", id=key, fields={"bibliography": ""}, review=True)
+        preview = self.call("bibpreview", **args)
+        (change,) = preview["changes"]
+        self.assertEqual(change["reason"], "manual")
+        self.assertTrue(change["restorable"])
+        self.assertEqual(change["before"], change["after"])
+        self.assertEqual(preview["keys"], ["y"])
+        # Plain revision confirmation must not reset protection.
+        self.assertFalse(self.call("bibfile", **args, revision=preview["revision"])["updated"])
+        target = self.call("upload", file=dict(name="t.txt", content="Confirmed target"))["id"]
+        token = doc["index"][digest]["bibliography"][0]["match_key"]
+        self.call("match", id=key, match_key=token, target=target)
+        payload = dict(args, keys=["x"], restore_keys=["x"])
+        with self.assertRaisesRegex(RunError, "重新核对"):
+            self.call("bibfile", **payload, revision=preview["revision"])
+        preview = self.call("bibpreview", **args)
+        self.assertTrue(preview["changes"][0]["linked"])
+        revision = preview["revision"]
+        for bad in (
+            payload,
+            dict(args, revision=revision, restore_keys=["x"]),
+            dict(payload, revision=revision, keys=["y"]),
+            dict(payload, revision=revision, restore_keys="x"),
+            dict(payload, revision=revision, text=source["text"].replace("First", "Changed")),
+        ):
+            with self.subTest(payload=bad), self.assertRaisesRegex(RunError, "重新核对"):
+                self.call("bibfile", **bad)
+        wrong = dict(payload, name="b.bib")
+        check = self.call("bibpreview", **dict(args, name="b.bib"))
+        self.assertEqual(check["changes"][0]["reason"], "source")
+        self.assertFalse(check["changes"][0]["restorable"])
+        with self.assertRaisesRegex(RunError, "重新核对"):
+            self.call("bibfile", **wrong, revision=check["revision"])
+        stale = dict(id=key, review=True, fields=dict(bibliography="[x] Concurrent correction"))
+        edit = self.call("annotate", **stale)
+        saved = self.call("bibfile", **payload, revision=revision)
+        self.assertEqual((saved["keys"], saved["updated"]), (["x"], 1))
+        with self.assertRaisesRegex(RunError, "重新核对"):
+            self.call("annotate", **stale, revision=edit["revision"], corrections=[token])
+        current = self.call("detail", id=key)
+        x, y = current["index"][digest]["bibliography"]
+        self.assertEqual((x["text"], x["doc"], x["match_key"]), ("[x] First", target, token))
+        self.assertNotIn("edited", x)
+        self.assertEqual(y, doc["index"][digest]["bibliography"][1])
+        self.assertFalse(self.call("bibpreview", **args)["changes"])
+        self.assertEqual(
+            [(a["field"], a.get("before"), a["value"]) for a in current["annotations"]],
+            [
+                ("correction", "[x] First", "[x] Final"),
+                ("bibliography", None, "[other] Supplement"),
+                ("correction", "[x] Final", "[x] First"),
+                ("bibliography", None, ""),
+                ("restore", "[x] First", "[x] First"),
+            ],
+        )
+        revised = dict(args, text=source["text"].replace("First", "Changed"))
+        preview = self.call("bibpreview", **revised)
+        self.assertFalse(preview["changes"][0]["edited"])
+        self.call("bibfile", **revised, revision=preview["revision"])
+        current = self.call("detail", id=key)
+        self.assertEqual(current["annotations"][-1]["field"], "replacement")
+        self.assertEqual(current["index"][digest]["bibliography"][0]["doc"], target)
+
     def test_mixed_entries_are_local_until_selected(self):
         text = r"""@article{A, title="Bound in $\mathbb{R}^3$", author={A and B}, year=2024}
 arXiv: 2210.09581v2, 10.1234/sample; https://example.org/paper.pdf

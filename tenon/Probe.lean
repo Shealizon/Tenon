@@ -67,12 +67,20 @@ elab "#tenon " id:ident old:(str)? : command => do
     if hit then cached else fingerprint expr
   let refs := c.getUsedConstantsAsSet
   let mut discarded := #[]
+  let mut library : Array Name := #[]
   if let .thmInfo info := c then
     let body ← liftCoreM (liveProof info.value)
+    let proofRefs := body.getUsedConstantsAsSet
+    for name in proofRefs do
+      if let some i := env.getModuleIdxFor? name then
+        if env.header.moduleNames[i.toNat]!.getRoot == `Mathlib then
+          if let some (.thmInfo _) := env.find? name then
+            library := library.push name
     if body != info.value then
-      let used := c.type.getUsedConstantsAsSet ++ body.getUsedConstantsAsSet
+      let used := c.type.getUsedConstantsAsSet ++ proofRefs
       discarded := refs.toArray.filter fun n => !used.contains n
   let result := Json.mkObj (header c ++ [
+    ("mathlib", toJson (((library.qsort Name.lt).take 32).map toString)),
     ("discarded", toJson (discarded.map toString)),
     ("module", toJson mod.toString),
     ("cacheable", toJson cacheable),

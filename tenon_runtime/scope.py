@@ -5,16 +5,77 @@ import hashlib
 import json
 import re
 
-from tenon.plan import ID, Plan
+from tenon.plan import ID, Plan, WorkspaceEvidence
 
-from .declarations import source_header
+from .declarations import _DECL, _masked, _signature_parts, outputs, source_header
 from .proof import META, ProofError, inside, negative_check, read
+from .preset_hints import candidates as preset_candidates
 from .state import RunError, record
 
 
 _STATEMENT = re.compile(
     r"\\begin\s*\{(?:theorem|thm|lemma|lem|proposition|prop|corollary|cor|conjecture)\*?\}", re.I
 )
+
+
+_BROKEN = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ufffd]")
+
+
+# Only inspect TeX spans for JSON escapes that decode into legal whitespace.
+# A real line break, or a literal escape inside code, must survive unchanged.
+_MATH = re.compile(r"\$\$[^$]*\$\$|(?<!\\)\$[^$]*\$|\\\(.+?\\\)|\\\[.+?\\\]", re.S)
+_ESCAPE = re.compile(
+    r"\n(?:otin|exists|eq?|abla|ot)\b|\t(?:ext(?:rm|bf|it)?|imes|frac|o|heta)\b|\r(?:ight|angle|ho)\b"
+)
+
+
+def readable_math(text):
+    """Preserve valid spans. Never reconstruct a corrupted operator by guessing."""
+    warning = "〔公式转义异常，请重新生成〕"
+    if not isinstance(text, str) or not re.search(r"[\x00-\x1f\x7f-\x9f\ufffd]", text):
+        return text
+
+    def check(match):
+        raw = match[0]
+        return warning if _BROKEN.search(raw) or _ESCAPE.search(raw) else raw
+
+    return _BROKEN.sub(warning, _MATH.sub(check, text))
+
+
+def validate_math_text(text):
+    if isinstance(text, str) and (
+        _BROKEN.search(text)
+        or (
+            ("\n" in text or "\t" in text or "\r" in text)
+            and any(_ESCAPE.search(m[0]) for m in _MATH.finditer(text))
+        )
+    ):
+        raise RunError("文本含损坏字符，请对照原文并检查公式转义")
+    return text
+
+
+def missing_explanations(request, note):
+    """Flag literal boundary cases absent from the prose. Never grade a Lean proof here."""
+    if not isinstance(request, str) or not isinstance(note, str) or not request or not note:
+        return []
+
+    def normalize(s):
+        return re.sub(
+            r"\s+", "", s.replace(r"\le", "≤").replace(r"\ge", "≥").replace("<=", "≤").replace(">=", "≥")
+        )
+
+    text = normalize(note)
+    missing = []
+    for part in re.split(r"[。；\n.!?]", request):
+        if not re.search(r"解释|说明|讨论|explain|discuss", part, re.I):
+            continue
+        for expression in re.findall(
+            r"[A-Za-z]\w{0,24}\s*(?:<=|>=|\\le|\\ge|[<>≤≥])\s*[A-Za-z0-9]+", part, re.ASCII
+        ):
+            term = normalize(expression)
+            if term not in text and term not in missing:
+                missing.append(term)
+    return missing[:5]
 
 
 def digest(text):
@@ -89,12 +150,12 @@ def _entries(entries, root, doc, require_all):
         ):
             raise RunError("short_name 应为 1 到 24 个字符的简短名称")
         key, statement = entry["goal"], entry["statement"]
+        validate_math_text(statement)
         if not isinstance(key, str) or len(key) > 100 or not ID.fullmatch(key) or key in seen:
             raise RunError("目标 ID 不合法、重复或与根重名")
         if (
             not isinstance(statement, str)
             or not statement.strip()
-            or "\0" in statement
             or len(statement) > 20000
             or " ".join(statement.split()) in statements
         ):
@@ -230,6 +291,8 @@ def retained_root(root, kept, targets):
 
 
 def assign(db, project, actor, *, items, assumptions, instruction):
+    validate_math_text(assumptions)
+    validate_math_text(instruction)
     info = db.info()
     config = info["config"]
     if mandate(db):
@@ -277,6 +340,14 @@ def assign(db, project, actor, *, items, assumptions, instruction):
         if items:
             raise RunError("已有计划按选定的原始目标交付，items 请填空数组")
         items = selected(plan, project.goal)
+    # Keep the paper's identity with the immutable inventory, independent
+    # of later planning roles and which declarations happen to be reused.
+    from .source import paper_claims
+
+    paper = paper_claims(db.path, doc, items)
+    for item in items:
+        if item["goal"] in paper:
+            item["paper"] = paper[item["goal"]]
     scope = dict(
         version=1,
         root=project.goal,
@@ -292,7 +363,7 @@ def assign(db, project, actor, *, items, assumptions, instruction):
         max_agents=config["max_agents"],
         max_turns=config["max_turns"],
         attempts=config["attempts"],
-        stop="核验完成、无可推进项、用户暂停或停止、需要用户决策、预算耗尽",
+        stop="核验完成、长期无实质进展、复查后无可执行操作而暂停、用户暂停或停止、需要用户决策、预算耗尽",
     )
     if contract:
         scope["revision_contract"] = contract
@@ -357,6 +428,7 @@ def _evidence(plan, key):
         calls=sorted(status.direct or ()),
         imports=sorted(status.external or ()),
         dependencies=dependencies,
+        **({"mathlib_refs": status.mathlib} if status.mathlib else {}),
     )
 
 
@@ -379,10 +451,49 @@ def recorded_negation(items, key, targets):
     return candidate == dict(expected, refutes=key)
 
 
+def _deliverables(plan, goal, targets):
+    """Scheduling siblings are not additional commissioned claims."""
+    items = selected(plan, goal)
+    keys = {item["goal"] for item in items}
+
+    def sibling(key):
+        target = targets.get(key, {})
+        origin = target.get("refutes")
+        if not (
+            origin in keys and key == origin + "-refutation" and origin in targets
+            and plan.items[origin].get("blocked")
+        ):
+            return False
+        try:
+            expected = negative_check(targets[origin], (targets.get(c) for c in plan.premises(key)))
+        except ProofError:
+            return False
+        return target == dict(expected, refutes=origin)
+
+    return [item for item in items if not sibling(item["goal"])]
+
+
 def _counterevidence(plan, key, targets):
     """Do not infer falsity from failure, an agent note, or a task name."""
     alternative = key + "-refutation"
-    if plan.states.get(alternative) != "done" or not recorded_negation(plan.items, key, targets):
+    if (
+        not plan.items.get(key, {}).get("blocked")
+        or plan.states.get(alternative) != "done"
+        or not recorded_negation(plan.items, key, targets)
+    ):
+        return {}
+    # Apply the same frozen-source boundary as ProofProject.refutations.
+    check = targets[alternative]
+    try:
+        _, node = plan._resolve(plan.items[alternative]["proof"])
+        source = inside(inside(plan.path.parent, check["workspace"]), check["file"])
+        if (
+            node.lean_file != check["file"]
+            or node.lean_decl_name != check["decl"]
+            or not source.read_text(encoding="utf-8").startswith(check["header"].rstrip() + "\n")
+        ):
+            return {}
+    except (ProofError, OSError, ValueError):
         return {}
     return dict(_evidence(plan, alternative), refutes=key, header=targets[alternative]["header"])
 
@@ -464,7 +575,7 @@ def delivery_fingerprint(entries, checks):
     return digest(json.dumps([entries, checks] if checks else entries, sort_keys=True, ensure_ascii=False))
 
 
-def delivery(db):
+def delivery(db, *, route_review=None):
     """Produce a new per-item view, including work which has never been assigned."""
     row = db.info()
     project = db.project
@@ -475,9 +586,13 @@ def delivery(db):
         and scope["document"] == document(db)
     )
     inventory = row["config"].get("inventory")
-    items = scope["items"] if scope else ([] if inventory else selected(plan, row["goal"]))
     targets = read(project / META)["targets"]
+    items = scope["items"] if scope else ([] if inventory else _deliverables(plan, row["goal"], targets))
     jobs = {r["goal"]: r for r in db.rows("SELECT goal,state,detail FROM jobs ORDER BY id")}
+    if route_review is not None:
+        from .route_review import trace
+
+        route_review.extend(trace(db, plan, row["goal"], targets, jobs, document(db)))
     entries = []
     for item in items:
         key = item["goal"]
@@ -511,7 +626,12 @@ def delivery(db):
     if complete and contract:
         checks, reuse_error = _reuse(plan, entries, row["config"], contract)
         complete = not reuse_error
-    note = latest(db, "delivery_note")
+    # A resumed run can stop again with identical counts and proof fingerprints.
+    # Only a note written in this run belongs to the current delivery.
+    recent = db.rows(
+        "SELECT kind,data FROM events WHERE kind IN ('start','delivery_note') ORDER BY id DESC LIMIT 1"
+    )
+    note = json.loads(recent[0]["data"]) if recent and recent[0]["kind"] == "delivery_note" else {}
     fingerprint = delivery_fingerprint(entries, checks)
     current = (
         intact and note.get("counts") == dict(tally) and note.get("fingerprint", fingerprint) == fingerprint
@@ -532,6 +652,8 @@ def delivery(db):
         plan=str(project / row["config"]["plan"]),
         all_proved=complete,
         accepted=complete and row["state"] == "completed",
+        **({"delivery_epoch": row["progress"]["delivery_epoch"]}
+           if row["state"] in ("blocked", "paused") and row.get("progress", {}).get("delivery_epoch") else {}),
         all_answered=not reuse_error and bool(entries) and tally["proved"] + tally["refuted"] == len(entries),
     )
 
@@ -566,7 +688,7 @@ def managed_scopes(plan, root):
 def management_log(db, *, verified=None):
     """Resume from the journal, even when no model sessions are resident."""
     scopes, issues, handled = {}, {}, set()
-    for row in db.rows("""SELECT kind,data FROM events
+    for row in db.rows("""SELECT kind,agent,data FROM events
             WHERE kind IN ('manager_state','issue_opened','issue_handled','issue_resolved') ORDER BY id"""):
         item = json.loads(row["data"])
         goal = item["goal"]
@@ -575,8 +697,17 @@ def management_log(db, *, verified=None):
         elif row["kind"] == "issue_opened":
             handled.discard((goal, item["source"]))
             issues[goal, item["source"]] = {
-                k: item[k] for k in ("goal", "source", "detail", "reopened") if k in item
+                k: item[k]
+                for k in ("goal", "source", "detail", "reopened", "unused", "category")
+                if k in item
             }
+            if row["agent"] == "system:scheduler" and item.get("reopened") and item.get("inherited"):
+                issues[goal, item["source"]]["inherited"] = True
+            if (
+                row["agent"] == "system:scheduler" and item.get("reopened") and goal == item["source"]
+                and isinstance(item.get("recovery"), dict)
+            ):
+                issues[goal, goal]["recovery"] = item["recovery"]
         else:
             key = goal, item["source"]
             issues.pop(key, None)
@@ -598,6 +729,137 @@ def management_log(db, *, verified=None):
     return scopes, list(issues.values())
 
 
+def _statement_shape(header, name):
+    """A conservative textual search key. Lean still resolves notation and types."""
+    command = _DECL.match(header)
+    if not command or command["name"] != name or not header.startswith(("theorem ", "lemma ")):
+        return None
+    tail = header[command.end() :].strip()
+    if "«" in tail or _masked(tail) != tail or re.search(r"\blet\b", tail):
+        return None
+    try:
+        _signature_parts(tail)
+    except ProofError:
+        return None
+    return tuple(tail.split())
+
+
+def matching_statements(project, key, cfg, plan):
+    """Suggest local interfaces, without binding a goal or importing proof bodies."""
+    target = project.targets.get(key)
+    if (
+        not target
+        or target.get("refutes")
+        or key in cfg.get("fixed", ())
+        or plan.states.get(key) not in ("split", "prove", "compose")
+    ):
+        return {}
+    name = target["decl"]
+    header = source_header(target["header"], name)
+    shape = header and _statement_shape(header, name)
+    if not shape:
+        return {}
+    workspace = target["workspace"]
+    root = project._workspace(workspace)
+    prior = cfg.get("prior_proofs", {})
+    contract = {s["proof"]: s for s in (cfg.get("revision_contract") or {}).get("sources", ())}
+    excluded = {r for r, s in contract.items() if s["mode"] == "exclude"}
+    current = project.checked_modules(workspace, plan=plan)
+    if not current and not prior:
+        return {}
+    reserved = {part["decl"] for t in project.targets.values() for part in outputs(t)}
+    try:
+        ws = plan.projects.get(workspace)
+        if ws is None:
+            # No current goal need be bound after a revision.
+            if not any(ref.startswith(workspace + "#") for ref in prior):
+                return {}
+            ws = WorkspaceEvidence(root)
+    except (ValueError, OSError, KeyError, TypeError, ProofError):
+        return {}
+    matches = {}
+    for k, node in ws.nodes.items():
+        ref, decl = f"{workspace}#{k}", node.lean_decl_name
+        if (
+            not decl
+            or decl == name
+            or ref in excluded
+            or k.startswith("core:")
+            or node.kind not in ("lemma", "theorem")
+            or ws.states[k].status != "fully_verified"
+            or not re.fullmatch(r"[\w']+(?:/[\w']+)*\.lean", node.lean_file or "")
+            or (ref in contract and contract[ref].get("header_hash", node.header_hash) != node.header_hash)
+        ):
+            continue
+        if decl in current:
+            owner = k if k in project.targets else node.parent_id
+            if (
+                not owner
+                or owner not in project.targets
+                or owner in plan.retired
+                or project.targets[owner].get("refutes")
+                or not plan.contains(project.goal, owner)
+            ):
+                continue
+        elif k in project.targets or decl in reserved or prior.get(ref) != decl:
+            continue
+
+        # Avoid repeatedly opening every historical module or traversing
+        # its closure. A cached shape can only discard a non-match.
+        stamp = (workspace, node.lean_file, decl, node.header_hash)
+        if node.header_hash and project.statement_shapes.get(stamp, shape) != shape:
+            continue
+        try:
+            with inside(root, node.lean_file).open(encoding="utf-8") as source:
+                header = source_header(source.read(65536), decl)
+        except (OSError, ValueError, ProofError):
+            continue
+        found = header and _statement_shape(header, decl)
+        if node.header_hash:
+            project.statement_shapes[stamp] = found
+        if (
+            found != shape
+            or ws.readiness(k, reviewed=plan.validation == "reviewed")[0] != "done"
+            or (excluded and any(f"{workspace}#{dep}" in excluded for dep in ws.closure(k)))
+        ):
+            continue
+        # Only main goals use their task ID. Support lemmas have their own
+        # reference and must never select the owner's (different) theorem.
+        matches[k if k in project.targets else ref] = decl
+        if len(matches) == 3:
+            break
+    return matches
+
+
+def prior_dependencies(project, key, cfg, text):
+    """Resolve only named candidates in this target's workspace, never grant a binding."""
+    target = project.targets.get(key)
+    prior = cfg.get("prior_proofs")
+    if not target or not prior or target.get("refutes") or key in cfg.get("fixed", ()):
+        return {}
+    workspace = target["workspace"]
+    words = set(re.findall(r"[\w']+(?:\.[\w']+)*", text))
+    excluded = {
+        src["proof"]
+        for src in (cfg.get("revision_contract") or {}).get("sources", ())
+        if src["mode"] == "exclude"
+    }
+    names = {
+        decl
+        for ref, decl in prior.items()
+        if ref.partition("#")[0] == workspace
+        and ref not in excluded
+        and (decl in words or decl.rsplit(".", 1)[-1] in words or ref.partition("#")[2] in words)
+    }
+    if not names:
+        return {}
+    return {
+        item["ref"]: name
+        for name, item in project._historical_modules(workspace, names, hints=True).items()
+        if name in names and prior.get(item["ref"]) == name and item["ref"] not in excluded
+    }
+
+
 def manager_context(db, project, key, *, reusable=False, plan=None):
     cfg = db.info()["config"]
     if cfg.get("management") != "layered" or key in cfg.get("fixed", []):
@@ -611,16 +873,43 @@ def manager_context(db, project, key, *, reusable=False, plan=None):
         scope["refutes"] = project.targets[key]["refutes"]
     item = plan.goals[key]
     _, issues = management_log(db)
+    active = [i for i in issues if i["goal"] == key]
     if reusable:
+        scope.update(preset_candidates(project, key, cfg, plan))
+        matches = matching_statements(project, key, cfg, plan)
+        if matches:
+            scope["matching_statements"] = matches
+            scope["reuse_hint"] = (
+                "已有声明的参数和结论文本相同。先核对导入和类型，可让 Prover 用 leanblock.use "
+                "按全名调用。若选为直接依赖，route.reuse 填对应键，仍须实际调用所有直接依赖。"
+            )
         contract = (cfg.get("revision_contract") or {}).get("sources", ())
         if cfg.get("prior_proofs") or contract:
-            candidates = dict(list(cfg.get("prior_proofs", {}).items())[-60:])
+            prior = cfg.get("prior_proofs", {})
+            from .prior_index import ranked
+
+            candidates = ranked(prior, cfg, item, key)
+            for ref in matches:
+                if ref in prior:
+                    candidates[ref] = candidates.pop(ref)
+            if active and prior:
+                named = prior_dependencies(project, key, cfg, " ".join(i["detail"] for i in active))
+                if named:
+                    for ref in named:
+                        candidates.pop(ref)
+                    candidates.update(named)
+                    scope["reuse_hint"] = (
+                        "无待证前提时可派工，在指令中写声明全名，Prover 用 leanblock.use 按需调用。"
+                        "若列为直接依赖，route.reuse 填 prior_proofs 中的工作区#节点，须实际调用。"
+                    )
+            # Keep explicit sources and relevant names inside the ordinary window.
             for src in contract:
-                if src["mode"] == "exclude":
-                    candidates.pop(src["proof"], None)
-                else:
-                    candidates[src["proof"]] = src["decl"]
-            scope["prior_proofs"] = candidates
+                candidates.pop(src["proof"], None)
+            pinned = {src["proof"]: src["decl"] for src in contract if src["mode"] != "exclude"}
+            candidates.update(pinned)
+            scope["prior_proofs"] = dict(list(candidates.items())[-max(60, len(pinned)) :])
+            if len(candidates) > len(scope["prior_proofs"]):
+                scope["prior_count"] = len(candidates)
             if contract:
                 scope["reuse"] = [dict(goal=s["goal"], decl=s["decl"], mode=s["mode"]) for s in contract]
         excluded, todo = set(), [key]
@@ -641,6 +930,7 @@ def manager_context(db, project, key, *, reusable=False, plan=None):
 
         def relevance(k):
             return (
+                k in matches,
                 plan.items[k].get("kind") == "definition",
                 scopes[k]["level"] == 0,
                 scopes[k]["parent"] == scope["parent"],
@@ -656,9 +946,16 @@ def manager_context(db, project, key, *, reusable=False, plan=None):
             )
             for k in sorted(candidates, key=relevance)[-60:]
         ]
+    for issue in active:
+        if issue.get("unused"):
+            issue["guidance"] = "复核实际调用。可仅保留有用的已证分支，不能省去指定调用。"
+        elif issue.get("category") in ("premise", "definition"):
+            issue["guidance"] = "核查原声明。确有缺陷时 block 交回全部调用方，否定须独立核验。"
+        elif issue.get("category") in ("statement", "commission"):
+            issue["guidance"] = "对照委托和原文。需改变原意时上报并等待用户确认，禁止自行改题。"
     return dict(
         scope,
-        issues=[i for i in issues if i["goal"] == key],
+        issues=active,
         previous=item.get("routes", [])[-2:],
         steps=item.get("steps", []),
         dependencies=[
@@ -685,13 +982,24 @@ def layered_frontier(db, project, report, pending, held, fixed, *, plan=None, sl
             or plan.states[goal] == "done"
             or (
                 source != goal
-                and (source not in plan.premises(goal) or not plan.items[source].get("blocked"))
+                and (
+                    source not in plan.premises(goal)
+                    or not plan.items[source].get("blocked")
+                    and not (issue.get("inherited") and plan.states.get(source) == "blocked")
+                )
             )
         ):
             if goal in scopes and plan.states[goal] == "done" and plan.states.get(source) == "done":
                 db.event("issue_resolved", "system:verifier", **issue, action="verified")
             else:
                 db.event("issue_handled", **issue, action="route")
+        elif (
+            goal == source and not issue.get("reopened")
+            and goal in report.get("composition_wait", ())
+        ):
+            # Keep an unacknowledged parent issue for the eventual composition.
+            # It must not mask the only work that can satisfy the wait.
+            continue
         elif goal not in fixed and not plan.goals[goal].get("blocked"):
             revisions.add(goal)
             if goal not in ready:

@@ -1,16 +1,21 @@
 """Local run copies, including after complete loss of the original directory."""
 
+from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
 import shutil
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from cases.prepare import prepare
+from tenon.portable import private
 from tenon_runtime import ProofError, RunError, Session
+from tenon_runtime import collections, commission, monitor_report, references
 from tenon_runtime.checkpoints import checkpoint, list_checkpoints, restore
+from tenon_runtime.monitor_data import list_runs
 from tenon_runtime.proof import ProofProject
 from tenon_runtime.report import review
 from tenon_runtime.roles import Roles
@@ -48,6 +53,176 @@ class CheckpointTests(unittest.TestCase):
         db = db or self.db
         with db.lock():
             return checkpoint(db, automatic=automatic)["checkpoint"]
+
+    def test_reference_copy_absent_empty_and_readable(self):
+        source = self.db.path / "references.sqlite3"
+
+        def copy():
+            result = commission.duplicate(self.home, self.db.id, title="Copy")
+            return Journal.select(self.home, result["id"]).path / source.name
+
+        self.assertFalse(copy().exists())
+        self.assertFalse(source.exists())
+        with references._store(self.db.path):
+            pass
+        empty = copy()
+        self.assertTrue(private(empty))
+        with closing(sqlite3.connect(empty.as_uri() + "?mode=ro", uri=True)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM docs").fetchone(), (0,))
+        with references._store(self.db.path) as db:
+            key = references._add(db, self.home, dict(name="a.txt", content="text"), "user")
+            digest = references._hash("text")
+            db.execute("INSERT INTO notes VALUES (?, 'note', ?, 'user', '1')", (key, json.dumps("hello")))
+            db.execute("INSERT INTO cites VALUES (?,?,1,'goal','user',1)", (key, digest))
+        before = source.read_bytes()
+        target = copy()
+        self.assertTrue(private(target))
+        with references._store(target.parent) as db:
+            card = references._card(db, key, detail=True)
+            self.assertEqual(card["annotations"][0]["value"], "hello")
+            self.assertEqual(card["citations"][0]["goal"], "goal")
+            db.execute("DELETE FROM notes")
+        self.assertEqual(source.read_bytes(), before)
+        with references._store(self.db.path) as db:
+            db.execute("DROP TABLE analysis")
+            db.execute("DROP TABLE links")
+            db.execute("DROP TABLE cites")
+            db.execute("CREATE TABLE cites(doc,digest,line,goal,actor,PRIMARY KEY(doc,digest,line,goal))")
+            db.execute("INSERT INTO cites VALUES (?,?,1,'goal','user')", (key, digest))
+        before = source.read_bytes()
+        with patch.object(references, "_store", side_effect=AssertionError("no migration")):
+            legacy = copy()
+        with closing(sqlite3.connect(legacy.as_uri() + "?mode=ro", uri=True)) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM sqlite_master WHERE name='analysis'").fetchone())
+            self.assertEqual(db.execute("SELECT * FROM cites").fetchone(), (key, digest, 1, "goal", "user"))
+        self.assertEqual(source.read_bytes(), before)
+
+    def test_reference_copy_avoids_existing_destination(self):
+        existing = self.db.path.parent / "20260101-010101-0000000000"
+        existing.mkdir()
+        marker = existing / "references.sqlite3"
+        marker.write_bytes(b"preserve")
+        with references._store(self.db.path):
+            pass
+        with patch.object(commission, "datetime") as clock, patch.object(commission, "secrets") as random:
+            random.token_hex.side_effect = ["0" * 10, "1" * 10]
+            clock.now.return_value.strftime.return_value = "20260101-010101-"
+            result = commission.duplicate(self.home, self.db.id, title="New")
+        self.assertEqual(result["id"], "20260101-010101-1111111111")
+        self.assertEqual(marker.read_bytes(), b"preserve")
+        self.assertEqual(list(existing.iterdir()), [marker])
+
+    def test_invalid_reference_copy_never_publishes(self):
+        ref = self.db.path / "references.sqlite3"
+        group = collections.dispatch(self.home, dict(action="save", version=0, name="References"))["groups"][
+            0
+        ]["id"]
+        collections.attach(self.home, self.db.id, group)
+        self.db.begin_turn("manager", "plan")
+        self.db.event("token_usage", "manager", thread_id="meter", total=100, last=100)
+        self.db.end_turn("manager", 5, True)
+
+        def reject():
+            before = [p.read_bytes() for p in (ref, self.db.database)]
+            with self.assertRaises(RunError):
+                commission.duplicate(self.home, self.db.id, title="Rejected")
+            self.assertEqual(before, [p.read_bytes() for p in (ref, self.db.database)])
+            self.assertEqual(set((self.home / "runs").iterdir()), {self.db.path})
+            self.assertEqual(collections.read(self.home)["members"], {self.db.id: group})
+            usage = collections.overview(self.home)["group_usage"][group]
+            self.assertEqual((usage["count"], usage["turns"], usage["tokens"]), (1, 1, 100))
+            with self.db.lock():
+                pass
+
+        with references._store(self.db.path) as db:
+            references._add(db, self.home, dict(name="a.txt", content="text"), "user")
+            db.execute("INSERT INTO notes VALUES ('demo','hint','sample','local','1')")
+            page = db.execute("SELECT rootpage FROM sqlite_master WHERE name='notes'").fetchone()[0]
+            size = db.execute("PRAGMA page_size").fetchone()[0]
+        clean = ref.read_bytes()
+        with patch.object(references, "private", return_value=False):
+            reject()
+        for sql in (
+            "DROP TABLE notes",
+            "DROP TABLE notes; CREATE VIEW notes AS SELECT * FROM files",
+            "DROP TABLE files; CREATE TABLE files(doc,digest,content)",
+            "DROP TABLE files; CREATE TABLE files(doc,digest,raw,name,fmt,pages,content)",
+            "UPDATE files SET content='changed'",
+            "UPDATE notes SET value=CAST(x'FF' AS TEXT)",
+            "UPDATE docs SET data='not json'",
+            "UPDATE docs SET data='{}'",
+            "INSERT INTO links VALUES ('demo','digest',1,'not json')",
+            "UPDATE notes SET doc=(SELECT id FROM docs),value='not json'",
+            "UPDATE analysis SET body='not json'",
+        ):
+            with self.subTest(sql=sql):
+                ref.write_bytes(clean)
+                with closing(sqlite3.connect(ref)) as db:
+                    db.executescript(sql)
+                    if sql.startswith("UPDATE"):
+                        self.assertGreater(db.total_changes, 0)
+                    self.assertEqual(db.execute("PRAGMA quick_check").fetchall(), [("ok",)])
+                reject()
+        damaged = bytearray(clean)
+        self.assertGreater(page, 1)
+        damaged[(page - 1) * size] = 0
+        for payload in (damaged, b"", b"not a database"):
+            ref.write_bytes(payload)
+            reject()
+
+    def test_forked_usage_survives_restore_without_changing_budget_or_request_history(self):
+        home, original = self.home, self.db
+        group = collections.dispatch(home, dict(action="save", version=0, name="Forks"))["groups"][0]["id"]
+        collections.attach(home, original.id, group)
+
+        def usage():
+            row = collections.overview(home)["group_usage"][group]
+            self.assertFalse(row["uncertain"] or row["partial"])
+            return row["count"], row["turns"], row["tokens"]
+
+        def spend(db, tokens):
+            db.begin_turn("manager", "plan")
+            db.event("token_usage", "manager", thread_id=f"meter-{tokens}", total=tokens, last=tokens)
+            db.end_turn("manager", 5, True)
+
+        spend(original, 100)
+        before = original.info()["config"]
+        branch = Journal.select(home, commission.duplicate(home, original.id, title="Shared")["id"])
+        self.assertEqual(before, original.info()["config"])
+        self.assertEqual(branch.info()["config"]["meter"], before["meter"])
+        self.assertEqual(usage(), (2, 1, 100))
+        self.assertEqual(monitor_report.summary(home, branch.id)["fork"]["turns"], 0)
+        spend(branch, 30)
+        spend(original, 20)
+        sibling = commission.duplicate(home, original.id, title="Shared")["id"]
+        nested = Journal.select(home, restore(home, branch.id, self.capture(branch))["id"])
+        collections.attach(home, nested.id, group)
+        spend(branch, 40)
+        nested.start()
+        spend(nested, 50)
+        self.assertEqual(usage(), (4, 5, 240))
+        self.assertEqual(nested.info()["config"]["charged_turns"], 3)
+        rows = {row["id"]: row for row in list_runs(home)}
+        self.assertNotIn("copy_source", rows[original.id])
+        self.assertEqual(rows[branch.id]["copy_source"], original.id)
+        self.assertEqual(rows[nested.id]["copy_source"], branch.id)
+        self.assertEqual(
+            monitor_report.summary(home, nested.id)["fork"],
+            dict(source=branch.id, inherited_turns=2, inherited_tokens=130, turns=1, tokens=50),
+        )
+        state = collections.dispatch(
+            home,
+            dict(
+                action="move",
+                version=collections.read(home)["version"],
+                moves=[dict(id=db.id, to="") for db in (original, branch)],
+            ),
+        )
+        # Neither parent remains. The longer prefix in the sibling still covers the original.
+        self.assertIn(sibling, state["members"])
+        self.assertEqual(usage(), (2, 4, 200))
+        collections.dispatch(home, dict(action="undo", version=state["version"], undo=state["undo"]))
+        self.assertEqual(usage(), (4, 5, 240))
 
     def test_restore_keeps_legacy_cli_policy_without_replaying_submission(self):
         config = self.db.info()["config"]

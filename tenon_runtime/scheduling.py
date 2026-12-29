@@ -71,14 +71,14 @@ class Policy:
             rank = min(rank, 1 if group else base + 1)
         return rank
 
-    def grouping(self, default, size, splitting):
+    def grouping(self, default, size, splitting, *, cap=GROUP_CLAIMS):
         if not self.auto:
             return self.strategy, GROUP_CLAIMS
         if splitting:
             return "grouped", min(GROUP_CLAIMS, (size + 1) // 2)
         if self.mode == "fast" and self.slots > 1:
             # Bound the group size so an otherwise idle worker can take a branch.
-            return "grouped", min(GROUP_CLAIMS, (size + self.slots - 1) // self.slots)
+            return "grouped", min(cap, (size + self.slots - 1) // self.slots)
         return default, GROUP_CLAIMS
 
     def review_limit(self, attempts):

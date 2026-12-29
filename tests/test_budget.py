@@ -110,7 +110,7 @@ class BudgetTests(unittest.TestCase):
                 capture_output=True,
                 timeout=60,
             )
-            self.assertIn(p.returncode, (0, 1), p.stderr + p.stdout)
+            self.assertIn(p.returncode, (0, 1, 3), p.stderr + p.stdout)
             return json.loads(p.stdout)
 
         result = cli(
@@ -130,14 +130,14 @@ class BudgetTests(unittest.TestCase):
             "200",
         )
         run = ("--run", result["id"])
-        self.assertEqual(result["state"], "blocked")
+        self.assertEqual(result["state"], "paused")
         self.assertEqual(cli("budget", *run)["turns"], 0)
         for settings, hit in (
             (["--min-remaining-percent", "10"], "max_responses"),
             (["--max-responses", "8"], "max_tokens"),
         ):
             cli("budget", *run, *settings)
-            self.assertEqual(cli("resume", *run, "--wait")["state"], "blocked")
+            self.assertEqual(cli("resume", *run, "--wait")["state"], "paused")
             self.assertEqual(cli("budget", *run)["hit"], [hit])
         cli("budget", *run, "--max-tokens", "2000")
         self.assertEqual(cli("resume", *run, "--wait")["state"], "completed")

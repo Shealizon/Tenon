@@ -1,9 +1,15 @@
 """Data-only Tenon tool catalogue, shared by Python, the CLI and Codex."""
 
 from dataclasses import dataclass, field
+import json
 from typing import Tuple
 
+from .declarations import MODULE
 from .state import RunError
+
+
+class SerializedEdit(RunError):
+    """The ledger can distinguish a misencoded action without logging its text."""
 
 
 _TOOL_ROLES = ("owner", "manager", "prover", "verifier", "observer")
@@ -138,7 +144,8 @@ TOOLS = {
         Tool(
             "plan.route",
             _MANAGE,
-            "为本层建立或调整方案和直接依赖声明",
+            "为本层建立或调整方案和直接依赖声明。仍有未结项且仅删已证边时，"
+            "用 task.context 读取 task.children，children 按原顺序列出保留项，须保留全部未结项",
             {"via": str, "children": list, "steps": list, "target?": dict, "reason?": str},
             writes=True,
             requires_task=True,
@@ -165,11 +172,16 @@ TOOLS = {
             "task.context",
             _READ,
             "读取任务上下文或接口变化",
-            {"view?": ("full", "interfaces", "parent"), "since?": str, "offset?": int},
+            {"view?": ("full", "interfaces", "parent", "history"), "since?": str, "offset?": int, "query?": str},
             requires_task=True,
         ),
         Tool(
-            "task.propose", _PROVE, "向主代理提出任务建议", {"message": str}, writes=True, requires_task=True
+            "task.propose",
+            _PROVE,
+            "向 Manager 报告证明缺口",
+            {"message": str, "category?": ("lemma", "premise", "definition", "statement", "commission")},
+            writes=True,
+            requires_task=True,
         ),
         Tool("task.block", _MANAGE, "登记任务阻碍", {"reason": str}, writes=True, requires_task=True),
         Tool(
@@ -209,7 +221,10 @@ TOOLS = {
             requires_task=True,
         ),
         Tool("lean.check", _WORK, "试编译当前候选", {"proof?": str}, requires_task=True),
-        Tool("lean.diagnostics", _READ, "读取 Lean 诊断", requires_task=True),
+        Tool(
+            "lean.diagnostics", _READ, "读取 Lean 诊断，按 cursor 和 offset 续读复诊",
+            {"cursor?": str, "offset?": int}, requires_task=True,
+        ),
         Tool(
             "proof.declare",
             _MANAGE,
@@ -220,6 +235,10 @@ TOOLS = {
         ),
         Tool("proof.read", _READ, "读取任务的证明草稿", requires_task=True),
         Tool(
+            "proof.previous", _OWNER, "本地只读查看上次长稿，或指定 revision 查看已归档的完整多文件稿",
+            {"revision?": int}, requires_task=True,
+        ),
+        Tool(
             "claim.create", _PROVE, "在任务草稿中新建或修改辅助命题", BLOCK, writes=True, requires_task=True
         ),
         Tool(
@@ -228,8 +247,8 @@ TOOLS = {
         Tool(
             "leanblock.use",
             _PROVE,
-            "按全名导入已合入的声明",
-            {"decl": str, "revision?": int},
+            "按全名复用已核验声明，decl 单项或 decls 数组，草稿累计最多 8 项",
+            {"decl?": str, "decls?": list, "revision?": int, "base?": str},
             writes=True,
             requires_task=True,
         ),
@@ -244,8 +263,8 @@ TOOLS = {
         Tool(
             "proof.edit",
             _PROVE,
-            "保存证明草稿，可选在同一版本上试检",
-            {"proof": str, "revision?": int, "parts?": list, "base?": str, "check?": bool},
+            "保存证明草稿。替换多文件稿已有正文须按返回的 revision、base、confirm 显式确认。",
+            {"proof": str, "revision?": int, "parts?": list, "base?": str, "check?": bool, "confirm?": str},
             writes=True,
             requires_task=True,
         ),
@@ -323,7 +342,7 @@ TOOLS = {
 def schema(kind, field=None, *, strict=True):
     if isinstance(kind, tuple):
         return {"type": "string", "enum": list(kind)}
-    if kind is list and field in ("queries", "names", "include"):
+    if kind is list and field in ("queries", "names", "decls", "include"):
         return {"type": "array", "items": schema(INCLUDE if field == "include" else str)}
     if kind is list and field in _ELEMENTS:
         members = _ELEMENTS[field]
@@ -334,6 +353,33 @@ def schema(kind, field=None, *, strict=True):
             items=dict(type="object", required=required, properties=properties, additionalProperties=False),
         )
     return {"type": {str: "string", int: "integer", bool: "boolean", list: "array", dict: "object"}[kind]}
+
+
+def _body(value):
+    # Parse only entire JSON envelopes. Do not match words, comments, tactic
+    # braces or arbitrary array literals. Also catch string-encoded envelopes.
+    if not isinstance(value, str):
+        raise RunError("正文必须为字符串")
+    raw = value.lstrip("\ufeff \t\r\n")
+    structured = False
+
+    def obj(mapping):
+        nonlocal structured
+        structured |= bool(mapping)
+        return mapping
+
+    try:
+        while raw.startswith(("{", "[", '"')):
+            decoded = json.loads(raw, object_hook=obj, parse_int=str)
+            if not isinstance(decoded, str):
+                break
+            raw = decoded.lstrip("\ufeff \t\r\n")
+    except ValueError:
+        return  # Incomplete tactic bodies are still editable.
+    except RecursionError:
+        raise SerializedEdit("结构嵌套过深，未保存。") from None
+    if structured:
+        raise SerializedEdit("局部修改等结构化对象不能作为正文保存。请按工具参数分字段提交。")
 
 
 def validate(name, args):
@@ -372,10 +418,37 @@ def validate(name, args):
             raise RunError(f"{name}.{k} 字符串无效或过长")
         if kind is int and not 0 <= value <= 2**63 - 1:
             raise RunError(f"{name}.{k} 需要非负整数")
-    if name == "task.context" and "offset" in args and args.get("view") != "parent":
-        raise RunError("offset 仅用于读取上级陈述")
+    if name == "proof.edit":
+        _body(args["proof"])
+        for part in args.get("parts", []):
+            if isinstance(part, dict):
+                _body(part.get("body"))
+        if "confirm" in args and not (args["confirm"] and "revision" in args and args.get("base")):
+            raise RunError("整稿确认必须同时指定 revision、base、confirm。")
+    if name in ("claim.create", "definition.create"):
+        _body(args["body"])
+    if name == "lean.diagnostics" and ("offset" in args) != ("cursor" in args):
+        raise RunError("读取复诊页需要同时提供 cursor 和 offset")
+    if name == "task.context":
+        if "offset" in args and args.get("view") not in ("parent", "history"):
+            raise RunError("offset 仅用于读取上级陈述或历史索引")
+        if "query" in args and args.get("view") != "history":
+            raise RunError("query 仅用于历史索引")
     if name == "reference.acquire" and (len(args["query"]) > 512 or not args["query"].isprintable()):
         raise RunError("请提供单条书目键、arXiv 号、DOI 或题名，限 512 字符")
+    if name == "leanblock.use":
+        if ("decl" in args) == ("decls" in args):
+            raise RunError("decl 与 decls 须且只能提供一个")
+        names = args["decls"] if "decls" in args else [args["decl"]]
+        if not 1 <= len(names) <= 8 or any(
+            type(n) is not str or len(n) > 200000 or not MODULE.fullmatch(n) or n.startswith("_root_.")
+            for n in names
+        ):
+            raise RunError("请提供 1 至 8 个声明全名")
+        if sum(map(len, names)) > 200000:
+            raise RunError("复用声明列表过长")
+        if len(set(names)) != len(names):
+            raise RunError("复用声明不能重复")
     if name == "lean.search":
         if ("query" in args) == ("queries" in args):
             raise RunError("query 与 queries 须且只能提供一个")

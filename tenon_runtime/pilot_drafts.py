@@ -40,7 +40,9 @@ def materialize(db, thread, refs):
     results = {}
     if missing:
         for row in db.execute(
-            "SELECT files FROM messages WHERE thread=? AND files IS NOT NULL ORDER BY id DESC", (thread,)
+            """SELECT files FROM messages WHERE thread=? AND id>(SELECT handoff FROM threads WHERE id=?)
+               AND files IS NOT NULL ORDER BY id DESC""",
+            (thread, thread),
         ):
             for f in json.loads(row["files"]):
                 key = reference(f)["key"]
@@ -57,8 +59,9 @@ def materialize(db, thread, refs):
 def latest(db, key):
     row = db.execute(
         """SELECT card FROM messages WHERE thread=? AND role='pilot'
+                     AND id>(SELECT handoff FROM threads WHERE id=?)
                      AND json_extract(card,'$.action')='create' ORDER BY id DESC LIMIT 1""",
-        (key,),
+        (key, key),
     ).fetchone()
     if row:
         card = json.loads(row[0])
@@ -413,7 +416,9 @@ def dispatch(home, thread, run, command, data, config, *, language=None):
             from . import papers
 
             for entry in db.execute(
-                "SELECT card FROM messages WHERE thread=? AND card IS NOT NULL", (thread,)
+                """SELECT card FROM messages WHERE thread=? AND card IS NOT NULL
+                AND id>(SELECT handoff FROM threads WHERE id=?) ORDER BY id DESC""",
+                (thread, thread),
             ):
                 for paper in json.loads(entry[0]).get("papers", []):
                     for file in paper["files"]:

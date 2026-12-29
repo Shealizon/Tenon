@@ -119,6 +119,14 @@ class WorkspaceTests(TestCase):
             call.return_value = {"state": "ready"}
             self.invoke("preset", "audit", "--id", "basic", "--version", "4.35.0", "--wait")
             call.assert_called_once_with("preset.audit", id="basic", version="4.35.0")
+            call.reset_mock()
+            self.invoke("preset", "audit_status", "--id", "basic", "--version", "4.35.0", "--receipt", "4")
+            call.assert_called_once_with("preset.audit_status", id="basic", version="4.35.0", receipt=4)
+            call.reset_mock()
+            self.ws.wait(
+                "preset.audit", dict(state="running", receipt=7), id="basic", version="4.35.0", interval=0
+            )
+            call.assert_called_once_with("preset.audit_status", id="basic", version="4.35.0", receipt=7)
 
     def test_shared_dag_roles_and_depth(self):
         goals = {
@@ -157,6 +165,16 @@ class WorkspaceTests(TestCase):
         extra, edges = _trace(*args)
         self.assertEqual(extra, {"prior-old": ("main#before", "old")})
         self.assertEqual(edges, {"new": ["prior-old", "old"], "prior-old": ["old"]})
+        # A public claim reached through its enclosing private proof helper
+        # stays visible. A different owner must never introduce this edge.
+        records["main#new"]["calls"] = ["main#core:new", "main#kept"]
+        records["main#core:new"] = dict(
+            node="core:new", decl="Main.Core", binding=dict(parent_id="new"), calls=["main#before"]
+        )
+        self.assertEqual(_trace(*args)[1]["new"], ["old", "prior-old"])
+        records["main#core:new"]["binding"]["parent_id"] = "another"
+        self.assertEqual(_trace(*args)[1]["new"], ["old"])
+        records["main#new"]["calls"] = ["main#before", "main#kept"]
         goals["new"]["children"].append("old")
         self.assertEqual(_trace(*args)[1]["new"], ["prior-old"])
         records["main#before"]["calls"] = ["main#new"]

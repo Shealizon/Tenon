@@ -91,7 +91,7 @@ def _limits(args):
     return {key: vars(args)[key] for key in budget.FIELDS if key in vars(args)}
 
 
-def start(args, *, title="", uploads=(), journal=None, intake=None, progress=None):
+def start(args, *, title="", uploads=(), journal=None, intake=None, progress=None, previous_mathlib=None):
     home = home_path(args.home)
     if not args.model:
         defaults = connections.defaults(home)
@@ -120,7 +120,7 @@ def start(args, *, title="", uploads=(), journal=None, intake=None, progress=Non
     if system == "mathlib":
         from .mathlib_warm import Startup
 
-        startup = Startup(home_path(args.home), progress)
+        startup = Startup(home_path(args.home), progress, previous_mathlib)
     if auto_environment:
         revision = MATHLIB_REVISION if system == "mathlib" else None
         args.environment = mathlib_environment(
@@ -173,6 +173,8 @@ def start(args, *, title="", uploads=(), journal=None, intake=None, progress=Non
                 workspaces=args.workspace,
                 environment=args.environment,
                 claim_environment=startup.claim if startup else None,
+                package_metrics=startup.metrics if startup and os.name == "nt" else None,
+                imports=intake.pop("imports", None) if intake else None,
                 timeout=args.lean_timeout,
             )
         except ValueError as exc:
@@ -215,6 +217,8 @@ def start(args, *, title="", uploads=(), journal=None, intake=None, progress=Non
             if system == "mathlib":
                 config["mathlib_revision"] = MATHLIB_REVISION
                 config["mathlib_startup"] = startup.finish(project)
+                if startup.seal:
+                    config["mathlib_seal"] = startup.seal
         config.update(
             model_gateway=1,
             management="layered",

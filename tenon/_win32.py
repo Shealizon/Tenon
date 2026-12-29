@@ -222,6 +222,23 @@ def check_owner(path, private):
         _free(descriptor)
 
 
+class _FileBasicInfo(c.Structure):
+    _fields_ = [
+        ("creation", c.c_int64),
+        ("access", c.c_int64),
+        ("write", c.c_int64),
+        ("change", c.c_int64),
+        ("attributes", DWORD),
+    ]
+
+
+def change_time(fd):
+    info = _FileBasicInfo()
+    if not _info(msvcrt.get_osfhandle(fd), 0, c.byref(info), c.sizeof(info)):  # FileBasicInfo
+        raise c.WinError(c.get_last_error())
+    return info.change or None
+
+
 class _FileStandardInfo(c.Structure):
     _fields_ = [
         ("allocated", c.c_int64),

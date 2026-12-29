@@ -32,8 +32,9 @@ _ALIASES = dict(
     定义="definition",
     命题="proposition",
     猜想="conjecture",
+    例="example",
 )
-_KIND = r"theorem|lemma|proposition|corollary|definition|conjecture|remark|example|claim|定理|引理|定义|命题|推论|猜想"
+_KIND = source.PDF_KINDS + "|定理|引理|定义|命题|推论|猜想|例"
 _PLAIN = re.compile(
     r"(" + _KIND + r")\s*((?-i:[A-Z])|\d+)((?:\.\d+)*)"
     r"(?=\.(?!\d)|[:：。．、]|\s*[(（]|$)",
@@ -44,6 +45,10 @@ _PROOF = re.compile(
     r"(?=\.(?!\d)|[:：。．]|$)",
     re.I,
 )
+# PDF text layers sometimes append a proof heading to the end of a display.
+# Require a sentence boundary and a stand-alone heading, never a prose verb.
+_PDF_PROOF = re.compile(r"(?<=[.。．])\s+(?:证明|证|Proof)(?=[.。．:：](?!\d))", re.I)
+_EQUATION_TAG = re.compile(r"[(（]\d+(?:\.\d+)*[)）]")
 _COUNTER = re.compile(
     r"\\(newtheorem|numberwithin|counterwithin|setcounter|addtocounter|appendix|chapter|(?:sub){0,2}section)\b(\*?)"
 )
@@ -51,6 +56,27 @@ _THEOREM = re.compile(
     r"\s*\{([^{}]+)\}\s*(?:\[([^]]+)\]\s*)?\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}\s*(?:\[([^]]+)\])?"
 )
 _SCOPE = ("chapter", "section", "subsection", "subsubsection")
+_COMPLETION = re.compile(
+    r"(?:(?:completion|conclusion)\s*of\s*(?:the\s*)?proof\s*of|completion\s*of)\s*(.+)"
+    r"|完成\s*(.+?)\s*的?证明|(.+?)\s*的?证明\s*"
+    r"(?:的?(?:收尾|完成|结尾)|[（(](?:完|收尾)[）)]|(?P<continued>续|[（(]续[）)]))",
+    re.I,
+)
+_COMPLETION_END = re.compile(
+    r"(?:□|■|∎|QED|\\qed(?:here)?|(?<!未)证(?:明完)?毕|(?:completes|concludes|finishes)\s*the\s*proof)[.。．]?$",
+    re.I,
+)
+_TEX_BREAK = re.compile(
+    r"\\(?:part|chapter|(?:sub){0,2}section|(?:sub)?paragraph|appendix|bibliography|printbibliography)\b"
+    r"|\\begin\{(?:thebibliography|proof)\}|\\end\{document\}"
+)
+_TEX_SKIP = re.compile(r"\\begin\{(verbatim\*?|lstlisting|minted|comment|proof|thebibliography)\}")
+_TEX_MACRO = re.compile(r"\\(?:new|renew|provide)command\*?\s*\{\\([A-Za-z]+)\}\s*\[1\]\s*\{(.*)\}")
+_BOLD_PARAGRAPH = re.compile(
+    r"\\par\b\s*(?:\\(?:smallskip|medskip|bigskip|noindent)\b\s*)*"
+    r"(?:\\textbf\s*\{|\{\s*\\bfseries\b)\s*(?:\\color\{[^{}]+\}\s*)?#1\s*\}\s*\\par"
+)
+_TEX_TITLE = re.compile(r"(?:\\noindent\s*)?\\([A-Za-z]+)\*?\s*\{([^{}]+)\}[.。:：]?")
 
 
 def normalize_title(title):
@@ -203,6 +229,41 @@ def _bibliography(lines):
     return items, truncated
 
 
+def _external(lines, refs):
+    """Remember filenames and first source locations, never read a path supplied by TeX."""
+    if not any(r"\bibliography" in s or r"\addbibresource" in s for s in lines):
+        return None
+    names, keys = {}, {}
+    embedded = {key for key, _, _ in refs}
+    commands = re.compile(
+        r"(?<!\\)\\(bibliography|addbibresource|(?i:(?:paren|text|auto|foot|smart)?cite[pt]?))"
+        r"\*?\s*(?:\[[^]\n]{0,512}\]\s*){0,2}\{([^{}]{1,4096})\}"
+    )
+    source_lines = []
+    verbatim = ""
+    for text in lines:
+        if not verbatim and (env := re.match(r"\\begin\{(verbatim\*?|lstlisting|minted|comment)\}", text)):
+            verbatim = env[1]
+        source_lines.append("" if verbatim else re.sub(r"\\verb\*?([^\w\s]).*?\1", "", text))
+        if verbatim and r"\end{" + verbatim + "}" in text:
+            verbatim = ""
+    body = "\n".join(source_lines)
+    line, start = 1, 0
+    for match in commands.finditer(body):
+        line += body.count("\n", start, match.start())
+        start = match.start()
+        for value in match[2].split(","):
+            key = value.strip()
+            if not key or len(key) > 200 or "\\" in key:
+                continue
+            if match[1] in ("bibliography", "addbibresource"):
+                if len(names) < 64:
+                    names[key if key.lower().endswith(".bib") else key + ".bib"] = None
+            elif key != "*" and key not in embedded and len(keys) < _ROWS:
+                keys.setdefault(key, line)
+    return dict(files=list(names), keys=keys) if names and keys else None
+
+
 def _record(kind, number, title, first, last, label="", proof=None):
     kind = kind.lower()
     return dict(
@@ -328,9 +389,15 @@ def _tex_index(lines):
                 number = part + str(values[counter, part])
             label = names.get(id(block), "")
             linked = proofs.get(label) or proofs.get(id(block), [])
-            proof = linked[0] if len(linked) == 1 else None
+            # A joint proof can name several statements, and a statement can
+            # participate in several proofs. Repeated labels still name one span.
+            spans = {(p.start, p.end): p for p in linked}
+            proof = next(iter(spans.values())) if len(spans) == 1 else None
             title = re.match(r"\s*\[([^]]*)\]", s[start:])
-            index.append(_record(kind, number, title[1] if title else "", i, block.end, label, proof))
+            item = _record(kind, number, title[1] if title else "", i, block.end, label, proof)
+            if len(spans) > 1:
+                item["proofs"] = [spans[key].bounds() for key in sorted(spans)]
+            index.append(item)
         elif m := re.match(r"\s*\{([^{}]+)\}\s*\{([^{}]+)\}", s[pos + len(action) + 1 :]):
             key, value = m.groups()
             if action in ("counterwithin", "numberwithin"):
@@ -341,23 +408,119 @@ def _tex_index(lines):
     return sorted(sections)[:_ROWS], index, len(sections) > _ROWS
 
 
-def _plain_index(lines):
+def _completion_heads(lines, tex):
+    """Only standalone titles can name a completion. Never expand a TeX macro."""
+    heads = {}
+    commands = {"part", *_SCOPE, "paragraph", "subparagraph", "textbf"}
+    skip = ""
+    for i, s in enumerate(lines, 1):
+        if tex:
+            if not skip and (env := _TEX_SKIP.match(s)):
+                skip = r"\end{" + env[1] + "}"
+            if skip:
+                if skip in s:
+                    skip = ""
+                continue
+            if macro := _TEX_MACRO.fullmatch(s):
+                if _BOLD_PARAGRAPH.fullmatch(macro[2].strip()):
+                    commands.add(macro[1])
+                else:
+                    commands.discard(macro[1])
+                continue
+        elif s.lower() in ("references", "bibliography", "参考文献"):
+            break
+        if len(s) > 240 or not re.search(r"completion|conclusion|证明", s, re.I):
+            continue
+        style = None
+        if tex:
+            heading = _TEX_TITLE.fullmatch(s)
+            if not heading or heading[1] not in commands:
+                continue
+            style, s = heading[1], heading[2].strip()
+        title = re.sub(r"[.。．:：]$", "", s).replace("~", " ").strip()
+        if m := _COMPLETION.fullmatch(title):
+            if target := _PLAIN.fullmatch(next(g for g in m.groups() if g).strip()):
+                kind = target[1].lower()
+                key = _ALIASES.get(kind, kind), target[2] + target[3]
+                heads[i] = key, s, style, m["continued"]
+                if len(heads) > _ROWS:
+                    return {}
+    return heads
+
+
+def _link_completions(lines, heads, index, sections, tex):
+    # Resolve against the entire file so a later duplicate also rules out a link.
+    targets = {}
+    for item in index:
+        key = item["kind"], item["number"]
+        targets[key] = item if key not in targets else None
+    counts = Counter(row[0] for row in heads.values())
+    stops = {m["line"] for m in index} if tex else {i for i, _ in sections}
+    for start, (key, title, style, continued) in heads.items():
+        item = targets.get(key)
+        if not item or counts[key] != 1 or item["end"] >= start:
+            continue
+        end = start
+        for i in range(start + 1, len(lines) + 1):
+            s = lines[i - 1]
+            if i in stops or i in heads or (_TEX_BREAK.match(s) if tex else _PROOF.match(s)):
+                break
+            if tex and (heading := _TEX_TITLE.fullmatch(s)) and heading[1] == style:
+                break
+            if not s or _PAGE.fullmatch(s):
+                continue
+            if s.lower() in ("references", "bibliography", "参考文献"):
+                break
+            end = i
+            if _COMPLETION_END.search(s):
+                break
+        # A continuation can itself be unfinished. Require a closing mark.
+        if end > start and (not continued or _COMPLETION_END.search(lines[end - 1])):
+            item.update(completion=start, completionEnd=end, completionTitle=title)
+
+
+def _plain_index(lines, *, pdf=False, completions=()):
     sections, index, named = [], [], {}
     statement = proof = None
+    # Ignore only repeated running heads directly after a page marker.
+    # A new section or mathematical entry must still close the previous one.
+    heads = {
+        i + 1: re.sub(r"^\d+\s+|\s+\d+$", "", lines[i]).strip()
+        for i, line in enumerate(lines, 1)
+        if _PAGE.fullmatch(line) and i < len(lines) and not _PLAIN.match(lines[i])
+    }
+    repeats = Counter(heads.values())
     for i, s in enumerate(lines, 1):
-        if _PAGE.match(s):
+        if i in completions:
+            statement = proof = None
+            continue
+        if _PAGE.fullmatch(s) or (i in heads and repeats[heads[i]] > 1 and heads[i] != s):
             continue
         s = re.sub(r"^(?:#+\s+|\*\*|\s*> )", "", s)
         heading = re.match(r"^(?:\d+(?:\.\d+){0,4}\.?\s+[A-Z\u4e00-\u9fff]|第.{1,10}[章节])", s)
         claim = _PLAIN.match(s)
+        section = lines[i - 1]
+        # PDFKit may split a heading inside the keyword ("Propositi\non 5.4").
+        # Join for matching only. Never move the cited line or join a number.
+        if pdf and not claim and i < len(lines) and len(s) < len("proposition") and s.isalpha():
+            joined = _PLAIN.match(s + lines[i])
+            if joined and joined.end(1) > len(s):
+                claim = joined
+                section = s = joined.string
         if heading or lines[i - 1].startswith("#") or claim:
             if len(sections) >= _ROWS:
                 return sections, index, True
-            sections.append([i, lines[i - 1][:160]])
+            sections.append([i, section[:160]])
             statement = proof = None
         if claim:
             title = re.match(r"\s*[(（]([^)）]+)[)）]", s[claim.end() :])
-            statement = _record(claim[1], claim[2] + claim[3], title[1] if title else "", i, i)
+            assignment = re.match(r"\s*(:=|=|＝)\s*(.+)", s[claim.end() + title.end() :]) if title else None
+            if assignment and claim[1].casefold() in ("定义", "definition") and claim[2].isalpha():
+                name = claim[2] + title[0].strip()
+                rhs = re.split(r"[。；;]|\.(?=\s|$)", assignment[2], maxsplit=1)[0]
+                statement = _record(claim[1], name, assignment[1] + " " + rhs, i, i)
+            else:
+                statement = _record(claim[1], claim[2] + claim[3], title[1] if title else "", i, i)
             index.append(statement)
             key = statement["kind"], statement["number"]
             named[key] = statement if key not in named else None
@@ -365,19 +528,37 @@ def _plain_index(lines):
             target = (
                 named.get((m[1].lower(), m[2]))
                 if m[1]
-                else (index[-1] if index and i - index[-1]["end"] <= 3 else None)
+                else (statement if statement and i - statement["line"] <= 40 else None)
             )
             statement = proof = None
             if target and not target["proof"]:
                 proof = target
                 proof["proof"] = i
-        elif not s or s.lower() in ("references", "bibliography", "参考文献"):
+        elif not s:
+            # Poppler can separate a display, each of its rows, and its number
+            # with blank lines. Bridge only gaps next to a distinct equation tag.
+            if pdf and statement and 1 < i < len(lines):
+                near = [lines[i - 2], lines[i]]
+                if i + 2 < len(lines) and not lines[i + 1] and re.search(r"[=<>≥≤∈∉≠≈∼≡]", lines[i]):
+                    near.append(lines[i + 2])
+                if any(_EQUATION_TAG.fullmatch(line) for line in near):
+                    continue
+            if not (i < len(lines) and _PAGE.fullmatch(lines[i])):
+                proof = None
+                if i == len(lines) or not _PROOF.match(lines[i]):
+                    statement = None
+        elif s.lower() in ("references", "bibliography", "参考文献"):
             statement = proof = None
         elif statement:
             if i - statement["line"] > 40 or s.startswith(("As noted", "We now", "In this", "下面")):
                 statement = None
             else:
                 statement["end"] = i
+        if pdf and statement and (joined := _PDF_PROOF.search(lines[i - 1])):
+            # Both spans include this line. Keep the stored transcript and
+            # line numbers intact, even for old citations into the statement.
+            proof, statement = statement, None
+            proof.update(end=i, proof=i, proofOffset=joined.start())
         if proof:
             proof["proofEnd"] = i
             if re.search(r"(□|■|∎|QED)\.?\s*$", s):
@@ -386,7 +567,7 @@ def _plain_index(lines):
 
 
 # Each section can evolve independently without re-reading the other indexes.
-VERSIONS = {"meta": 1, "math": 1, "bibliography": 2}
+VERSIONS = {"meta": 1, "math": 9, "bibliography": 3}
 
 
 def parse(text, fmt, *, previous=None):
@@ -427,13 +608,21 @@ def parse(text, fmt, *, previous=None):
     if versions.get("math") == VERSIONS["math"]:
         result.update(sections=previous["sections"], math=previous["math"])
     else:
-        sections, index, cut = (_tex_index if tex else _plain_index)(lines)
+        pdf = fmt in ("pdf", "pdf.txt")
+        heads = _completion_heads(lines, tex) if tex or pdf else {}
+        sections, index, cut = _tex_index(lines) if tex else _plain_index(lines, pdf=pdf, completions=heads)
         truncated |= cut
+        if heads and not truncated:
+            _link_completions(lines, heads, index, sections, tex)
         result.update(sections=sections, math=index)
     if versions.get("bibliography") == VERSIONS["bibliography"]:
         result.update(refs=previous["refs"], bibliography=previous["bibliography"])
+        if "external" in previous:
+            result["external"] = previous["external"]
     else:
         refs, extra = _bibliography(lines)
         truncated |= extra
         result.update(refs=[[i, s] for _, i, s in refs], bibliography=[citation(*row) for row in refs])
+        if tex and (external := _external(lines, refs)):
+            result["external"] = external
     return dict(result, truncated=truncated)

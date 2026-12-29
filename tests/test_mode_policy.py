@@ -2,6 +2,7 @@
 
 import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from tenon_runtime.codex import DEFAULT_MODEL
@@ -68,6 +69,70 @@ class PolicyTests(unittest.TestCase):
         task = dict(action="prove")
         self.assertEqual(fast.rank(task, hint=ADVICE), fast.rank(task))
         self.assertEqual(economy.rank(task, hint=ADVICE), economy.rank(task))
+
+    def test_auto_caps_widen_only_for_simple_fixed_frontiers(self):
+        keys = [f"k{i}" for i in range(64)]
+        jobs = [
+            dict(workspace="main", goal=k, instruction="", agent="prover:" + k, first_attempt=True)
+            for k in keys
+        ]
+        items = {k: dict(header="lemma", workspace="main") for k in keys}
+        edges = {k: [] for k in keys}
+        edges["root"] = keys
+        plan = SimpleNamespace(
+            validation="lean",
+            root="root",
+            order=[*keys, "root"],
+            items={**items, "root": {}},
+            premises=edges.__getitem__,
+            parents={k: ["root"] for k in keys},
+        )
+
+        def peak(
+            strategy="auto", slots=4, mode="fast", model="gpt-6.3-astra", revision=1, split=False, goal="root"
+        ):
+            host = SimpleNamespace(
+                strategy=strategy,
+                policy=Policy(strategy, slots, mode),
+                db=SimpleNamespace(home=None),
+                config=dict(model=model, revision=revision),
+                project=SimpleNamespace(targets=items, goal=goal),
+                _pending_reads={},
+                fixed=set(keys),
+                individual=set(),
+                grouped=set(keys) if split else set(),
+            )
+            groups = Supervisor._proof_groups(host, jobs, plan)
+            self.assertTrue(all(sum(j["goal"] == key for j in group) == 1 for key, group in groups.items()))
+            return max(map(len, groups.values()))
+
+        self.assertEqual(peak(), 8)
+        for k in keys[:8]:
+            plan.parents[k].append("other")
+        self.assertEqual(peak(), 13)
+        self.assertEqual(peak(slots=8), 8)
+        for case in (
+            dict(mode="economy"),
+            dict(slots=1),
+            dict(strategy="grouped"),
+            dict(revision=2),
+            dict(goal=keys[-1]),
+            dict(split=True),
+            dict(model="other"),
+        ):
+            with self.subTest(case=case):
+                self.assertEqual(peak(**case), 6)
+        jobs[0]["first_attempt"] = False
+        self.assertEqual(peak(), 6)
+        jobs[0]["first_attempt"] = True
+        jobs[0]["instruction"] = "a" * 500
+        self.assertEqual(peak(), 8)
+        jobs[0]["instruction"] = "a" * 800
+        self.assertEqual(peak(), 6)
+        jobs[0]["instruction"] = ""
+        for i in range(1, 30):
+            edges[keys[i]] = [keys[i - 1]]
+        self.assertEqual(peak(), 6)
 
     def test_only_current_lean_progress_resets_the_stall_counter(self):
         progress = SingleProgress(3)

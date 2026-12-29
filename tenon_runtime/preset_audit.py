@@ -28,11 +28,12 @@ from .background import lease, preview, publish, spawn
 from .declarations import MODULE, module_imports, _masked
 from .documents import _bounded
 from .monitor_library import _safe_name, _visible
-from .proof import LAKE_FILES
+from .proof import LAKE_FILES, elan_toolchain
 from .protocol import DEFAULT_TOOLCHAIN, MATHLIB_REVISION, mathlib_environment
 from .state import RunError, encode, now
 
 _MAX = 16 << 20
+_MODULE_OUTPUTS = (".olean", ".olean.private", ".olean.server", ".ir", ".ir.sig")
 _LIMIT = 3000
 _IGNORED = {".git", ".lake", ".tenon", "__MACOSX"}
 _TOOLCHAIN = re.compile(r"leanprover/lean4:v4\.[0-9]+\.[0-9]+")
@@ -302,16 +303,29 @@ unsafe def main (args : List String) : IO Unit := do
 class _Unavailable(RunError):
     """No suitable isolation or compatible toolchain. Never fall back to local execution."""
 
+    def __init__(self, message, *, reason="environment", version=None):
+        super().__init__(message)
+        self.reason = reason
+        self.version = version
+
 
 def _toolchain(spec):
     if not _TOOLCHAIN.fullmatch(spec):
-        raise _Unavailable("工具链未锁定，支持 leanprover/lean4 正式版本")
-    tool = (Path.home() / ".elan/toolchains" / spec.replace("/", "--").replace(":", "---")).resolve()
-    if not (tool / "bin/lean").is_file():
-        raise _Unavailable("本机缺少该版本 Lean")
+        raise _Unavailable("工具链未锁定，支持 leanprover/lean4 正式版本", reason="unpinned")
     if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file():
-        raise _Unavailable("本机缺少受支持的隔离环境")
+        raise _Unavailable("当前系统不支持隔离执行 Lean", reason="sandbox")
+    tool = elan_toolchain(spec).resolve()
+    lean = tool / "bin/lean"
+    version = spec.split(":v")[1]
+    if not lean.is_file() or not os.access(lean, os.X_OK) or lean.resolve() != lean:
+        raise _Unavailable(f"当前环境需要 Lean {version}", reason="toolchain", version=version)
     return tool
+
+
+def _check_version(stage, tool, spec, *, check=None):
+    version = spec.split(":v")[1]
+    if not _isolated(stage, tool, [], ["--version"], check=check).startswith(f"Lean (version {version},"):
+        raise _Unavailable(f"Lean 版本不符，需 {version}", reason="version", version=version)
 
 
 def _dependencies(home, spec, files, entry, *, system=False):
@@ -370,7 +384,7 @@ def _policy(paths, lean, output):
     return rules
 
 
-def _isolated(stage, tool, deps, args, output=None):
+def _isolated(stage, tool, deps, args, output=None, *, check=None):
     import selectors
 
     lean = tool / "bin/lean"
@@ -382,6 +396,8 @@ def _isolated(stage, tool, deps, args, output=None):
         TMPDIR=str(stage),
         LANG="en_US.UTF-8",
     )
+    if check:
+        check()
     cmd = ["/usr/bin/sandbox-exec", "-p", policy, str(lean), "-j2", *args]
     with subprocess.Popen(
         cmd,
@@ -397,7 +413,11 @@ def _isolated(stage, tool, deps, args, output=None):
             deadline = time.monotonic() + 180
             with selectors.DefaultSelector() as poll:
                 poll.register(proc.stdout, selectors.EVENT_READ)
-                while poll.select(max(0, deadline - time.monotonic())):
+                while (remaining := deadline - time.monotonic()) > 0:
+                    if check:
+                        check()
+                    if not poll.select(min(remaining, 0.25) if check else remaining):
+                        continue
                     chunk = os.read(proc.stdout.fileno(), 65536)
                     if not chunk:
                         break
@@ -419,7 +439,7 @@ def _isolated(stage, tool, deps, args, output=None):
     return text
 
 
-def _compile(stage, tool, deps, module, source):
+def _compile(stage, tool, deps, module, source, *, check=None):
     rel = Path(*module.split("."))
     path = (stage / rel).with_suffix(".lean")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -435,8 +455,9 @@ def _compile(stage, tool, deps, module, source):
             [stage / "checked", *deps],
             ["-o", str(output / "M.olean"), path.relative_to(stage).as_posix()],
             output,
+            check=check,
         )
-        for suffix in (".olean", ".olean.private", ".olean.server", ".ir", ".ir.sig"):
+        for suffix in _MODULE_OUTPUTS:
             file = output / ("M" + suffix)
             if not file.exists() and suffix != ".olean":
                 continue
@@ -636,6 +657,7 @@ def _run(home, item, mode, target, update):
             report["mathlib"] = MATHLIB_REVISION
         with tempfile.TemporaryDirectory(prefix="tenon-check-") as folder:
             stage = Path(folder).resolve()
+            _check_version(stage, tool, spec)
             compiled, failed = [], set()
             for n, mod in enumerate(order):
                 update("compile", index=n + 1, total=len(order), module=mod)
@@ -706,7 +728,18 @@ def _worker(data):
     key, version = data["id"], data["version"]
 
     def update(phase, **details):
-        publish(fd, dict(id=key, version=version, mode=mode, target=target, phase=phase, **details))
+        publish(
+            fd,
+            dict(
+                id=key,
+                version=version,
+                receipt=data["receipt"],
+                mode=mode,
+                target=target,
+                phase=phase,
+                **details,
+            ),
+        )
 
     started = time.monotonic()
     try:
@@ -732,11 +765,40 @@ def _worker(data):
         result.update(created=now(), duration=round(time.monotonic() - started, 2))
         with shelf._db(home) as db:
             db.execute(
-                "UPDATE audits SET report=? WHERE id=? AND version=? AND digest=? AND report=?",
-                (encode(result), key, version, data["digest"], data["reservation"]),
+                "UPDATE audits SET report=? WHERE receipt=? AND id=? AND version=? AND digest=? AND report=?",
+                (encode(result), data["receipt"], key, version, data["digest"], data["reservation"]),
             )
     finally:
         os.close(fd)
+
+
+def _status(db, key, version, digest, receipt):
+    # Keep one full report on the wire. History metadata is scoped to this
+    # immutable source snapshot, including its Lean and Mathlib pins.
+    if receipt is not None and (type(receipt) is not int or not 0 < receipt < 2**63):
+        raise RunError("核验记录无效")
+    params = (key, version, digest)
+    history = [
+        dict(row)
+        for row in db.execute(
+            "SELECT receipt,json_extract(report,'$.mode') AS mode,"
+            "json_extract(report,'$.target') AS target,json_extract(report,'$.state') AS state,"
+            "json_extract(report,'$.created') AS created FROM audits "
+            "WHERE id=? AND version=? AND digest=? ORDER BY receipt DESC",
+            params,
+        )
+    ]
+    if not history and receipt is None:
+        return dict(state="idle")
+    if receipt is None:
+        receipt = history[0]["receipt"]
+    row = db.execute(
+        "SELECT report FROM audits WHERE id=? AND version=? AND digest=? AND receipt=?",
+        (*params, receipt),
+    ).fetchone()
+    if not row:
+        raise RunError("核验记录不属于此预设版本")
+    return dict(json.loads(row["report"]), receipt=receipt, history=history)
 
 
 def dispatch(home, data):
@@ -749,7 +811,8 @@ def dispatch(home, data):
         mode, target = "system", ""
     elif mode not in ("quick", "full", "target") or not isinstance(target, str) or len(target) > 512:
         raise RunError("请选择核验范围")
-    if mode == "target" and not target.strip():
+    target = target.strip() if mode == "target" else ""
+    if mode == "target" and not target:
         raise RunError("请指定核验目标")
 
     path = home / "presets" / ".audit.lock"
@@ -758,7 +821,9 @@ def dispatch(home, data):
             # Polling a large live snapshot must not read and hash all its files.
             live = preview(path)
             if live.get("id") == key and live.get("version") == version:
-                if status or (live["mode"], live["target"]) == (mode, target):
+                if (status and data.get("receipt") in (None, live.get("receipt"))) or (
+                    not status and (live["mode"], live["target"]) == (mode, target)
+                ):
                     return dict(live, state="running")
             if not status:
                 raise RunError("已有预设在核验，请稍后再试")
@@ -766,13 +831,10 @@ def dispatch(home, data):
             os.ftruncate(fd, 0)
         digest = _digest(_item(home, data))
         if status:
-            old = db.execute(
-                "SELECT report FROM audits WHERE id=? AND version=? AND digest=?", (key, version, digest)
-            ).fetchone()
-            return json.loads(old[0]) if old else dict(state="idle")
+            return _status(db, key, version, digest, data.get("receipt"))
 
-        # Commit a scoped failure receipt before handoff. Losing the worker or
-        # a newer request replacing this receipt can never resurrect old proof.
+        # Reserve a new row per attempt. An interruption must stay visible as
+        # the latest attempt without ever erasing prior evidence.
         stale = dict(
             state="failed",
             mode=mode,
@@ -782,9 +844,12 @@ def dispatch(home, data):
             attempt=secrets.token_hex(12),
         )
         reservation = encode(stale)
-        db.execute("INSERT OR REPLACE INTO audits VALUES(?,?,?,?)", (key, version, digest, reservation))
+        receipt = db.execute(
+            "INSERT INTO audits(id,version,digest,report) VALUES(?,?,?,?)",
+            (key, version, digest, reservation),
+        ).lastrowid
         db.commit()
-        request = dict(id=key, version=version, mode=mode, target=target, phase="prepare")
+        request = dict(id=key, version=version, receipt=receipt, mode=mode, target=target, phase="prepare")
         publish(fd, request)
         spawn(
             _worker,

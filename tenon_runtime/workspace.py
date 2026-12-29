@@ -3,6 +3,8 @@
 import json
 import os
 import re
+import sqlite3
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import NamedTuple
 
@@ -14,14 +16,13 @@ from .monitor_data import (
     _actions,
     _can_edit_settings,
     _delivery,
-    _file,
-    _journal_locks,
+    _journal_guard,
     _json,
     _local_owner,
     _read,
 )
 from .monitor_data import _visible as visible
-from .monitor_library import _bytes, _digest, _evidence
+from .monitor_library import _boundary, _bytes, _catalog_evidence, _digest
 from .project_actions import _action_locks
 from .project_actions import ProjectJournal
 from .project_actions import _update_project as update_project
@@ -127,12 +128,17 @@ def project_operation(home, run, verb, params):
 
 def action_context(home, run_id):
     """Capture available actions and pending decisions in the same snapshot."""
+    return _action_snapshot(home, run_id)[0]
+
+
+def _action_snapshot(home, run_id):
     with _read(home, run_id) as (folder, db, row):
         owned = _local_owner(folder, db)
-        delegated = _json(row.get("config")).get("owner") == "llm"
+        config = _json(row.get("config"))
+        delegated = config.get("owner") == "llm"
         pending = {r[0] for r in db.execute("SELECT id FROM decisions WHERE state='pending'")}
         actions = _actions(folder, db, row, pending, delegated)
-        return ActionContext(folder, row["state"], owned, delegated, pending, actions)
+        return ActionContext(folder, row["state"], owned, delegated, pending, actions), config
 
 
 def control(home, run_id, data):
@@ -145,7 +151,10 @@ def control(home, run_id, data):
     if not isinstance(run_id, str) or not isinstance(data, dict):
         raise InvalidAction("请求格式无效")
     data = data.copy()
+    expected = data.pop("expected_account", None) if data.get("action") == "resume" else None
     try:
+        if expected is not None and (not isinstance(expected, str) or len(expected) > 48):
+            raise ValueError
         project_actions._validate_action(data)
     except RunError as exc:
         raise InvalidAction(str(exc)) from exc
@@ -156,8 +165,9 @@ def control(home, run_id, data):
     lock = action_lock(run_id)
     if not lock.acquire(blocking=False):
         raise ActionConflict("本项目正在处理其他操作")
-    try:
-        context = action_context(home, run_id)
+    with ExitStack() as scope:
+        scope.callback(lock.release)
+        context, config = _action_snapshot(home, run_id)
         if not context.owned or (data["action"] == "chat" and not context.delegated):
             raise ActionDenied("此项目不允许该操作")
         if (
@@ -166,19 +176,55 @@ def control(home, run_id, data):
             or ("number" in data and data["number"] not in context.pending)
         ):
             raise ActionConflict("运行状态已变化，请刷新后重试")
+        if data["action"] == "resume" and (
+            expected is not None or (config.get("meter") or {}).get("last_account")
+        ):
+            scope.enter_context(connections.route_guard(home))
+            if expected is not None:
+                changed = expected != connections.account_ref(home)
+            else:
+                # Older clients omit the confirmation. Apply the same account
+                # visibility rules as the panel, before any replan is recorded.
+                models = role_models.snapshot(config, editable=True, home=home)
+                last, current = models.get("last_account"), models.get("next_account")
+                changed = last and current and not current.endswith(":out") and last != current
+            if changed:
+                raise ActionConflict("账号或连接已变化，请重新确认后继续")
         journal = ProjectJournal(context.folder, home=home)
-        prefix = ""
-        try:
-            if "replan" in data:
-                from .pilot import request_replan
+        replan = data.get("replan")
+        if replan:
+            from .pilot import request_replan
 
-                request_replan(journal, context.state, data["replan"])
-                prefix = "已记录规划请求，未能确认启动。"
+            try:
+                request_replan(journal, context.state, replan)
+            except RunError as exc:
+                raise ActionConflict(str(exc)) from exc
+        try:
             return project_actions._execute_action(journal, context.state, data)
-        except RunError as exc:
-            raise ActionConflict(prefix + str(exc)) from exc
-    finally:
-        lock.release()
+        except (RuntimeError, OSError, sqlite3.Error, ImportError, ValueError, KeyError, TypeError) as exc:
+            if data["action"] != "resume":
+                if isinstance(exc, RunError):
+                    raise ActionConflict(str(exc)) from exc
+                raise
+            from .codex import CredentialError
+            from .state import journal_diagnostic
+
+            if isinstance(exc, (RunError, CredentialError)):
+                detail = visible(str(exc), 240)
+            elif isinstance(exc, sqlite3.Error):
+                detail = journal_diagnostic(exc)
+            else:
+                detail = f"恢复检查点时遇到 {type(exc).__name__}，请检查运行环境"
+            # Only the scheduler can acknowledge a brief. A launch error
+            # must leave it pending so a plain resume can retry it once.
+            with suppress(OSError, sqlite3.Error, RunError):
+                journal.event(
+                    "resume_failed",
+                    detail=detail,
+                    error_type=type(exc).__name__,
+                    **({"operation": "replan", "goal": replan["goal"]} if replan else {}),
+                )
+            raise ActionConflict(("已记录规划请求，未能确认启动。" if replan else "") + detail) from exc
 
 
 def editable_folder(home, run_id):
@@ -201,7 +247,7 @@ def validate_settings(endpoint, data):
 
 
 def save_budget(home, folder, run_id, data):
-    with _journal_locks[run_id]:
+    with _journal_guard(run_id):
         return budget.update(
             Journal(folder, home=home), data["changes"], expected_version=data["version"], channel="monitor"
         )
@@ -244,6 +290,7 @@ def save_settings(home, folder, run_id, endpoint, data):
 
 def accepted_proof(home, run_id, goal):
     """Serve only the exact source recorded by this run's final Lean audit."""
+    from .monitor_report import _layout
 
     def require(ok):
         if not ok:
@@ -258,20 +305,26 @@ def accepted_proof(home, run_id, goal):
         require(job and job["state"] == "accepted")
         workspace = job["workspace"]
         require(isinstance(workspace, str) and re.fullmatch(r"[\w-]+(?:/[\w-]+)*", workspace))
-        plan = _json(row["config"]).get("plan")
+        config = _json(row["config"])
     project = folder / "project"
-    meta = _file(project, ".proof-project.json")
-    require(workspace in meta.get("workspaces", []) and meta.get("plan") == plan)
-    target = meta["targets"][goal]
+    boundary = _boundary(project, config.get("plan"))
+    require(not boundary.pending)
+    meta, goals, spaces = _layout(folder, config)
+    require(workspace in spaces and isinstance(goals, dict) and goal in goals)
+    target = meta.get("targets", {}).get(goal)
+    require(isinstance(target, dict) and "file" in target and "decl" in target)
     name, decl = target["file"], target["decl"]
     require(target["workspace"] == workspace and re.fullmatch(r"[\w']+(?:/[\w']+)*\.lean", name))
-    require(_file(project, plan)["goals"][goal].get("proof") == f"{workspace}#{goal}")
-    root = project / workspace
+    require(goals[goal].get("proof") == f"{workspace}#{goal}")
+    root = spaces[workspace]
     source = _bytes(root / name)
     require(source)
-    nodes, verified = _evidence(root, run_id, {name: _digest(source)})
+    hashes = {workspace: {name: _digest(source)}}
+    nodes, verified = _catalog_evidence(run_id, spaces, config, meta, goals, hashes, prior={})[workspace]
     require(
-        verified.get(goal) == "verify.run"
+        _boundary(project, config.get("plan")) == boundary
+        and goal in verified
+        and verified[goal][0] == "verify.run"
         and nodes[goal]["lean_decl_name"] == decl
         and nodes[goal]["lean_file"] == name
     )
@@ -324,6 +377,15 @@ class Workspace:
         home = self.home
         if not verb or "action" in params:
             raise RunError("请指定一项工作区操作")
+        if operation in ("feedback.issue", "feedback.write"):
+            from .feedback import collaborate, inbox
+
+            if operation == "feedback.write":
+                row = collaborate(home, params, channel="workspace")
+                return inbox(home, row["id"])
+            if params.keys() - {"id", "search"} or len(params) > 1:
+                raise RunError("请选择反馈编号或搜索词")
+            return inbox(home, params.get("id"), query=params.get("search", ""))
         if operation == "connection.discover":
             from .connections import discover
             from .startup import codex_path
@@ -449,6 +511,8 @@ class Workspace:
                 return result["status"] not in ("error", "idle")
         elif operation in ("preset.audit", "preset.audit_status"):
             query, args = "preset.audit_status", dict(id=params["id"], version=params["version"])
+            if "receipt" in result:
+                args["receipt"] = result["receipt"]
 
             def active():
                 return result["state"] == "running"

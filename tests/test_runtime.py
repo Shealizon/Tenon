@@ -194,7 +194,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(self.cli("decisions")[0]["state"], "pending")
         self.cli("reject", "D-001", "--note", "按原路")
         self.assertIn("没有", self.cli("approve", "1", code=2)["error"])
-        self.assertEqual(self.cli("resume", "--wait", code=1)["state"], "blocked")
+        self.assertEqual(self.cli("resume", "--wait", code=3)["state"], "paused")
         self.assertIn("用完", db.info()["detail"])
         self.assertEqual(db.decisions()[0]["state"], "rejected")
 
@@ -358,6 +358,6 @@ class RuntimeTests(unittest.TestCase):
         db = self.start()
         db.assign([dict(goal="nat", agent="worker-1", workspace="main", instruction="proof")])
         db.job(db.pending()[0], "delivered", result={"proof": "rfl", "message": "stored"})
-        self.assertEqual(self.cli("resume", "--wait", code=1)["state"], "blocked")
+        self.assertEqual(self.cli("resume", "--wait", code=3)["state"], "paused")
         self.assertEqual(self.cli("review")["counts"], {"awaiting_review": 1})
         self.assertEqual(db.info()["progress"]["state"], "review")

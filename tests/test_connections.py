@@ -91,6 +91,57 @@ class ConnectionTests(unittest.TestCase):
             dict(action="defaults", version=1, defaults=dict(model=self.route, efforts=dict(prover="high"))),
         )
 
+    def test_next_account_and_quota_follow_managed_profile_not_model(self):
+        journal = Journal.new(self.home)
+        journal.init(SimpleNamespace(goal="goal"), "input", dict(max_turns=20, min_remaining_percent=10))
+
+        def select(value):
+            settings = dict(defaults={}, connections=[], version=1, codex_profile=value)
+            (self.home / "connections.json").write_text(json.dumps(settings))
+            folder = self.home / "codex" / value
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "auth.json").write_text("not-a-real-credential")
+            return connections.public(self.home)["next_account"]
+
+        def models():
+            return role_models.snapshot(journal.info()["config"], editable=True, home=self.home)
+
+        with (
+            patch.object(Codex, "_connect", side_effect=AssertionError("No CLI for account hints")),
+            patch(
+                "tenon_runtime.codex.read_rate_limits",
+                return_value=[dict(name="primary", remaining=80)],
+            ) as probe,
+        ):
+            first = select("a" * 32)
+            self.assertRegex(first, r"^codex:[a-f0-9]{20}$")
+            self.assertNotIn("last_account", models())
+            self.assertEqual(models()["next_account"], first)
+            probe.assert_not_called()
+            budget.refresh(journal, "mock")
+            journal.begin_turn("manager", "plan")
+            self.assertNotIn("last_account", models())
+            journal.event("turn_started", "manager")
+            self.assertEqual(models()["last_account"], first)
+            second = select("b" * 32)
+            self.assertNotEqual(first, second)
+            self.assertEqual(models()["last_account"], first)
+            self.assertEqual(models()["next_account"], second)
+            self.assertNotIn("a" * 32, json.dumps(models()))
+            self.assertNotIn("not-a-real-credential", json.dumps(models()))
+            with journal.connect() as tx:
+                self.assertFalse(budget.snapshot(tx, home=self.home)["quota_fresh"])
+            with self.assertRaises(budget.RefreshQuota):
+                journal.begin_turn("prover", "proof")
+            budget.refresh(journal, "mock")
+            self.assertEqual(probe.call_count, 2)
+            journal.begin_turn("prover", "proof")
+            journal.event("turn_started", "prover")
+            self.assertEqual(models()["last_account"], second)
+            self.assertNotIn(
+                "next_account", role_models.snapshot(journal.info()["config"], editable=False, home=self.home)
+            )
+
     def test_private_metadata_and_rotation(self):
         store = {}
 

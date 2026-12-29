@@ -38,6 +38,15 @@ def _kind(g, child):
     return "lemma" if child else "theorem"
 
 
+def paper_id(item):
+    paper = item.get("paper")
+    if not isinstance(paper, dict):
+        return None
+    kind, number = paper.get("kind"), paper.get("number")
+    if kind in ("theorem", "lemma", "proposition", "corollary") and type(number) is int and number > 0:
+        return f"{_PREFIX[kind]}{number:02}"
+
+
 def number(view):
     """Stable keys are the goal IDs. Display aliases use the original split order."""
     goals = dict(view["goals"])
@@ -68,23 +77,105 @@ def number(view):
             order.pop(k, None)
             order[k] = None
     counts = Counter()
+    # Reserve original counters before assigning internal aliases, even when
+    # a corollary precedes the theorem it cites or only theorem 3 is selected.
+    prior = view.get("proof_dependencies", {}).get("nodes", {})
+    assigned, pinned = set(), set()
+    for key, node in [*goals.items(), *prior.items()]:
+        tag = paper_id(node)
+        if not tag or tag in assigned or node.get("refutes"):
+            continue
+        paper = node["paper"]
+        kind = paper["kind"]
+        assigned.add(tag)
+        pinned.add(key)
+        counts[kind] = max(counts[kind], paper["number"])
+        node["display_id"] = tag
+        if key in view["goals"]:
+            view["goals"][key].update(paper=paper, display_id=tag)
     for k in order:
         g = goals.get(k)
-        if not g or g.get("refutes"):
+        if not g or g.get("refutes") or k in pinned:
             continue
         kind = _kind(g, k in children)
         counts[kind] += 1
         if k in view["goals"]:
             view["goals"][k]["display_id"] = f"{_PREFIX[kind]}{counts[kind]:02}"
-    for g in view.get("proof_dependencies", {}).get("nodes", {}).values():
+    for key, g in prior.items():
+        if key in pinned:
+            continue
+        g.pop("paper", None)
         kind = g["kind"]
         counts[kind] += 1
         g["display_id"] = f"{_PREFIX[kind]}{counts[kind]:02}"
+    return counts
+
+
+def external_blocks(view, counts, blocks):
+    """Mirror the source reader's numbering without adding goals or proof edges."""
+    prior = {
+        (g["workspace"], g["file"], g["decl"])
+        for g in view.get("proof_dependencies", {}).get("nodes", {}).values()
+    }
+    definitions = {
+        g["decl"]: g["display_id"]
+        for g in view["goals"].values()
+        if g.get("kind") == "definition" and g.get("decl") and g.get("display_id")
+    }
+    for g in view["goals"].values():
+        for m in g.get("modules", []):
+            name = m.get("decl")
+            if (
+                name
+                and name not in definitions
+                and not re.search(r"\b(?:lemma|theorem)\s", m.get("header") or "")
+            ):
+                counts["definition"] += 1
+                definitions[name] = f"D{counts['definition']:02}"
+    result = []
+    for b in blocks:
+        if (b["workspace"], b["file"], b["name"]) in prior:
+            continue
+        if any(not view["goals"].get(k, {}).get("refutes") for k in b["goals"]):
+            continue
+        kind = (
+            "definition" if b["kind"] == "definition" else "lemma" if b["keyword"] == "lemma" else "theorem"
+        )
+        number = definitions.pop(b["name"], None) if kind == "definition" else None
+        if not number:
+            if b["goals"] and kind != "definition":
+                kind = "proposition"
+            counts[kind] += 1
+            number = f"{_PREFIX[kind]}{counts[kind]:02}"
+        if b.get("_private"):
+            continue
+        item = dict(id=b["id"], file=b["file"], decl=b["name"], display_id=number)
+        if b["goals"]:
+            # A negation has its own block number. Neither a declared alternative nor
+            # a stale file establishes a refutation.
+            neg = view["goals"][b["goals"][0]]
+            if (
+                neg.get("decl") != b["name"]
+                or neg.get("file") != b["file"]
+                or neg.get("workspace") != b["workspace"]
+                or b.get("status") not in ("verified", "accepted")
+                or b.get("stale")
+                or view["goals"].get(neg["refutes"], {}).get("proof_status") != "refuted"
+            ):
+                continue
+            item["refutes"] = neg["refutes"]
+        elif b["owners"]:
+            continue
+        if b.get("preset"):
+            item["preset"] = b["preset"]
+        result.append(item)
+    return result
 
 
 def _earlier(folder, config, view, sources):
     """Archives supply labels and navigation only. They cannot establish a call."""
     from .monitor_data import _file
+    from .source import paper_claims
 
     versions = dict(config.get("prior_versions") or {})
     for item in ((view.get("scope") or {}).get("revision_contract") or {}).get("sources", []):
@@ -101,11 +192,37 @@ def _earlier(folder, config, view, sources):
         if archive.get("version") != version or row.get("checkpoint") != archive.get("checkpoint"):
             continue
         names = {i["goal"]: i.get("short_name") for i in archive.get("items", [])}
+        paper = paper_claims(folder, config.get("document"), archive.get("items", []))
         for node in archive.get("nodes", []):
             ref = node.get("proof")
             if ref in sources and versions.setdefault(ref, version) == version:
-                history[ref] = (node["goal"], names.get(node["goal"]))
+                k = node["goal"]
+                history[ref] = (k, names.get(k), paper.get(k), k in names)
     return versions, history
+
+
+def _claim_calls(valid, ref, prior):
+    """Contract only the verifier's own private helpers into their enclosing claim."""
+    record = valid[ref]
+    space, _, source = ref.partition("#")
+    seen, todo = {ref}, list(record["calls"])
+    for child in todo:
+        if child in seen or child not in valid:
+            continue
+        seen.add(child)
+        item = valid[child]
+        if (
+            child not in prior
+            and item.get("binding", {}).get("parent_id") == source
+            and child.partition("#")[0] == space
+            and (
+                item["node"] in ("core:" + source, source + "-core")
+                or item["node"].startswith(source + "-support-")
+            )
+        ):
+            todo.extend(item["calls"])
+        else:
+            yield child
 
 
 def _trace(goals, root, prior, retained, aliases, valid):
@@ -130,9 +247,7 @@ def _trace(goals, root, prior, retained, aliases, valid):
     todo, edges, extra = list(keys), defaultdict(list), {}
     for ref in todo:
         parent = keys[ref]
-        for child in valid[ref]["calls"]:
-            if child not in valid:
-                continue
+        for child in _claim_calls(valid, ref, prior):
             if child not in keys:
                 if prior.get(child) != valid[child]["decl"]:
                     continue
@@ -158,25 +273,142 @@ def _trace(goals, root, prior, retained, aliases, valid):
     return extra, dict(edges)
 
 
-def _reuse(folder, config, meta, view, checked):
-    from .delivery_tools import proof_calls
-    from .monitor_data import _declaration, _origin, _statement, _visible
-    from .monitor_library import _safe_name
+def _preset_calls(config, meta, roots, checked, prior, valid):
+    """Join fresh Lean calls to the immutable preset, never to library search hits."""
+    from tenon.kernel_gate import fingerprint
+    from .monitor_data import _fields
+    from .monitor_library import preset_files_match
+
+    pin, index, workspace = config["preset"], meta["imports"], meta["environment"]
+    if workspace not in roots or fingerprint([pin, index]) != config["preset_digest"]:
+        return
+    if not preset_files_match(index["files"], roots, checked):
+        return
+    public = index["public"]
+    refs = {name: workspace + "#preset-" + fingerprint([pin["id"], name])[:24] for name in public}
+    if not refs or set(refs.values()).intersection(valid):
+        return
+    for ref, item in valid.items():
+        if ref.partition("#")[0] != workspace:
+            continue
+        for name, signature in sorted((item.get("external_refs") or {}).items()):
+            if name in public and signature and signature == public[name]["header"]:
+                item["calls"].append(refs[name])
+    for name, info in public.items():
+        ref = refs[name]
+        prior[ref] = name
+        valid[ref] = dict(
+            decl=name,
+            file=info["file"],
+            node=ref.partition("#")[2],
+            binding=dict(kind=info["kind"], title=info["title"], literal_statement=info["statement"]),
+            calls=[refs[child] for child in info["calls"] if child in refs],
+            preset=_fields(pin, ("id", "name", "version")),
+        )
+
+
+def _before_verify(project, plan, roots):
+    """Use the existing transaction boundary for display only, never for acceptance."""
+    from .proof import META, ProofError, _pending
+
+    try:
+        undo = _pending(project)
+    except ProofError as exc:
+        raise RunError("项目正在更新") from exc
+    if not undo:
+        return {}
+    name = undo["workspace"]
+    if undo["fresh"] or name not in roots:
+        return None
+    state = (roots[name] / ".tenon").relative_to(project).as_posix()
+    nodes = state + "/nodes.json"
+    files = undo["files"]
+    # A verification-only transaction stages metadata and appends logs. A
+    # submission editing any Lean source must wait for its own receipt.
+    if set(files) != {plan, META, nodes, state + "/workspace.json"}:
+        return None
+    if any((project / k).read_bytes() != files[k].encode() for k in (plan, META)):
+        return None
+    return {
+        name: dict(
+            sizes=undo["sizes"],
+            nodes=files[nodes].encode(),
+            workspace=files[state + "/workspace.json"].encode(),
+        )
+    }
+
+
+def _live(folder, config, meta, view, checked, originals):
+    from .graph_evidence import _receipts, current
+    from .monitor_data import _declaration
+    from .monitor_library import _identity, _safe_name, _stamp
 
     goals = view["goals"]
     bound = {g["proof"] for g in goals.values() if g.get("proof")}
     prior = {k: v for k, v in (config.get("prior_proofs") or {}).items() if k not in bound}
-    retained = {item["goal"] for item in config.get("retained", [])}
-    if not bound or not (prior or retained):
-        return
+    if not bound:
+        return set(), {}, prior
     project = folder / "project"
-    if (project / ".proof-pending.json").exists() or (folder / "revision.pending").exists():
-        return
+    if (folder / "revision.pending").exists():
+        view["reference_scope"] = "refresh"
+        return set(), {}, prior
     if not _safe_name(meta["plan"]) or meta["plan"] != config["plan"]:
-        return
+        view["reference_scope"] = "limited"
+        return set(), {}, prior
     base = project / Path(meta["plan"]).parent
     roots = {w: base / w for w in meta["workspaces"] if _safe_name(w) and (base / w).resolve() == base / w}
-    valid = proof_calls(roots, view["id"], checked=checked)
+    # A verifier can begin writing while we scan a large ledger. Retry once
+    # at its committed boundary, never substitute a previous monitor response.
+    pending = project / ".proof-pending.json"
+
+    def boundary():
+        # Also notice a transaction which starts and rolls back during the read.
+        return _identity(project.lstat()), _stamp(pending, limit=None)
+
+    for attempt in range(2):
+        start = boundary()
+        before = _before_verify(project, meta["plan"], roots)
+        if before is None or pending.is_symlink():
+            break
+        if bool(before) != bool(start[1]) or pending.exists() != bool(before):
+            continue
+        try:
+            rows, scoped, manifests = _receipts(roots, view["id"], {} if before else checked, before)
+        except (RunError, OSError, ValueError):
+            if attempt or start == boundary():
+                raise
+            continue
+        labels = prior.copy()
+        if rows and config.get("preset_digest") and meta.get("imports"):
+            _preset_calls(config, meta, roots, manifests, labels, rows)
+        # Carried --plan declarations have no target. Their labels otherwise
+        # come from the staged nodes.json, even when the receipts are older.
+        carried = {}
+        if before:
+            for key, goal in goals.items():
+                row = rows.get(goal.get("proof"))
+                if not row or key in meta.get("targets", {}) or goal["workspace"] not in before:
+                    continue
+                ws = goal["workspace"]
+                if (goal["decl"], goal["file"]) != (row["decl"], row["file"]):
+                    carried[key] = goal | _declaration(project, base, ws, row, carried=True)
+        live, valid = current(rows, scoped, originals, meta.get("targets", {}), view=goals | carried)
+        if start == boundary() and not (folder / "revision.pending").exists():
+            goals.update(carried)
+            if before and live:
+                view["evidence_scope"] = "committed_before_verify"
+            return live, valid, labels
+    view["reference_scope"] = "refresh"
+    return set(), {}, prior
+
+
+def _reuse(folder, config, meta, view, valid, prior):
+    from .monitor_data import _declaration, _origin, _statement, _visible
+
+    goals = view["goals"]
+    project = folder / "project"
+    base = project / Path(meta["plan"]).parent
+    retained = {item["goal"] for item in config.get("retained", [])}
     extra, edges = _trace(goals, view["goal"], prior, retained, config.get("prior_goals") or {}, valid)
     if not edges:
         return
@@ -186,12 +418,14 @@ def _reuse(folder, config, meta, view, checked):
         record = valid[ref]
         node, workspace = record["binding"], ref.partition("#")[0]
         if node["kind"] not in ("theorem", "lemma", "definition"):
+            view["reference_scope"] = "limited"
             return
-        archive, title = history.get(ref, (None, None))
+        archive, title, paper, output = history.get(ref, (None, None, None, None))
         nodes[key] = dict(
             goal=goal,
             proof=ref,
-            kind=node["kind"],
+            # Lean uses "theorem" for generated auxiliary facts as well.
+            kind="lemma" if output is False and node["kind"] == "theorem" else node["kind"],
             statement=_statement(node["literal_statement"]),
             short_name=_visible((title if archive == goal else None) or node.get("title")),
             source=_origin(node.get("source")),
@@ -202,23 +436,33 @@ def _reuse(folder, config, meta, view, checked):
             version=versions.get(ref),
             **_declaration(project, base, workspace, record, carried=True),
         )
+        if paper and archive == goal:
+            nodes[key]["paper"] = paper
+        if "preset" in record:
+            nodes[key]["preset"] = record["preset"]
     return dict(nodes=nodes, edges=edges)
 
 
-def add_reuse(folder, config, meta, view, checked):
-    """Project verified reuse into a separate, read-only graph. Never extend the plan."""
-    if view["integrity"] or not (config.get("prior_proofs") or config.get("retained")):
-        return
+def add_reuse(folder, config, meta, view, checked, originals):
+    """Return current goals and project verified reuse from the same read."""
+    # A snapshot describes only calls visible at this read boundary, never a replay frame.
+    if view["integrity"]:
+        view["reference_scope"] = "limited"
+        return set()
     try:
-        overlay = _reuse(folder, config, meta, view, checked)
-    except (OSError, KeyError, TypeError, ValueError, AttributeError, RunError):
-        # A partial snapshot or stale ledger must never turn an import into a proof.
-        return
-    if overlay:
-        view["proof_dependencies"] = overlay
+        live, valid, prior = _live(folder, config, meta, view, checked, originals)
+        if valid and (prior or config.get("retained")):
+            overlay = _reuse(folder, config, meta, view, valid, prior)
+            if overlay:
+                view["proof_dependencies"] = overlay
+        view.setdefault("reference_scope", "snapshot")
+        return live
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, RunError, RecursionError):
+        view["reference_scope"] = "limited"
+        return set()
 
 
-def verdict(key, goals, targets, result, held, integrity):
+def recorded_verdict(key, goals, targets, result, held, integrity):
     """A failed proof, a negative task and a verified negation are different things."""
     g = goals[key]
     if integrity or g.get("kind") == "group" or targets.get(key, {}).get("refutes"):
@@ -242,7 +486,17 @@ def verdict(key, goals, targets, result, held, integrity):
     return "pending"
 
 
-def project(view, targets, held, *, numbered=True):
+def verdict(key, goals, targets, result, held, integrity, *, current=frozenset()):
+    """A binding records history. Only a live evidence check can promote it."""
+    status = recorded_verdict(key, goals, targets, result, held, integrity)
+    if status == "proved" and key not in current:
+        return "pending"
+    if status == "refuted" and key + "-refutation" not in current:
+        return "pending"
+    return status
+
+
+def project(view, targets, held, *, current=frozenset(), numbered=True):
     if numbered:
         number(view)
     outcomes = {
@@ -250,7 +504,11 @@ def project(view, targets, held, *, numbered=True):
     }
     goals = view["goals"]
     for k, g in goals.items():
-        g["proof_status"] = verdict(k, goals, targets, outcomes.get(k), held, view["integrity"])
+        if g.get("proof"):
+            g["proof_current"] = k in current
+        g["proof_status"] = verdict(
+            k, goals, targets, outcomes.get(k), held, view["integrity"], current=current
+        )
 
 
 def graph(view, *, node=None, dependencies=False, dependents=False, depth=None):
@@ -303,10 +561,12 @@ def graph(view, *, node=None, dependencies=False, dependents=False, depth=None):
                 kind=g["kind"],
                 statement=g["statement"],
                 proof_status=g["proof_status"],
+                **(dict(proof_current=g["proof_current"]) if "proof_current" in g else {}),
                 activity=jobs.get(k),
                 dependencies=g["children"],
                 dependents=reverse[k],
                 **(dict(reused=True, version=g["version"]) if k not in view["goals"] else {}),
+                **(dict(preset=g["preset"]) if g.get("preset") else {}),
             )
             for k, g in goals.items()
             if k in selected

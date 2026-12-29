@@ -56,6 +56,99 @@ class ManagerLifecycleTests(unittest.TestCase):
             )
         ]
 
+    def test_alternative_reopens_every_waiting_caller_once_including_on_restore(self):
+        from tenon_runtime.blocked import revisit_waits
+
+        p, db, s = self.p, self.db, self.supervisor
+        p.route(
+            "problem",
+            "both",
+            [self.child("a"), self.child("b")],
+            steps=["compose"],
+            target=self.target("problem"),
+        )
+        p.route("a", "first", [self.child("alt"), self.child("gap")], steps=["compose"])
+        p.route("b", "shared", ["alt", "gap"], steps=["compose"])
+        p.route("alt", "first", ["gap"], steps=["use gap"])
+        with s._session("manager:gap") as child:
+            child.call("task.block", task="gap", reason="not established")
+        for caller in ("a", "b"):
+            db.event("issue_handled", "manager:" + caller, goal=caller, source="gap", action="wait")
+        revisit_waits(db, p, p.load_plan())
+        self.assertFalse([i for i in management_log(db)[1] if i["goal"] in ("a", "b")])
+        with s._session("manager:alt") as manager:
+            manager.call(
+                "plan.route",
+                task="alt",
+                via="new",
+                children=[self.child("leaf")],
+                steps=["use leaf"],
+                reason="direct argument",
+            )
+        self.assertEqual({i["goal"] for i in management_log(db)[1] if i.get("reopened")}, {"a", "b"})
+        # Simulate a crash after recording the route but before notifying b.
+        with db.connect(write=True) as conn:
+            conn.execute("""DELETE FROM events WHERE kind='issue_opened'
+                AND json_extract(data,'$.reopened') AND json_extract(data,'$.goal')='b'""")
+        db.event("issue_handled", "manager:a", goal="a", source="gap", action="wait")
+        for _ in range(2):
+            revisit_waits(db, p, p.load_plan())
+        self.assertEqual([i["goal"] for i in management_log(db)[1] if i.get("reopened")], ["b"])
+        self.assertEqual(
+            len(
+                db.rows("SELECT 1 FROM events WHERE kind='issue_opened' AND json_extract(data,'$.reopened')")
+            ),
+            2,
+        )
+        self.assertEqual(p.load_plan().states["gap"], "blocked")
+        self.assertEqual(p.load_plan().items["a"]["children"], ["alt", "gap"])
+
+    def test_blocked_premise_removal_rechecks_body_without_old_verdict(self):
+        p, db, s = self.p, self.db, self.supervisor
+        p.route(
+            "problem",
+            "first",
+            [self.child("keep"), self.child("gap")],
+            steps=["compose"],
+            target=self.target("problem"),
+        )
+        assignment = dict(goal="problem", workspace="main", instruction="compose", agent="prover:problem")
+        with s._session("manager:problem") as manager:
+            (job,) = manager._assign_batch([assignment])
+        db.job(
+            job,
+            "conditional",
+            result=dict(
+                proof="exact Main.keep n", premises=["keep", "gap"], core={"fake": "old"}, condition_key="old"
+            ),
+        )
+        with s._session("manager:gap") as child:
+            child.call("task.block", task="gap", reason="not established")
+        with s._session("manager:problem") as manager:
+            manager.call(
+                "plan.route",
+                task="problem",
+                via="new",
+                children=["keep"],
+                steps=["keep"],
+                reason="use remaining input",
+            )
+            (retry,) = manager._assign_batch([assignment])
+        with patch.object(s.agents, "turn", side_effect=AssertionError("unnecessary request")):
+            s._propose(retry)
+        (delivered,) = db.pending()
+        self.assertEqual(delivered["state"], "delivered")
+        self.assertEqual(delivered["result"]["premises"], ["keep"])
+        self.assertEqual(delivered["result"]["proof"], "exact Main.keep n")
+        self.assertNotIn("core", delivered["result"])
+        self.assertNotIn("condition_key", delivered["result"])
+        self.assertFalse(db.conditions())
+        self.assertNotIn("proof", p.load_plan().items["problem"])
+        with patch.object(p, "check_conditional", return_value={}) as check:
+            s._conditional(delivered, ["keep"])
+        check.assert_called_once()
+        self.assertNotEqual(db.conditions()[0]["result"]["condition_key"], "old")
+
     def test_priority_only_filters_new_admissions_and_survives_restart(self):
         p, db, s = self.p, self.db, self.supervisor
         p.route(
@@ -155,7 +248,11 @@ class ManagerLifecycleTests(unittest.TestCase):
             operation="replan",
             goal="problem",
         )
+        # A failure before scheduler startup does not count as processing the brief.
+        db.event("resume_failed", operation="replan", detail="连接未就绪")
         s._planning_requests({})
+        (receipt,) = [e["data"] for e in db.events() if e["kind"] == "brief_status"]
+        self.assertEqual((receipt["operation"], receipt["status"]), ("replan", "applied"))
         self.assertEqual(self.layer(), ["a"])
         self.assertEqual(p.load_plan().items["b"]["blocked"], "manual")
         self.assertEqual([i["goal"] for i in management_log(db)[1]], ["a"])
@@ -163,6 +260,14 @@ class ManagerLifecycleTests(unittest.TestCase):
         s.project = p
         s._planning_requests({})
         self.assertEqual(len(db.rows("SELECT id FROM events WHERE kind='branch_reopened'")), 1)
+        db.event(
+            "brief", "user", actor="local", pilot="held", approved_by="local", operation="replan", goal="b"
+        )
+        s._planning_requests({})
+        skipped = db.events()[-1]["data"]
+        self.assertEqual(skipped["status"], "skipped")
+        self.assertIn("仍受阻：b", skipped["detail"])
+        self.assertEqual(p.load_plan().items["b"]["blocked"], "manual")
 
     def test_operator_reopens_only_the_requested_branch(self):
         from tenon_runtime.runtime import _check_plan_task
@@ -215,6 +320,29 @@ class ManagerLifecycleTests(unittest.TestCase):
         )
         s._open()
         self.assertFalse(s.project.reopened_scopes)
+
+    def test_broken_joint_child_returns_to_caller_without_changing_frozen_header(self):
+        p, db, s = self.p, self.db, self.supervisor
+        child = self.child("a")
+        child["target"]["header"] = "import Init\ntheorem Main.a : MissingType True := by"
+        p.route(
+            "problem", "compose", [child, self.child("b")], steps=["use both"], target=self.target("problem")
+        )
+        db.event("route", "manager:problem", goal="problem", declared=["a", "b"])
+        with s._session("manager:a") as manager:
+            manager._queue = s.queue
+            (job,) = manager._assign_batch(
+                [dict(goal="a", workspace="main", instruction="prove", agent="prover:a")]
+            )
+            db.job(job, "rejected", "handoff", dict(outcome="handoff", base=p.base("a")))
+            db.event("issue_opened", goal="a", source="a", detail="handoff")
+            ctx = manager.call("task.context", task="a")
+            s._plan(manager, {}, [{"id": "a"}], None)
+            self.assertIn("blocked", p.load_plan().items["a"])
+            self.assertFalse(s._return_child_interface(manager, "a", ctx, {}))
+            self.assertIn("MissingType", p.targets["a"]["header"])
+            self.assertNotIn("blocked", p.load_plan().items["b"])
+            self.assertEqual([(i["goal"], i["source"]) for i in management_log(db)[1]], [("problem", "a")])
 
     def diagnosed_root(self, manager, *, malformed=True):
         s = self.supervisor
@@ -297,10 +425,10 @@ class ManagerLifecycleTests(unittest.TestCase):
             self.diagnosed_root(manager)
             check = manager._lean.check
 
-            def probe(*args):
+            def probe(*args, **kwargs):
                 self.assertEqual(s.queue.active, 0)
                 self.assertEqual(s.queue.lean_snapshot()["active"], 1)
-                return check(*args)
+                return check(*args, **kwargs)
 
             with patch.object(manager._lean, "check", side_effect=probe):
                 self.assertTrue(s._retry_header(manager, "problem"))
@@ -462,6 +590,7 @@ class ManagerLifecycleTests(unittest.TestCase):
         with self.supervisor._session("manager:child") as child:
             with self.assertRaises(RunError):
                 child.call("plan.route", task="problem", via="foreign", children=[], steps=[])
+            db.event("issue_opened", goal="child", source="child", category="definition", detail="bad source")
             child.call("task.block", task="child", reason="interface gap")
         self.assertEqual(self.layer(), ["problem"])
         saved = Supervisor(Journal(db.path))
@@ -471,6 +600,7 @@ class ManagerLifecycleTests(unittest.TestCase):
         with saved._session("manager:problem") as manager:
             info = manager.call("task.context", task="problem")["manager"]
             self.assertEqual(info["issues"][0]["detail"], "interface gap")
+            self.assertEqual(info["issues"][0]["category"], "definition")
             manager.call(
                 "plan.route",
                 task="problem",
@@ -710,7 +840,43 @@ class ManagerLifecycleTests(unittest.TestCase):
         )
         self.assertEqual(management_log(db)[0]["problem"]["status"], "revising")
 
-    def test_flash_audit_failure_returns_the_route_without_removing_the_dependency(self):
+    def test_named_prior_dependencies_survive_context_limit_without_authorizing_aliases(self):
+        p, db = self.p, self.db
+        p.route("problem", "use child", [self.child("child")], target=self.target("problem"), steps=["apply"])
+        prior = {"main#old": "Main.old", "main#hidden": "Main.hidden", "elsewhere#alt": "Alt.x"}
+        prior.update({f"main#n{i}": f"Main.n{i}" for i in range(75)})
+        sources = [
+            dict(proof="main#hidden", decl="Main.hidden", goal="hidden", mode="exclude"),
+            dict(proof="main#keep", decl="Main.keep", goal="keep", mode="prefer"),
+        ]
+        info = db.info()
+        info["config"].update(prior_proofs=prior, revision_contract=dict(sources=sources))
+        with (
+            self.supervisor._session("manager:child") as manager,
+            patch.object(db, "info", return_value=info),
+            patch.object(p, "_historical_modules", return_value={"Main.old": {"ref": "main#old"}}) as lookup,
+        ):
+            context = manager_context(db, p, "child", reusable=True)
+            lookup.assert_not_called()
+            self.assertNotIn("reuse_hint", context)
+            db.event("issue_opened", goal="child", source="child", detail="Main.old Main.hidden Alt.x")
+            context = manager_context(db, p, "child", reusable=True)
+            lookup.assert_called_once_with("main", {"Main.old"}, hints=True)
+            self.assertEqual(len(context["prior_proofs"]), 60)
+            self.assertNotIn("main#hidden", context["prior_proofs"])
+            self.assertEqual(context["prior_proofs"]["main#old"], "Main.old")
+            self.assertEqual(context["prior_proofs"]["main#keep"], "Main.keep")
+            self.assertIn("leanblock.use", context["reuse_hint"])
+            for alias in ("Main.old", "old"):
+                with self.assertRaisesRegex(RunError, "main#old"):
+                    manager._authorize(p, "plan.route", "child", None, dict(children=[alias]))
+            with self.assertRaisesRegex(RunError, "未登记"):
+                manager._authorize(p, "plan.route", "child", None, dict(children=["Main.hidden"]))
+            # A suggestion alone cannot authorize an absent ledger entry.
+            with self.assertRaisesRegex(RunError, "未登记"):
+                manager._authorize(p, "plan.route", "child", None, dict(children=["main#old"]))
+
+    def test_kernel_audit_failure_returns_the_route_without_removing_the_dependency(self):
         from tenon.kernel_gate import DISCARDED_REFERENCE
 
         p, db = self.p, self.db
@@ -720,7 +886,7 @@ class ManagerLifecycleTests(unittest.TestCase):
             [dict(agent="prover:problem", goal="problem", workspace="main", instruction="use child")]
         )
         reason = f"tenon verify failed (1)\nproblem {DISCARDED_REFERENCE}Main.child"
-        with patch("tenon_runtime.flash.selected", return_value=True):
+        with patch("tenon_runtime.flash.selected", return_value=False):
             self.supervisor._reject(dict(job, result={"proof": "rfl"}), reason)
         self.assertEqual(db.pending(), [])
         self.assertEqual(p.plan.read_bytes(), before)
@@ -782,7 +948,7 @@ class ManagerLifecycleTests(unittest.TestCase):
             db.start()
             db.state("running")
             supervisor.run()
-        self.assertEqual(db.info()["state"], "paused" if reason == "drain" else "blocked")
+        self.assertEqual(db.info()["state"], "paused")
         self.assertEqual(len(admitted), 2)
         self.assertCountEqual([job["goal"] for job in db.pending()], admitted)
         self.assertEqual(len(db.rows("SELECT * FROM events WHERE kind='model_request'")), 2)

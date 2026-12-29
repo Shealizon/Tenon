@@ -77,7 +77,7 @@ class RouteWait(dict):
             return False
         with s.queue.commit():
             s.control.checkpoint(boundary=True)
-            if s.db.has_messages():
+            if s.db.has_messages(s.control):
                 return False
             pending = s.db.pending()
             for goal, entry in list(self.items()):

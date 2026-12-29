@@ -131,12 +131,28 @@ class OwnerTests(unittest.TestCase):
             for _ in range(3):
                 db.start()
                 Supervisor(db).run()
-                self.assertEqual(db.info()["state"], "blocked", db.info()["detail"])
+                self.assertEqual(db.info()["state"], "paused", db.info()["detail"])
             deliver.assert_called_once()
         self.assertEqual(len(db.rows("SELECT id FROM events WHERE kind='partial_verified'")), 1)
         self.assertEqual(len(db.rows("SELECT id FROM events WHERE kind='partial_unchanged'")), 2)
         self.assertFalse(db.rows("SELECT id FROM events WHERE kind='verified'"))
         self.assertFalse(delivery(db)["accepted"])
+
+    def test_no_corrupt_formula_or_stale_delivery_note(self):
+        from tenon_runtime.scope import missing_explanations
+
+        db = self.create()
+        with self.assertRaisesRegex(RunError, "损坏字符"):
+            self.assign([dict(self.item(), statement="公式 $\x1b[?]$")])
+        self.assertIsNone(mandate(db))
+        materialize(db, self.p, self.assign([self.item()]))
+        result = delivery(db)
+        db.event("delivery_note", text="old", counts=result["counts"], fingerprint=result["fingerprint"])
+        self.assertEqual(delivery(db)["note"], "old")
+        db.event("start")
+        self.assertIsNone(delivery(db)["note"])
+        self.assertEqual(missing_explanations("请解释 n < a 时的情形", "范围完整"), ["n<a"])
+        self.assertEqual(missing_explanations("请解释 n < a 时的情形", "当 n<a 时自然数差为零"), [])
 
     def test_scope_guards_and_source_coverage(self):
         doc = self.home / "mini.tex"

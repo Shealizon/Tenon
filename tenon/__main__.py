@@ -488,17 +488,43 @@ def _caller_groups(store, checks, nodes, generated_ids=(), pinned=None, progress
         yield group, "\n".join(chunks), _Replay(locations, {k: eligible[k] for k in group})
 
 
+def _matches_caller_output(text, prior):
+    return text[:1000] == prior.summary and caller_output(text) == prior.output
+
+
+def _reordered_tactic_warnings(text, prior):
+    """Lean can report two linters on the same tactic in either order."""
+    blocks = re.split(r"(?m)\n(?=^<stdin>:)", text)
+    for i, (a, b) in enumerate(zip(blocks, blocks[1:])):
+        if a.partition(": warning:")[0] != b.partition(": warning:")[0]:
+            continue
+        linters = {s.rsplit("linter.", 1)[-1] for s in (a, b)}
+        if linters != {"unreachableTactic false`", "unusedTactic false`"}:
+            continue
+        # Try only one adjacent swap. Even beyond the visible summary, every
+        # byte must still match the original isolated check's fingerprint.
+        blocks[i], blocks[i + 1] = b, a
+        candidate = "\n".join(blocks)
+        return candidate if _matches_caller_output(candidate, prior) else None
+
+
 def _replay_output(proc, evidence):
-    if proc.returncode or not evidence:
-        return
+    """Return matched evidence or a bounded reason. Never publish Lean output in progress."""
+    if proc.returncode:
+        return None, "heartbeat" if heartbeat_timeout(proc.stdout) else "lean"
+    if not evidence:
+        return None, "evidence"
     parts = _caller_warnings(proc.stdout, evidence.locations)
     if parts is None:
-        return
+        return None, "unmapped"
     for k, prior in evidence.expected.items():
         text = parts.get(k, "")
-        if text[:1000] != prior.summary or caller_output(text) != prior.output:
-            return
-    return parts
+        if not _matches_caller_output(text, prior):
+            restored = _reordered_tactic_warnings(text, prior)
+            if restored is None:
+                return None, "changed"
+            parts[k] = restored
+    return parts, None
 
 
 def verify_callers(store, args, external):
@@ -577,11 +603,11 @@ def verify_callers(store, args, external):
             run = execute(command, source)
             if progress.path and evidence:
                 progress.batch_path(keys).unlink(missing_ok=True)
-            parts = _replay_output(run[0], evidence)
+            parts, reason = _replay_output(run[0], evidence)
             if parts is None:
                 stop_batches.set()  # Queued batches fall straight back to isolation.
                 if evidence:
-                    progress.update(fallback=len(evidence.expected))
+                    progress.update(fallback=len(evidence.expected), fallback_reason=reason)
             else:
                 progress.update(done=len(evidence.expected))
             return run, parts
@@ -759,6 +785,7 @@ def main(argv=None):
     )
     gate.add_argument("--brief", action="store_true", help="汇总通过数量和公理，保留未通过项与变动提示")
     gate.add_argument("--plan", type=Path, help="同时核对计划中的跨工程 Lean 引用")
+    gate.add_argument("--import-index", type=Path, help=argparse.SUPPRESS)
     gate.add_argument(
         "--downstream", action="store_true", help="从标准输入读取节点 ID 到下游 Lean 用例的 JSON 映射"
     )
@@ -899,6 +926,13 @@ def main(argv=None):
             return proc.returncode
         else:
             external = plan.Plan.load(args.plan).external_names(store.root) if args.plan else ()
+            if args.import_index:
+                imported = json.loads(args.import_index.read_text(encoding="utf-8"))["imports"]["public"]
+                external = dict.fromkeys(external)
+                for name, info in imported.items():
+                    if name in external:
+                        raise ValueError(f"跨工程声明 {name} 与预设重名")
+                    external[name] = ".".join(Path(info["file"]).with_suffix("").parts)
             status, last, failed = verify_callers(store, args, external)
             rows = store.records("verifications", -len(status))
             if args.brief:
@@ -913,9 +947,14 @@ def main(argv=None):
                 for line in last["diff_summary"].split("。"):
                     if line.startswith(("补录直接引用 ", "声明头变化", "未核验")):
                         print(line)
-            if last["friction"]:
-                print(last["friction"], file=sys.stderr)
             audit_failed = any(v != "fully_verified" for v in status.values())
+            friction = last["friction"]
+            if args.brief and friction and (audit_failed or failed):
+                # Comparisons remain in the operation log. Do not bury a failed
+                # declaration or a caller's diagnostic under unrelated notices.
+                friction = friction.partition("请复核依赖差异 ")[0].removesuffix("。")
+            if friction:
+                print(friction, file=sys.stderr)
             if failed and not audit_failed and all(node in status for node in failed):
                 # Keep the CLI failure exit code. A bad caller alone does not
                 # invalidate a kernel-checked proof body.

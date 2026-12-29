@@ -1,6 +1,9 @@
 """Project bibliography. Keep original bytes immutable and index text outside proof inputs."""
 
+from bisect import bisect_right
+from collections import Counter
 from contextlib import closing, contextmanager
+from functools import partial
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -8,9 +11,9 @@ import re
 import sqlite3
 from uuid import uuid4
 
-from tenon.portable import owned, write_private
+from tenon.portable import owned, private, write_private
 from . import documents, papers, reference_index, reference_import
-from .source import source_lookup
+from .source import formula_tokens, location_query, pdf_pattern, source_hits, source_lookup, tex_identifier
 from .state import RunError, check_database, encode, now
 
 
@@ -22,6 +25,8 @@ def receipt(home, file, paper=None):
     """An opaque local upload receipt binds the original to its exact text."""
     key = uuid4().hex
     meta = {k: file[k] for k in ("id", "format", "pages", "arxiv") if file.get(k)}
+    if "pdf_meta" in file:
+        meta["pdf_meta"] = file["pdf_meta"]
     if paper:
         meta.update({k: paper[k] for k in ("title", "authors", "arxiv", "url", "summary") if paper.get(k)})
     meta["digest"] = _hash(file["content"])
@@ -33,6 +38,8 @@ def parse_upload(home, raw, *, partial=False):
     out = documents.parse_pdf(raw, allow_empty=partial)
     item = papers._save(home, raw, "paper.pdf.txt", out["content"], "", format="pdf")
     out["origin"] = receipt(home, {**item, **out})
+    out["rawDigest"] = item["id"]
+    out.pop("pdf_meta", None)
     return out
 
 
@@ -68,6 +75,11 @@ def tex_companion(home, data):
     return dict(tex, origin=token)
 
 
+_CITES = """CREATE TABLE IF NOT EXISTS cites (
+    doc TEXT, digest TEXT, line INTEGER, goal TEXT, actor TEXT, end INTEGER,
+    PRIMARY KEY(doc,digest,line,goal,end))"""
+
+
 @contextmanager
 def _store(folder):
     path = folder / "references.sqlite3"
@@ -85,10 +97,7 @@ def _store(folder):
         )
         db.execute("CREATE INDEX IF NOT EXISTS notes_for_doc ON notes(doc)")
         db.execute("CREATE INDEX IF NOT EXISTS files_by_hash ON files(raw,digest)")
-        db.execute(
-            "CREATE TABLE IF NOT EXISTS cites (doc TEXT, digest TEXT, line INTEGER, goal TEXT, actor TEXT, "
-            "PRIMARY KEY(doc,digest,line,goal))"
-        )
+        db.execute(_CITES)
         db.execute("CREATE TABLE IF NOT EXISTS indexed (version TEXT PRIMARY KEY)")
         db.execute("""CREATE TABLE IF NOT EXISTS analysis (
                      digest TEXT, fmt TEXT, version TEXT, summary TEXT, body TEXT,
@@ -104,6 +113,71 @@ def _store(folder):
         yield db
 
 
+def check_copy(path):
+    """Check the fresh backup without opening _store, which creates missing tables."""
+    error = "项目资料库校验未通过，无法创建副本"
+    if not check_database(path, error, create=False) or not private(path):
+        raise RunError(error)
+    # Positional inserts require column order. Older shelves may have point
+    # citations only and lack derived indexes or the batch queue.
+    schema = {
+        "docs": ("id data created", "id"),
+        "files": ("doc digest raw name fmt pages content", "doc digest raw"),
+        "notes": ("doc field value actor stamp", ""),
+        "cites": ("doc digest line goal actor end", "doc digest line goal end"),
+        "indexed": ("version", "version"),
+        "analysis": ("digest fmt version summary body", "digest fmt"),
+        "links": ("doc digest line data", "doc digest line"),
+        "batches": ("job pos op doc digest payload created state result error pid", "job pos"),
+        "batch_launch": ("job token pid", "job"),
+        "saved_notes": ("edition field value actor stamp", ""),
+    }
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                raise RunError(error)
+            tables = set()
+            for name, kind, page in db.execute("SELECT name,type,rootpage FROM sqlite_master"):
+                if kind in ("trigger", "view") or (kind == "table" and not page):
+                    raise RunError(error)
+                if kind == "table":
+                    tables.add(name)
+            if not {"docs", "files", "notes", "cites"} <= tables:
+                raise RunError(error)
+            for table, (fields, key) in schema.items():
+                if table not in tables:
+                    continue
+                info = db.execute(f"PRAGMA table_xinfo({table})").fetchall()
+                columns = [item[1] for item in info]
+                primary = [item[1] for item in sorted(info, key=lambda c: c[5]) if item[5]]
+                if table == "cites" and "end" not in columns:
+                    fields, key = fields.removesuffix(" end"), key.removesuffix(" end")
+                if columns != fields.split() or primary != key.split() or any(item[6] for item in info):
+                    raise RunError(error)
+                # quick_check does not decode text or verify the content digest.
+                for row in db.execute(f"SELECT rowid, * FROM {table} NOT INDEXED"):
+                    if table == "docs":
+                        doc = json.loads(row[2])
+                        if not all(isinstance(doc.get(k), str) for k in ("title", "kind")):
+                            raise RunError(error)
+                    if table == "files" and _hash(row[-1]) != row[2]:
+                        raise RunError(error)
+                    if table == "links" and not isinstance(json.loads(row[-1]), dict):
+                        raise RunError(error)
+                    if table == "analysis" and row[3] == _PARSER:
+                        if any(not isinstance(json.loads(field or "{}"), dict) for field in row[-2:]):
+                            raise RunError(error)
+            # Match the annotation values actually decoded by _card.
+            for (value,) in db.execute(
+                "SELECT value FROM notes WHERE field NOT IN ('text','index') AND doc IN (SELECT id FROM docs)"
+            ):
+                json.loads(value)
+    except (sqlite3.Error, TypeError, ValueError, AttributeError, RecursionError):
+        raise RunError(error) from None
+
+
 def _plain(value, limit=320):
     if not isinstance(value, str) or len(value) > limit or "\0" in value:
         raise RunError("资料字段过长或格式无效")
@@ -112,6 +186,9 @@ def _plain(value, limit=320):
 
 # Keep proof inputs immutable. Only derived indexes change on parser upgrades.
 _PARSER = ".".join(map(str, reference_index.VERSIONS.values()))
+# Shelf listings can retain cached counts across math-index upgrades. A detail
+# request still requires the current parser before exposing any line ranges.
+_SUMMARY = "{meta}.%.{bibliography}".format(**reference_index.VERSIONS)
 
 
 def _metadata(text, name, info):
@@ -165,6 +242,7 @@ def _analyse(db, key, digest, fmt, text, *, retry=False, public=None):
     ).fetchone()
     if old and old[0] == _PARSER and not (retry and json.loads(old[1]).get("error")):
         return
+    prev = {}
     try:
         if public:
             body = _public_index(public, digest, fmt, text)
@@ -182,11 +260,13 @@ def _analyse(db, key, digest, fmt, text, *, retry=False, public=None):
         summary = dict(
             math=len(body["math"]), refs=len(body["bibliography"]), truncated=body.get("truncated", False)
         )
+        if external := body.get("external"):
+            summary["missing"] = len(external["keys"])
     except (ValueError, OverflowError, IndexError, KeyError, RecursionError, RunError, re.error):
         # One malformed document must not make the rest of the shelf unavailable.
         body = dict(sections=[], refs=[], math=[], bibliography=[])
         meta, summary = {}, dict(math=0, refs=0, error=True)
-    if old:
+    if old and prev.get("bibliography") != body["bibliography"]:
         db.execute("DELETE FROM links WHERE digest=?", (digest,))
     db.execute(
         "INSERT OR REPLACE INTO analysis VALUES (?,?,?,?,?)",
@@ -202,15 +282,20 @@ def _upgrade(db, key=None, *, retry=False):
         data = json.loads(db.execute("SELECT data FROM docs WHERE id=?", (key,)).fetchone()[0])
         if data.pop("deferred", False):
             db.execute("UPDATE docs SET data=? WHERE id=?", (encode(data), key))
-    sql = """SELECT f.doc,f.digest,f.fmt,f.content FROM files f
+    sql = """SELECT f.doc,f.digest,f.fmt,f.content,a.version FROM files f
              LEFT JOIN analysis a ON f.digest=a.digest AND f.fmt=a.fmt
              WHERE (? IS NULL OR f.doc=?) AND (a.version IS NULL OR a.version!=? OR ?)"""
     for r in db.execute(sql, (key, key, _PARSER, retry)):
-        if not retry and json.loads(
-            db.execute("SELECT data FROM docs WHERE id=?", (r[0],)).fetchone()[0]
-        ).get("deferred"):
+        # Keep deferred originals untouched, but upgrade supplements already indexed.
+        if (
+            not retry
+            and r[4] is None
+            and json.loads(db.execute("SELECT data FROM docs WHERE id=?", (r[0],)).fetchone()[0]).get(
+                "deferred"
+            )
+        ):
             continue
-        _analyse(db, *r, retry=retry)
+        _analyse(db, *r[:4], retry=retry)
 
 
 def seed(journal):
@@ -272,17 +357,269 @@ def _import_target(index, docs, item):
     return key
 
 
-def _link(doc, items, index):
+def _manual_lines(text):
+    # Each confirmed match is keyed by its exact trimmed line.
+    return "\n".join(dict.fromkeys(line.strip() for line in text.splitlines() if line.strip()))
+
+
+def _bib_entries(name, sources, external):
+    """A key filter can narrow, never extend, the TeX citations."""
+    allowed = set()
+    for source in sources:
+        keys = source.get("keys", [])
+        if (
+            not isinstance(keys, list)
+            or len(keys) > 200
+            or any(not isinstance(k, str) or len(k) > 200 for k in keys)
+        ):
+            raise RunError("请核对书目引用键")
+        allowed.update(keys if "keys" in source else external["keys"])
+    entries, seen = {}, set()
+    for item in reference_import.identify(sources[0].get("text")):
+        cite = item.get("key")
+        if cite not in external["keys"] or cite not in allowed:
+            continue
+        if cite in seen:
+            raise RunError(f"引用键重复，请核对 {cite}")
+        seen.add(cite)
+        labels = [", ".join(item["authors"]), item["title"], item["year"], item["doi"] or item["arxiv"]]
+        if not any(labels):
+            continue
+        entries[cite] = dict(
+            item,
+            text=f"[{cite}] " + ". ".join(filter(None, labels)),
+            line=external["keys"][cite],
+            actor="user",
+            bibfile=name,
+        )
+    if not entries:
+        raise RunError("未找到与本文引用键匹配的条目")
+    return entries
+
+
+def _review_text(entry, other=None):
+    # The citation label omits URLs and sometimes arXiv ids. Surface a changed
+    # locator in the comparison without changing what the match key addresses.
+    if not entry:
+        return ""
+    text = entry["text"]
+    for field in ("arxiv", "url"):
+        value = entry.get(field)
+        if value and value != (other or {}).get(field) and value not in text:
+            text += " · " + value
+    return text
+
+
+def _review_bibfile(db, doc, digest, name, source, *, preview):
+    block = doc["index"][digest]
+    external = block["external"]
+    entries = _bib_entries(name, [source], external)
+    prior = {e.get("key"): e for e in block["bibliography"]}
+    counts = Counter(e.get("key") for e in block["bibliography"])
+    bindings = {id(e): doc.get("_matches", {}).get(k) for e, k in _citation_keys(doc)}
+    # Bind the revision to the file and current records, independent of which keys are selected.
+    state = [(e, bindings.get(id(e))) for e in block["bibliography"] if e.get("key") in external["keys"]]
+    changes, keys, added, updates = [], [], [], []
+    restore = set(source.get("restore_keys", []))
+    for cite in external["keys"]:
+        if cite not in entries:
+            continue
+        old, new = prior.get(cite), entries[cite]
+        target = bindings.get(id(old))
+        reason = ""
+        if old:
+            if counts[cite] != 1 or id(old) not in bindings:
+                reason = "ambiguous"
+            elif old.get("bibfile") != name:
+                reason = "source"
+            elif old.get("edited"):
+                reason = "manual"
+        if old != new:
+            changes.append(
+                dict(
+                    key=cite,
+                    before=_review_text(old, new),
+                    after=_review_text(new, old),
+                    linked=bool(target),
+                    edited=bool(reason),
+                    reason=reason,
+                    restorable=reason == "manual",
+                )
+            )
+        if reason == "manual" and cite in restore:
+            restore.remove(cite)
+        elif reason:
+            continue
+        keys.append(cite)
+        if not old:
+            added.append(new)
+        elif old != new:
+            updates.append((digest, old, new))
+    revision = _hash(encode([doc["id"], digest, name, _hash(source["text"]), state]))
+    result = dict(id=doc["id"], keys=keys, added=len(added), updated=len(updates))
+    if preview:
+        return dict(result, revision=revision, changes=changes)
+    if source["revision"] != revision or restore:
+        raise RunError("参考文献已更新，请重新核对")
+    if not keys:
+        raise RunError("没有可关联的书目条目")
+    if added:
+        value = encode(dict(digest=digest, bibliography=added))
+        db.execute("INSERT INTO notes VALUES (?,?,?,?,?)", (doc["id"], "extraction", value, "user", now()))
+    _save_review(db, doc, updates)
+    return result
+
+
+def _bibfiles(db, key, digest, sources, *, manual=False, preview=False):
+    """Bind cited entries only to this original. Never store user data in the shared parser cache."""
+    doc = _card(db, key, detail=True)
+    block = doc["index"].get(digest, {})
+    external = block.get("external")
+    if not external and not manual:
+        return []
+    originals = [f for f in doc["files"] if f["digest"] == digest]
+    if not external or len(originals) != 1 or (not manual and originals[0]["fmt"] != "tex"):
+        raise RunError("请选择有外置书目的 TeX 原件")
+    if not isinstance(sources, list) or len(sources) > 64:
+        raise RunError("每份 TeX 最多附带 64 份书目")
+    declared = Counter(Path(f).name for f in external["files"])
+    groups, size = {}, 0
+    for source in sources:
+        if not isinstance(source, dict) or not isinstance(source.get("text"), str):
+            raise RunError("书目需要文件名和文本内容")
+        try:
+            size += len(source["text"].encode())
+        except UnicodeError as exc:
+            raise RunError("请提供 UTF-8 编码的书目") from exc
+        if size > 8 << 20:
+            raise RunError("每份 TeX 附带的书目合计不能超过 8 MiB")
+        name = _plain(source.get("name"), 255)
+        if name in declared or manual:
+            groups.setdefault(name, []).append(source)
+
+    # Resolve collisions before writing, so upload order cannot choose between conflicting records.
+    results, candidates = {}, {}
+    for name, group in groups.items():
+        result = results[name] = dict(name=name, digest=digest, added=0, keys=[])
+        if declared[name] != 1:
+            result["error"] = "请选择与 TeX 声明对应的唯一 .bib 文件"
+        elif any(source["text"] != group[0]["text"] for source in group):
+            result.update(error="同名书目内容不同，请选择要关联的文件", conflict=True)
+        else:
+            try:
+                if manual and (preview or "revision" in group[0]):
+                    return [_review_bibfile(db, doc, digest, name, group[0], preview=preview)]
+                candidates[name] = _bib_entries(name, group, external)
+            except RunError as exc:
+                result["error"] = str(exc)
+            except (ValueError, OverflowError, RecursionError, re.error):
+                result["error"] = "书目解析失败，请核对内容"
+
+    counts = Counter(cite for entries in candidates.values() for cite in entries)
+    prior = {e.get("key"): e for e in block["bibliography"]}
+    extra = {}
+    for name, entries in candidates.items():
+        for cite, entry in entries.items():
+            if cite in prior and prior[cite] != entry:
+                results[name].update(error=f"引用键 {cite} 已有不同内容，请核对书目", conflict=True)
+                break
+            if cite not in prior and counts[cite] > 1:
+                results[name]["error"] = f"引用键重复，请核对 {cite}"
+                break
+        else:
+            new = entries.keys() - prior.keys()
+            extra.update((k, entries[k]) for k in new)
+            results[name].update(keys=[k for k in external["keys"] if k in entries], added=len(new))
+    if extra:
+        value = dict(digest=digest, bibliography=[extra[k] for k in external["keys"] if k in extra])
+        db.execute("INSERT INTO notes VALUES (?,?,?,?,?)", (key, "extraction", encode(value), "user", now()))
+    for result in results.values():
+        if result.get("conflict"):
+            result["cited_keys"] = list(external["keys"])
+    return list(results.values())
+
+
+def _bibfile(db, key, data):
+    # Restoring a corrected citation requires a reviewed, explicit subset.
+    if "restore_keys" in data:
+        restore = data["restore_keys"]
+        if (
+            data["action"] != "bibfile"
+            or "revision" not in data
+            or "keys" not in data
+            or not isinstance(restore, list)
+            or len(restore) > 200
+            or any(not isinstance(k, str) for k in restore)
+        ):
+            raise RunError("参考文献已更新，请重新核对")
+    (result,) = _bibfiles(
+        db, key, _plain(data.get("digest"), 64), [data], manual=True, preview=data["action"] == "bibpreview"
+    )
+    if "error" in result:
+        raise RunError(result["error"])
+    if "id" in result:
+        return result
+    return dict(id=key, added=result["added"], keys=result["keys"])
+
+
+def _citation_key(digest, raw, entry):
+    return "ref:" + _hash(encode([digest, raw, entry.get("key"), entry["text"]]))
+
+
+def _citation_keys(doc):
+    """Bind extracted citations to an exact original and entry, never to a row number."""
+    files = {}
+    for f in doc["files"]:
+        files.setdefault(f["digest"], []).append(f.get("raw"))
+    for digest, block in doc["index"].items():
+        if len(files.get(digest, [])) != 1:
+            continue
+        entries = block["bibliography"]
+        keys = [_citation_key(digest, files[digest][0], entry) for entry in entries]
+        counts = Counter(keys)
+        for entry, key in zip(entries, keys):
+            if counts[key] == 1:
+                yield entry, key
+
+
+def _manual_links(doc, items, index):
+    # Manual references belong to this document, independently of its files.
+    # Never send them to background resolvers or follow links into another project.
+    chosen = doc.get("_matches", {})
+    if doc.get("bibliography"):
+        entries = doc["manualReferences"] = []
+        for line in doc["bibliography"].splitlines():
+            if not (text := line.strip()):
+                continue
+            entry = reference_index.citation("", 0, text)
+            if not entry["title"]:
+                entry["title"] = text[:350]
+            other = chosen.get(_hash(text))
+            if other and other in items and other != doc["id"]:
+                entry.update(doc=other, metadataOnly=not items[other]["parsed"])
+            elif (candidate := _match(index, entry)) and candidate != doc["id"]:
+                entry["candidate"] = candidate
+            entries.append(entry)
+
+
+def _link(doc, items, index, *, detail=False):
+    chosen = doc.pop("_matches", {})
+    if detail or chosen:
+        for entry, key in _citation_keys(doc):
+            entry["match_key"] = key
     for block in doc["index"].values():
         for entry in block["bibliography"]:
-            other = _match(index, entry)
-            if other and other != doc["id"]:
+            # Explicit unlinks also suppress unique automatic matches.
+            key = entry.get("match_key")
+            other = chosen[key] if key in chosen else _match(index, entry)
+            if other and other in items and other != doc["id"]:
                 entry["doc"] = other
                 if not items[other]["parsed"]:
                     entry["metadataOnly"] = True
-                for k in ("arxiv", "doi", "url"):
-                    if not entry.get(k) and items[other].get(k):
-                        entry[k] = items[other][k]
+                if key not in chosen:
+                    for k in ("arxiv", "doi", "url"):
+                        if not entry.get(k) and items[other].get(k):
+                            entry[k] = items[other][k]
             if not entry.get("url"):
                 entry["url"] = (
                     "https://arxiv.org/abs/" + entry["arxiv"]
@@ -296,7 +633,7 @@ def _link(doc, items, index):
     doc["linkedCount"] = next((b["linkedCount"] for b in doc["index"].values() if b["bibliography"]), 0)
 
 
-def _add(db, home, file, source, *, info=None, fields=None, key=None, auto=True, public=False):
+def _add(db, home, file, source, *, info=None, fields=None, key=None, auto=True, public=False, outcome=None):
     name, text = _plain(file["name"], 255), file["content"]
     if not isinstance(text, str) or len(text.encode()) > documents._TEXT_LIMIT or "\0" in text:
         raise RunError("请上传不超过 10 MiB 的文本")
@@ -308,6 +645,10 @@ def _add(db, home, file, source, *, info=None, fields=None, key=None, auto=True,
         raise RunError("资料不能为空")
     fmt = info.get("format") or name.rsplit(".", 1)[-1].lower()
     meta = _metadata(text, name, info)
+    if fmt == "pdf" and "pdf_meta" in info:
+        # Distinct originals may have exactly the same transcript, including scans.
+        # Never put PDF Info in the text-digest analysis or public index cache.
+        meta["pdf_meta"] = info["pdf_meta"]
     number = meta["arxiv"]
     # Only a server-verified edition may merge separate files by arXiv ID.
     identity = "arxiv:" + number if number and info.get("url") else raw
@@ -327,11 +668,13 @@ def _add(db, home, file, source, *, info=None, fields=None, key=None, auto=True,
     meta.update(source=source)
     if not auto:
         meta["deferred"] = True
-    db.execute("INSERT OR IGNORE INTO docs VALUES (?,?,?)", (key, encode(meta), now()))
-    db.execute(
+    created = db.execute("INSERT OR IGNORE INTO docs VALUES (?,?,?)", (key, encode(meta), now()))
+    attached = db.execute(
         "INSERT OR IGNORE INTO files VALUES (?,?,?,?,?,?,?)",
         (key, digest, raw, name, fmt, info.get("pages"), text),
     )
+    if outcome is not None:
+        outcome.update(existing=not created.rowcount, newFile=bool(attached.rowcount))
     if source == "intake" or public:
         data = json.loads(db.execute("SELECT data FROM docs WHERE id=?", (key,)).fetchone()[0])
         if source == "intake":
@@ -362,7 +705,104 @@ def _add(db, home, file, source, *, info=None, fields=None, key=None, auto=True,
     return key
 
 
-def _annotate(db, key, fields, actor):
+def _save_review(db, doc, changes):
+    """Append corrections to the original's existing extraction log, never to parser output."""
+    by_file = {}
+    matches = doc.get("_matches", {})
+    for digest, old, new in changes:
+        by_file.setdefault(digest, []).append(dict(before=old["text"], entry=new))
+        raw = next(f.get("raw") for f in doc["files"] if f["digest"] == digest)
+        previous = _citation_key(digest, raw, old)
+        token = _citation_key(digest, raw, new)
+        # Keep explicit matches and unlinks, even on a return to a previous spelling.
+        if previous != token and (previous in matches or token in matches):
+            value = dict(entry="", match_key=token, target=matches.get(previous, ""))
+            db.execute(
+                "INSERT INTO notes VALUES (?,?,?,?,?)", (doc["id"], "match", encode(value), "user", now())
+            )
+    for digest, corrections in by_file.items():
+        value = dict(digest=digest, corrections=corrections)
+        db.execute(
+            "INSERT INTO notes VALUES (?,?,?,?,?)", (doc["id"], "extraction", encode(value), "user", now())
+        )
+
+
+def _review_lines(db, doc, edits, request):
+    """Only new, explicitly keyed lines can become corrections. Legacy supplements stay independent."""
+    lines = edits["bibliography"].splitlines()
+    old = doc.get("bibliography", "").splitlines()
+    matches = doc.get("_matches", {})
+    removed = [s for s in old if s not in lines and matches.get(_hash(s))]
+    if request is not None:
+        originals = {}
+        for digest, block in doc["index"].items():
+            for entry in block["bibliography"]:
+                if entry.get("key"):
+                    originals.setdefault(entry["key"], []).append((digest, entry))
+        new = {s: m[1] for s in lines if s not in old and (m := re.match(r"^\[([^\[\]\s]+)\]\s*\S", s))}
+        counts = Counter(new.values())
+        bindings = {id(e): (k, matches.get(k)) for e, k in _citation_keys(doc)}
+        review, options, ignored, state = [], {}, set(), []
+        for line, cite in new.items():
+            sources = originals.get(cite, [])
+            if not sources:
+                continue
+            if any(e["text"] == line for _, e in sources):
+                ignored.add(line)
+                continue
+            digest, entry = sources[0]
+            token, target = bindings.get(id(entry), ("", None))
+            editable = len(sources) == counts[cite] == 1 and bool(token)
+            if editable:
+                options[token] = (digest, entry, line)
+            # Restoring the source can change protection without changing the line or match key.
+            state.append([token, target, len(sources), entry])
+            review.append(
+                dict(
+                    key=cite,
+                    before=_review_text(entry),
+                    after=line,
+                    linked=bool(target),
+                    editable=editable,
+                    token=token or _hash(line),
+                )
+            )
+        for line in removed:
+            token = _hash(line)
+            state.append([token, matches[token]])
+            review.append(dict(key="", before=line, after="", linked=True, editable=False, token=token))
+        revision = _hash(encode([doc["id"], old, lines, review, state]))
+        if review and "revision" not in request:
+            return dict(id=doc["id"], updated=False, review=review, revision=revision)
+        selected = request.get("corrections", [])
+        if (
+            request.get("revision", revision) != revision
+            or not isinstance(selected, list)
+            or any(not isinstance(t, str) or t not in options for t in selected)
+        ):
+            raise RunError("参考文献已更新，请重新核对")
+        changes = []
+        for token in dict.fromkeys(selected):
+            digest, entry, line = options[token]
+            text = line.partition("]")[2].strip()
+            corrected = reference_index.citation(entry["key"], entry["line"], text)
+            corrected.update(text=line, title=corrected["title"] or text[:350], actor="user", edited=True)
+            if entry.get("bibfile"):
+                corrected["bibfile"] = entry["bibfile"]
+            changes.append((digest, entry, corrected))
+            ignored.add(line)
+        _save_review(db, doc, changes)
+        lines = [s for s in lines if s not in ignored]
+        edits["bibliography"] = "\n".join(lines)
+        if lines == old:
+            del edits["bibliography"]
+    for line in removed:
+        value = encode(dict(entry=line, target=""))
+        db.execute("INSERT INTO notes VALUES (?,?,?,?,?)", (doc["id"], "match", value, "user", now()))
+    return None
+
+
+def _annotate(db, key, fields, actor, *, doc=None, expected=None, review=None):
     if (
         not isinstance(fields, dict)
         or not fields
@@ -382,31 +822,74 @@ def _annotate(db, key, fields, actor):
         }
     ):
         raise RunError("不支持的资料字段")
+    edits = {}
     for field, value in fields.items():
         value = _plain(
             value, documents._TEXT_LIMIT if field == "text" else 350 if field in ("title", "kind") else 10000
         )
-        if not value or field == "kind" and value not in ("书籍", "笔记", "论文", "其他"):
+        if (not value and not (field == "bibliography" and actor == "user")) or (
+            field == "kind" and value not in ("书籍", "笔记", "论文", "其他")
+        ):
             raise RunError("资料字段无效")
         if field in ("year", "arxiv", "url", "doi"):
             value = reference_import.clean({"text": "field", field: value})[field]
-        if field == "text":
-            if actor != "user":
-                raise RunError("智能体补充内容请使用注释")
-            _add(db, None, dict(name="补充文本.txt", content=value), "user", info={}, key=key)
-            continue  # The immutable version already holds the full text.
+        if field == "text" and actor != "user":
+            raise RunError("智能体补充内容请使用注释")
+        if field == "bibliography":
+            value = _manual_lines(value)
         if field == "authors":
-            value = [n.strip() for n in value.split(",") if n.strip()]
-        db.execute("INSERT INTO notes VALUES (?,?,?,?,?)", (key, field, encode(value), actor, now()))
+            value = [n.strip() for n in re.split(r"[,，、;；]", value) if n.strip()]
+        edits[field] = value
+    if expected is not None:
+        # Compare only edited metadata under _lookup's write lock. A conflict must
+        # not append a note or a text version that a retry would duplicate.
+        if not isinstance(expected, dict) or expected.keys() != edits.keys() - {"note", "text"}:
+            raise RunError("资料字段无效")
+        conflicts = {}
+        for field, before in expected.items():
+            current = doc.get(field, "")
+            # Equal supplementary text does not imply that another editor
+            # applied the same correction to the indexed citation.
+            if current == edits[field] and not (field == "bibliography" and review and "revision" in review):
+                del edits[field]
+            elif current != before:
+                conflicts[field] = current
+        if conflicts:
+            return dict(id=key, updated=False, conflict=True, current=conflicts)
+    writes = db.total_changes
+    if "bibliography" in edits and actor == "user" and doc is not None:
+        if result := _review_lines(db, doc, edits, review):
+            return result
+    for field, value in edits.items():
+        if field == "text":
+            _add(db, None, dict(name="补充文本.txt", content=value), "user", info={}, key=key)
+        else:
+            db.execute("INSERT INTO notes VALUES (?,?,?,?,?)", (key, field, encode(value), actor, now()))
+    return dict(id=key, updated=db.total_changes != writes)
+
+
+def intake_version(config):
+    """Only changes to the original project inputs require re-indexing."""
+    names = config.get("files") or []
+    identity = [names, config.get("revision"), config.get("document"), config.get("origins")]
+    if config.get("reference_files"):
+        identity.append(config["reference_files"])
+    return _hash(encode(identity))
+
+
+def library_version(folder, config):
+    """Refresh open shelves on local edits and batch results without opening the database."""
+    from .monitor_library import _stamp
+
+    stamp = _stamp(folder / "references.sqlite3", limit=None)
+    if stamp or config.get("files") or config.get("reference_files"):
+        return _hash(encode([intake_version(config), stamp]))
 
 
 def _seed(home, folder, db, config):
     # Original inputs are never rewritten. Historical file_ranges retain their line numbers.
     names = config.get("files") or []
-    identity = [names, config.get("revision"), config.get("document"), config.get("origins")]
-    if config.get("reference_files"):
-        identity.append(config["reference_files"])
-    version = _hash(encode(identity))
+    version = intake_version(config)
     if db.execute("SELECT 1 FROM indexed WHERE version=?", (version,)).fetchone():
         return
     root = folder.resolve() / "input"
@@ -432,6 +915,79 @@ def _seed(home, folder, db, config):
     db.execute("INSERT OR IGNORE INTO indexed VALUES (?)", (version,))
 
 
+def _intake_roles(home, folder, config, docs, *, source=""):
+    """Label only the current edition. Historical and global cards keep their provenance."""
+    from .commission import paper_name, validate_documents
+    from .monitor_library import _document_hash, _stamp
+
+    names = config.get("files") or []
+    if not names:
+        # Migrated single-file submissions retain the original name separately.
+        # Keep the stored name (and therefore attachment identity) immutable.
+        if config.get("input") != "paper" or config.get("file_ranges"):
+            return
+        name = paper_name(source, config)
+        if name == "paper.tex":
+            return
+        try:
+            validate_documents([dict(name=name, content="x")])
+            path = folder / "input/paper.tex"
+            digest = _document_hash(path, _stamp(path, documents._TEXT_LIMIT))
+        except (RunError, OSError, ValueError):
+            return
+        document = config.get("document") or {}
+        if not digest or not isinstance(document, dict) or document.get("sha256", digest) != digest:
+            return
+        matches = [
+            f
+            for doc in docs
+            if doc.get("pinned") or doc["source"] == "intake"
+            for f in doc["files"]
+            if f["name"] == "paper.tex" and f["digest"] == digest and not f["original"]
+        ]
+        if len(matches) == 1:
+            matches[0].update(role="main", sourceName=name)
+        return
+    candidates = {}
+    for doc in docs:
+        for f in doc["files"]:
+            if f["name"] in names:
+                candidates.setdefault(f["name"], []).append(f)
+    for name, files in candidates.items():
+        if not name or Path(name).name != name:
+            continue
+        path = folder / "input" / ".uploads" / name
+        try:
+            digest = _document_hash(path, _stamp(path, documents._TEXT_LIMIT))
+            original = _origin(home, (config.get("origins") or {}).get(name), None).get("id")
+        except (RunError, OSError, ValueError):
+            continue
+        for f in files:
+            if f["digest"] == digest and f.get("raw") == original:
+                f["role"] = "main" if name == names[0] else "attachment"
+
+
+def _pdf_properties(home, db, key, *, retry=False):
+    """Backfill an older upload on first open, never by scanning the entire shelf."""
+    row = db.execute(
+        """SELECT d.data,f.raw FROM docs d JOIN files f ON d.id=f.doc
+           WHERE d.id=? AND f.fmt='pdf' AND f.raw!=f.digest ORDER BY f.rowid LIMIT 1""",
+        (key,),
+    ).fetchone()
+    if not row:
+        return
+    doc = json.loads(row["data"])
+    if "pdf_meta" in doc and (doc["pdf_meta"] or not retry):
+        return
+    try:
+        with documents._slot():
+            raw, _, _ = papers.read(home, row["raw"])
+            doc["pdf_meta"] = documents.pdf_metadata(raw)
+    except (RunError, OSError):
+        return  # Keep existing entries usable even if the original is offline.
+    db.execute("UPDATE docs SET data=? WHERE id=? AND data=?", (encode(doc), key, row["data"]))
+
+
 def _card(db, key, detail=False):
     row = db.execute("SELECT data,created FROM docs WHERE id=?", (key,)).fetchone()
     if not row:
@@ -442,14 +998,26 @@ def _card(db, key, detail=False):
     rows = db.execute(
         f"""SELECT f.name,f.fmt,f.pages,f.digest,f.raw,f.raw!=f.digest AS original,
                           CASE WHEN a.summary IS NULL THEN length(f.content) END AS size,
+                          CASE WHEN f.name='补充文本.txt' THEN substr(f.content,1,180) END AS head,
                           a.summary{cols} FROM files f LEFT JOIN analysis a ON
-                          f.digest=a.digest AND f.fmt=a.fmt AND a.version=?
+                          f.digest=a.digest AND f.fmt=a.fmt AND a.version LIKE ?
                           WHERE doc=? ORDER BY f.digest!=? DESC,f.fmt='tex' DESC,f.rowid""",
-        (_PARSER, key, _hash("")),
+        (_PARSER if detail else _SUMMARY, key, _hash("")),
     )
     files, by_digest, indexes = [], {}, {}
+    supplements = 0
     for rowfile in rows:
         f = dict(rowfile)
+        head = f.pop("head")
+        if head is not None:
+            supplements += 1
+            title = head.partition("\n")[0].strip().lstrip("# ").strip()
+            title = re.sub(r"^补记[一二三四五六七八九十0-9]*\s*[·:：]\s*", "", title)
+            f["label"] = f"补记 {supplements}"
+            if title and len(title) <= 80 and "\n" in head:
+                f["caption"] = title
+        elif f["fmt"] == "pdf" and f["original"] and f["name"].lower().endswith(".pdf.txt"):
+            f["label"] = f["name"][:-4]
         if f["fmt"] != "pdf" or not f["original"]:
             f.pop("raw")
         summary = json.loads(f.pop("summary") or "{}")
@@ -473,8 +1041,14 @@ def _card(db, key, detail=False):
                 sections=[], refs=[], math=[], bibliography=[]
             )
         files.append(f)
+    # Keep source names immutable. Disambiguate equally named editions in UI and exports.
+    names = Counter(f.get("label", f["name"]) for f in files)
+    for i, f in enumerate(files, 1):
+        name = f.get("label", f["name"])
+        if names[name] > 1:
+            f["label"] = f"{name} · {i}"
     cites = [dict(x) for x in db.execute("SELECT * FROM cites WHERE doc=?", (key,))]
-    doc.update(id=key, created=row["created"], files=files, citations=cites)
+    doc.update(id=key, created=row["created"], files=files, citations=cites, bibliographyReview=True)
     if detail:
         doc.update(index=indexes, annotations=[])
     # Trust verified source metadata over in-document guesses. Preserve manual edits.
@@ -482,6 +1056,7 @@ def _card(db, key, detail=False):
     summaries = by_digest.values()
     for summary in reversed(summaries):
         inferred.update({k: v for k, v in summary.get("meta", {}).items() if v})
+    inferred.update(doc.pop("pdf_meta", {}))
     default_title = bool(
         files and doc["title"] in {f["name"].removesuffix(".txt").rsplit(".", 1)[0] for f in files}
     )
@@ -491,7 +1066,7 @@ def _card(db, key, detail=False):
         or doc.get("text", "")[:180] == doc["title"]
     )
     for k in ("title", "authors", "year", "doi", "summary", "arxiv"):
-        if inferred.get(k) and (not doc.get(k) or (fallback and k in ("title", "authors"))):
+        if inferred.get(k) and (not doc.get(k) or (fallback and k == "title")):
             doc[k] = inferred[k]
     if inferred.get("title"):
         fallback = False
@@ -500,6 +1075,11 @@ def _card(db, key, detail=False):
         "SELECT * FROM notes WHERE doc=? AND field NOT IN ('text','index') ORDER BY rowid", (key,)
     ):
         field, value = entry["field"], json.loads(entry["value"])
+        if field == "match":
+            if detail:
+                identity = value.get("match_key") or _hash(value["entry"])
+                doc.setdefault("_matches", {})[identity] = value["target"]
+            continue
         if field == "extraction":
             digest = value["digest"]
             if digest in by_digest:
@@ -509,6 +1089,30 @@ def _card(db, key, detail=False):
                         by_digest[digest][count] += len(extra)
                     if detail:
                         indexes[digest][part].extend(extra)
+                if detail and value.get("corrections"):
+                    entries = indexes[digest]["bibliography"]
+                    replacements = {
+                        (item["entry"]["key"], item["before"]): item["entry"] for item in value["corrections"]
+                    }
+                    for i, current in enumerate(entries):
+                        revised = replacements.get((current.get("key"), current["text"]))
+                        if revised:
+                            entries[i] = revised
+                            action = "restore" if current.get("edited") else "replacement"
+                            doc["annotations"].append(
+                                dict(
+                                    field="correction" if revised.get("edited") else action,
+                                    key=revised["key"],
+                                    before=_review_text(current, revised),
+                                    value=_review_text(revised, current),
+                                    actor=entry["actor"],
+                                    time=entry["stamp"],
+                                )
+                            )
+                if by_digest[digest].get("missing"):
+                    by_digest[digest]["missing"] -= sum(
+                        bool(e.get("bibfile")) for e in value.get("bibliography", [])
+                    )
             continue
         manual = entry["actor"] == "user"
         suggested = (
@@ -527,9 +1131,14 @@ def _card(db, key, detail=False):
                 dict(field=field, value=value, actor=entry["actor"], time=entry["stamp"])
             )
     if detail:
+        for block in indexes.values():
+            if external := block.get("external"):
+                linked = {e["key"] for e in block["bibliography"] if e.get("bibfile")}
+                external["missing"] = [k for k in external["keys"] if k not in linked]
+                block["bibliography"].sort(key=lambda e: e["line"])
         for line in db.execute("SELECT digest,line,data FROM links WHERE doc=?", (key,)):
             for entry in indexes.get(line[0], {}).get("bibliography", []):
-                if entry["line"] == line[1]:
+                if entry["line"] == line[1] and not entry.get("bibfile") and not entry.get("edited"):
                     entry.update(json.loads(line[2]))
                     break
     if doc.get("publicFiles"):
@@ -541,12 +1150,17 @@ def _card(db, key, detail=False):
     doc.setdefault("doi", "")
     if doc.get("arxiv") and not doc.get("url"):
         doc["url"] = "https://arxiv.org/abs/" + doc["arxiv"]
-    # Parallel TeX and PDF versions must not inflate document totals.
-    doc["mathCount"] = next((item["math"] for item in summaries if item.get("math")), 0)
-    doc["refCount"] = next((item["refs"] for item in summaries if item.get("refs")), 0)
+    # Parallel versions represent one original. Each appended note is a distinct index.
+    added = {f["digest"] for f in files if f["name"] == "补充文本.txt"}
+    for field, metric in (("mathCount", "math"), ("refCount", "refs")):
+        main = next((s[metric] for d, s in by_digest.items() if d not in added and s.get(metric)), 0)
+        doc[field] = main + sum(by_digest[d].get(metric, 0) for d in added)
+    if doc.get("bibliography"):
+        doc["bibliography"] = _manual_lines(doc["bibliography"])
+        doc["refCount"] += len(doc["bibliography"].splitlines())
     paper = doc["kind"] in ("论文", "书籍")
-    pending = any(not x for x in summaries)
-    partial = any(x.get("truncated") or x.get("error") for x in summaries)
+    pending = bool(files) and not any(summaries)
+    partial = any(not x or x.get("truncated") or x.get("error") for x in summaries)
     modules = dict(
         text="ready" if doc["parsed"] else "failed" if files else "pending",
         meta="partial" if paper and (fallback or not doc["authors"]) else "ready",
@@ -557,6 +1171,8 @@ def _card(db, key, detail=False):
         modules.update(
             math="pending" if pending else "partial", bibliography="pending" if pending else "partial"
         )
+    elif any(s.get("missing") for s in summaries):
+        modules["bibliography"] = "partial"
     doc["modules"] = modules
     doc["status"] = (
         "pending"
@@ -576,11 +1192,90 @@ def _catalog(db):
     }
 
 
-def _detail(db, key, items=None):
+def _detail(db, key, items=None, *, labels=False):
     doc = _card(db, key, True)
     items = items if items is not None else _catalog(db)
-    _link(doc, items, _identity(items.values()))
+    index = _identity(items.values())
+    _manual_links(doc, items, index)
+    _link(doc, items, index, detail=True)
+    if labels:
+        # Send one small label per linked document, never one detail request per citation.
+        linked = {e.get("doc") for block in doc["index"].values() for e in block["bibliography"]}
+        linked.update(e.get("doc") for e in doc.get("manualReferences", []))
+        doc["matchedSources"] = [
+            dict(
+                id=target,
+                title=items[target]["title"],
+                files=[
+                    {k: f[k] for k in ("fmt", "name", "sourceName", "pages") if k in f}
+                    for f in items[target]["files"]
+                ],
+            )
+            for target in sorted(k for k in linked if k in items)
+        ]
     return doc
+
+
+def _citation_body(entry):
+    """Ignore only the leading citation key and typesetting spaces. Keep all locators."""
+    text = entry["text"].strip()
+    label = reference_index._BIB.match(text) or reference_index._NUM.match(text)
+    if label and entry.get("key") and entry["key"] in label.groups():
+        text = text[label.end() :]
+    # Do not join separate words or numbers such as edition and page.
+    return re.sub(r"(?<![a-zA-Z0-9]) | (?![a-zA-Z0-9])", "", " ".join(text.split()))
+
+
+def _peer_suggestion(db, items, source, token):
+    """A reader hint only. Never use a sibling's match to create a link or raise linkedCount."""
+    if source not in items:
+        return
+    doc = _card(db, source, True)
+    if token in doc.get("_matches", {}):  # Includes an explicit unlink.
+        return
+    row = next((e for e, k in _citation_keys(doc) if k == token), None)
+    if not row or (any(_keys(row)) and _match(_identity(items.values()), row)):
+        return
+    digest = next(d for d, b in doc["index"].items() if any(e is row for e in b["bibliography"]))
+    fmt = next(f["fmt"] for f in doc["files"] if f["digest"] == digest)
+    other = {"tex": "pdf", "pdf": "tex"}.get(fmt)
+    body = _citation_body(row)
+    if not other or len(body) < 15:
+        return
+    if sum(_citation_body(e) == body for e in doc["index"][digest]["bibliography"]) != 1:
+        return
+
+    # First narrow the existing project catalog. At most one companion needs a full index.
+    def same_paper(card):
+        if card["id"] == source:
+            return True
+        return (
+            doc["authors"]
+            and doc["title"]
+            and doc["title"] == card["title"]
+            and doc["authors"] == card["authors"]
+            and all(doc.get(k) == card.get(k) for k in ("year", "doi", "arxiv"))
+        )
+
+    peers = [
+        (key, f["digest"])
+        for key, card in items.items()
+        if same_paper(card)
+        for f in card["files"]
+        if f["fmt"] == other
+    ]
+    if len(peers) != 1:
+        return
+    key, version = peers[0]
+    peer = doc if key == source else _card(db, key, True)
+    if not same_paper(peer) or version not in peer["index"]:
+        return
+    matches = [e for e in peer["index"][version]["bibliography"] if _citation_body(e) == body]
+    if len(matches) != 1 or any(row.get(k, "") != matches[0].get(k, "") for k in ("doi", "arxiv", "url")):
+        return
+    target = next((peer.get("_matches", {}).get(k) for e, k in _citation_keys(peer) if e is matches[0]), "")
+    if target in items and target not in (source, key):
+        return dict(id=target, fmt=other)
 
 
 def add_paper(home, folder, paper, source="arxiv", fields=None, *, key=None, record=None, resolve_links=True):
@@ -697,7 +1392,7 @@ def _library(db):
 
 
 def _target(query):
-    text = query.casefold().strip()
+    text = re.sub(r"^例(?=\s*\d)", "example", query.casefold().strip())
     for a, b in (
         ("定理", "theorem"),
         ("引理", "lemma"),
@@ -711,32 +1406,61 @@ def _target(query):
 
 def _math_hits(doc, query):
     target = _target(query)
+    prop = re.fullmatch(r"(?:p|prop\.?|proposition)([0-9]+(?:\.[0-9]+)*)", target)
     for digest, block in doc["index"].items():
         matches = []
+        if prop:
+            number = prop[1]
+            numbers = {m["number"] for m in block["math"] if m["kind"] == "proposition"}
+            if "." not in number and number not in numbers:
+                compact = [n for n in numbers if n.replace(".", "") == number]
+                if len(compact) == 1:
+                    number = compact[0]
         for item in block["math"]:
             name = item["kind"] + " " + item["number"]
-            if (
-                not target
-                or target in (_target(name), _target(item["label"]), item["number"].lower())
-                or (len(target) >= 3 and target in _target(item["title"]))
+            closing = False
+            if prop:
+                if item["kind"] != "proposition" or item["number"] != number:
+                    continue
+            elif (
+                target
+                and target not in (_target(name), _target(item["label"]), item["number"].lower())
+                and not (len(target) >= 3 and target in _target(item["title"]))
             ):
-                matches.append(
-                    dict(
-                        item,
-                        digest=digest,
-                        snippet=" ".join(filter(None, (name, item["title"], item["label"])))[:220],
-                    )
+                # Never steal an ordinary statement or number lookup for a
+                # later passage, even if the heading repeats the same number.
+                heading = _target(item.get("completionTitle", ""))
+                if (
+                    len(target) < 3
+                    or not heading.startswith(target)
+                    or (target[-1].isdigit() and target != heading)
+                ):
+                    continue
+                closing = True
+            matches.append(
+                dict(
+                    item,
+                    digest=digest,
+                    line=item["completion"] if closing else item["line"],
+                    end=item["completionEnd"] if closing else item["end"],
+                    snippet=item["completionTitle"]
+                    if closing
+                    else " ".join(filter(None, (name, item["title"], item["label"])))[:220],
                 )
+            )
         if matches:
             return matches
     return []
 
 
-def _find(db, query, ref=""):
+def _find(db, query, ref="", *, decorate=None, reader=False):
+    docs = _library(db) if query.strip() else _catalog(db)
+    if decorate:
+        decorate(docs.values())
     if not query.strip():
-        return [doc for key, doc in _catalog(db).items() if not ref or ref == key]
-    docs = _library(db)
+        return [doc for key, doc in docs.items() if not ref or ref == key]
     # A bibliography key is only a shorthand when it has a unique target in this library.
+    exact = bool(formula_tokens(query) or location_query(query))
     prefix, _, rest = query.strip().partition(" ")
     aliases = {
         e["doc"]
@@ -745,7 +1469,7 @@ def _find(db, query, ref=""):
         for e in b["bibliography"]
         if e.get("doc") and e["key"].casefold() == prefix.strip("[]").casefold() and prefix
     }
-    if not ref and len(aliases) == 1 and re.search(r"[a-zA-Z]", prefix):
+    if not exact and not ref and len(aliases) == 1 and re.search(r"[a-zA-Z]", prefix):
         ref = next(iter(aliases))
         query = rest
     words = query.casefold().split()
@@ -759,20 +1483,48 @@ def _find(db, query, ref=""):
                 doc["arxiv"],
                 doc.get("doi", ""),
                 *doc["authors"],
-                *[f["name"] for f in doc["files"]],
+                *(name for f in doc["files"] for name in (f["name"], f.get("sourceName", ""))),
             ]
         ).casefold()
-        if words and not all(w in title for w in words):
-            hits = _math_hits(doc, query)
+        if exact or (words and not all(w in title for w in words)):
+            hits = [] if exact else _math_hits(doc, query)
             hit = hits[0] if hits else None
             if len(hits) > 1:
                 doc["matches"] = hits[:8]
             if not hit:
-                for f in db.execute("SELECT digest,content FROM files WHERE doc=?", (key,)):
-                    for n, text in enumerate(f["content"].splitlines(), 1):
+                terms = [w for w in words if w not in title]
+                for f in db.execute("SELECT digest,content,fmt,pages FROM files WHERE doc=?", (key,)):
+                    lines = f["content"].splitlines()
+                    pdf = f["fmt"] == "pdf"
+                    skip = set(_page_lines(lines, f["pages"]) or ()) if pdf else set()
+                    if exact:
+                        # Never borrow a digit or operator from a filename or another field.
+                        match = next(source_hits(query, lambda n: lines[n - 1], 1, len(lines), skip), None)
+                        if not match:
+                            continue
+                        n, text, span = match
+                        start = max(0, span.start() - 36)
+                        hit = dict(line=n, digest=f["digest"], snippet=text[start : span.end() + 36])
+                        if "\n" in text:
+                            hit["end"] = n + 1
+                        break
+                    patterns = [pdf_pattern(w) for w in terms] if pdf else []
+                    if (
+                        reader
+                        and f["fmt"] == "tex"
+                        and (r"\allowbreak{}" in f["content"] or r"\_" in f["content"])
+                    ):
+                        patterns = [tex_identifier(w) or re.compile(re.escape(w)) for w in terms]
+                    for n, text in enumerate(lines, 1):
+                        if n in skip:
+                            continue
                         folded = text.casefold()
-                        if all(w in title or w in folded for w in words):
-                            start = max(0, max(folded.find(w) for w in words) - 52)
+                        if patterns:
+                            offsets = [m.start() for p in patterns if (m := p.search(folded))]
+                        else:
+                            offsets = [folded.index(w) for w in terms if w in folded]
+                        if len(offsets) == len(terms):
+                            start = max(0, max(offsets) - 52)
                             hit = dict(line=n, digest=f["digest"], snippet=text[start : start + 170])
                             break
                     if hit:
@@ -780,8 +1532,8 @@ def _find(db, query, ref=""):
             if not hit:
                 continue
             doc["hit"] = hit
-        for k in ("index", "linkedCount", "annotations"):
-            doc.pop(k)
+        for k in ("index", "linkedCount", "annotations", "_matches"):
+            doc.pop(k, None)
         found.append(doc)
     return found
 
@@ -851,14 +1603,98 @@ def _remove(db, doc):
     return {"removed": True}
 
 
-def _lookup(db, data, actor, *, task=None):
+def _page_lines(lines, pages):
+    # Include blank pages, and decline ambiguous or incomplete page maps.
+    markers = [
+        (i, int(m[1]))
+        for i, s in enumerate(lines, 1)
+        if (m := re.fullmatch(r"【PDF 第 ([0-9]{1,4}) 页】", s))
+    ]
+    if len(markers) == pages and all(page == n for n, (_, page) in enumerate(markers, 1)):
+        return [i for i, _ in markers]
+
+
+def _statement_preview(lines, start, end):
+    """Skip only the TeX header, retaining the original source preview for search."""
+    from .source import _COMMENT
+
+    parts = (_COMMENT.split(s[:1024], 1)[0].strip() for s in lines[start - 1 : min(end, start + 11)])
+    text = "\n".join(parts)
+    header = re.match(r"\\begin\s*\{([^{}]+)\}", text)
+    if not header:
+        return None
+    body = text[header.end() :].partition(r"\end{" + header[1] + "}")[0]
+    prefix = re.match(r"(?:\s*\\label\s*\{[^{}]*\})*\s*", body)
+    first = start + text.count("\n", 0, header.end() + prefix.end())
+    body = body[prefix.end() :].rstrip()
+    return body[:320] + ("…" if len(body) > 320 else ""), first
+
+
+def _previews(db, doc):
+    """Attach bounded source excerpts to interactive views only. Never change the stored index."""
+    for file in doc["files"]:
+        index = doc.get("index", {}).get(file["digest"], {})
+        cited = [c for c in doc["citations"] if c["digest"] == file["digest"]]
+        if not index and (not cited or file["fmt"] != "pdf"):
+            continue
+        if (
+            not (index.get("math") or cited or (file["fmt"] == "pdf" and index.get("sections")))
+            or not file["size"]
+        ):
+            continue
+        record = db.execute(
+            "SELECT content FROM files WHERE doc=? AND digest=? AND (? IS NULL OR raw=?)",
+            (doc["id"], file["digest"], file.get("raw"), file.get("raw")),
+        ).fetchone()
+        if not record or not isinstance(record[0], str) or _hash(record[0]) != file["digest"]:
+            if "index" not in doc:
+                # Leave the line link visible even if its page range cannot be verified.
+                continue
+            raise RunError("原文版本已变化，请重新打开")
+        lines = record[0].splitlines()
+        markers = _page_lines(lines, file["pages"]) if file["fmt"] == "pdf" else None
+        if markers and index:
+            index["sectionPages"] = {line: bisect_right(markers, line) for line, _ in index["sections"]}
+        for item in (*index.get("math", ()), *cited):
+            start = item["line"]
+            if 1 <= start <= len(lines):
+                end = min(item.get("end") or start, start + 2)
+                if markers and (page := bisect_right(markers, start)):
+                    item["page"] = page
+                    if start < item.get("end", start) <= len(lines):
+                        item["endPage"] = bisect_right(markers, item["end"])
+                    if item.get("proof") and item["proof"] <= len(lines):
+                        item["proofPage"] = bisect_right(markers, item["proof"])
+                    if 0 < item.get("completion", 0) <= len(lines):
+                        item["completionPage"] = bisect_right(markers, item["completion"])
+                    if page < len(markers):
+                        end = min(end, markers[page] - 1)
+                if not index:
+                    continue
+                excerpt = [part.strip() for part in lines[start - 1 : end]]
+                if item.get("proofOffset") and item["proof"] == end:
+                    excerpt[-1] = excerpt[-1][: item["proofOffset"]]
+                # Interactive index hits use the original line boundaries for source jumps.
+                snippet = ("\n" if item.get("kind") else " ").join(excerpt)
+                item["preview"] = snippet[:140] + ("…" if len(snippet) > 140 else "")
+                if file["fmt"] == "tex" and item.get("kind") and not item.get("title"):
+                    body = _statement_preview(lines, start, item["end"])
+                    if body is not None:
+                        item["bodyPreview"], item["bodyLine"] = body
+
+
+def _lookup(db, data, actor, *, task=None, decorate=None):
     op = data["action"]
     key = data.get("id", "")
-    if op in ("remove", "annotate", "cite", "unlink") and not db.in_transaction:
+    if op in ("remove", "annotate", "match", "cite", "unlink", "bibfile") and not db.in_transaction:
         db.execute("BEGIN IMMEDIATE")
     _upgrade(db, key or None)
+    if op in ("bibfile", "bibpreview") and actor == "user":
+        return _bibfile(db, key, data)
     if op in ("search", "list"):
-        results = _find(db, _plain(data.get("query", ""), 200), key)
+        results = _find(
+            db, _plain(data.get("query", ""), 200), key, decorate=decorate, reader=actor == "user"
+        )
         if actor != "user":
             return {
                 "items": [
@@ -882,10 +1718,29 @@ def _lookup(db, data, actor, *, task=None):
                 ],
                 "total": len(results),
             }
+        if op == "list" and actor == "user" and data.get("previews") is True:
+            for doc in results:
+                if doc["citations"]:
+                    _previews(db, doc)
+        if data.get("editions") is True:
+            from .reference_library import _edition
+
+            for doc in results:
+                doc["edition"] = _edition(db, doc["id"])
+        if op == "list" and data.get("match_source") and data.get("match_key") and not data.get("query"):
+            hint = _peer_suggestion(
+                db, {d["id"]: d for d in results}, _plain(data["match_source"]), _plain(data["match_key"])
+            )
+            if hint:
+                return {"items": results, "suggestion": hint}
         return {"items": results}
     if op in ("detail", "index"):
-        doc = _detail(db, key)
+        doc = _detail(db, key, labels=actor == "user" and op == "detail")
         if op == "detail":
+            if decorate:
+                decorate([doc])
+            if actor == "user" and data.get("previews") is True:
+                _previews(db, doc)
             return doc
         query = _plain(data.get("query", ""), 200)
         offset = data.get("start", 0)
@@ -909,13 +1764,53 @@ def _lookup(db, data, actor, *, task=None):
                 if step:
                     entries = _math_hits(doc, step[1])
         return dict(id=key, total=len(entries), items=entries[offset : offset + 20], modules=doc["modules"])
+    if op == "match" and actor == "user":
+        target = _plain(data["target"])
+        # Compare the same effective link the reader saw, including automatic
+        # matches. The write transaction covers both the check and the append.
+        items = _catalog(db)
+        doc = _detail(db, key, items)
+        if "match_key" in data:
+            token = _plain(data["match_key"])
+            row = next((x for x, k in _citation_keys(doc) if k == token), None)
+            if "entry" in data or row is None:
+                raise RunError("参考文献已更新，请重新选择")
+            match = dict(entry="", match_key=token, target=target)
+        else:
+            entry = _plain(data.get("entry", ""), 10000)
+            row = next((x for x in doc.get("manualReferences", []) if x["text"] == entry), None)
+            if row is None:
+                raise RunError("参考文献已更新，请重新选择")
+            match = dict(entry=entry, target=target)
+        if target == key:
+            raise RunError("请选择其他资料")
+        if target and target not in items:
+            raise RunError("未找到项目资料")
+        current = row.get("doc", "")
+        if "expected_target" in data:
+            expected = _plain(data["expected_target"])
+            if target == current:
+                return {"id": key, "updated": False}
+            if current != expected:
+                return {"id": key, "updated": False, "conflict": True, "current": current}
+        db.execute("INSERT INTO notes VALUES (?,?,?,?,?)", (key, "match", encode(match), actor, now()))
+        return {"id": key, "updated": True}
+    if op == "annotate":
+        fields = data.get("fields") if "fields" in data else {data.get("field"): data.get("value")}
+        user = actor == "user"
+        doc = _card(db, key, detail=user and isinstance(fields, dict) and "bibliography" in fields)
+        return _annotate(
+            db,
+            key,
+            fields,
+            actor,
+            doc=doc,
+            expected=data.get("expected_fields") if user else None,
+            review=data if user and data.get("review") is True else None,
+        )
     doc = _card(db, key)
     if op == "remove" and actor == "user":
         return _remove(db, doc)
-    if op == "annotate":
-        fields = data.get("fields") if "fields" in data else {data.get("field"): data.get("value")}
-        _annotate(db, key, fields, actor)
-        return {"id": key, "updated": True}
     if not doc["files"]:
         raise RunError("仅有题录，请先补充原件")
     version = data.get("digest") or doc["files"][0]["digest"]
@@ -942,32 +1837,62 @@ def _lookup(db, data, actor, *, task=None):
             args["start"] = file["content"].count("\n", 0, offset) + 1
         if args.get("start") and not args.get("query") and not args.get("end"):
             args["end"] = min(len(file["content"].splitlines()), args["start"] + 119)
+        pdf = file["fmt"] == "pdf"
+        reader = pdf and actor == "user" and data.get("pdf")
+        if pdf and actor == "user" and raw and args.get("query"):
+            # Bind search cursors and PDF.js word hints to the exact original.
+            args["raw"] = raw
+        markers = None
+        if pdf and (reader or args.get("query")):
+            markers = _page_lines(file["content"].splitlines(), file["pages"]) or []
+        elif not pdf and args.get("query") and formula_tokens(args["query"]):
+            # The bounded matcher also handles plain-text formulas, without page breaks.
+            markers = []
+        tex = None
+        if (
+            actor == "user"
+            and file["fmt"] == "tex"
+            and args.get("query")
+            and (r"\allowbreak{}" in file["content"] or r"\_" in file["content"])
+        ):
+            tex = tex_identifier(args["query"]) or re.compile(re.escape(args["query"]))
+        search = "pdf.search" if reader else "source.search"
         result = source_lookup(
             None,
-            "source.search" if args.get("query") else "reference.read",
+            search if args.get("query") else "reference.read",
             args,
             text=file["content"],
             source=file["name"],
+            pdf_lines=markers,
+            tex=tex,
         )
-        if actor == "user" and data.get("pdf") and file["fmt"] == "pdf":
+        if (
+            markers is None
+            and actor == "user"
+            and args.get("query")
+            and not (args.get("section") or args.get("label"))
+        ):
+            result["matchCount"] = sum(
+                bool(tex.search(line)) if tex else args["query"] in line
+                for line in file["content"].splitlines()
+            )
+        if pdf:
+            result["sourceType"] = "pdf_extracted_text"
+        if reader:
             if result["version"] != version:
                 raise RunError("PDF 文本版本已变化")
-            # Use the importer's line numbering, including blank pages.
-            markers = [
-                (i, int(m[1]))
-                for i, s in enumerate(file["content"].splitlines(), 1)
-                if (m := re.fullmatch(r"【PDF 第 ([0-9]{1,4}) 页】", s))
-            ]
-            if len(markers) == file["pages"] and all(page == n for n, (_, page) in enumerate(markers, 1)):
-                result["pageLines"] = [i for i, _ in markers]
+            if markers:
+                result["pageLines"] = markers
         if actor != "user":
             # Notes are suggestions with provenance. Do not splice them into
             # the source excerpt or change its line numbering and hash.
             notes = db.execute(
                 """SELECT actor,field,value FROM notes
-                WHERE doc=? AND field IN ('note','summary','bibliography')
+                WHERE doc=? AND (field IN ('note','summary') OR
+                  (field='bibliography' AND value!=? AND rowid=(
+                    SELECT max(rowid) FROM notes WHERE doc=? AND field='bibliography')))
                 ORDER BY rowid DESC LIMIT 4""",
-                (key,),
+                (key, encode(""), key),
             )
             result["notes"] = [
                 dict(actor=n["actor"], field=n["field"], value=json.loads(n["value"])[:500]) for n in notes
@@ -976,16 +1901,31 @@ def _lookup(db, data, actor, *, task=None):
         return dict(result, id=key, digest=version)
     if op in ("cite", "unlink"):
         line = data.get("line", 1)
+        end = data.get("end", line)
         goal = task or data.get("goal")
-        if not goal or type(line) is not int or not 1 <= line <= len(file["content"].splitlines()):
+        if (
+            not goal
+            or type(line) is not int
+            or type(end) is not int
+            or not 1 <= line <= end <= len(file["content"].splitlines())
+        ):
             raise RunError("请选择有效的命题和资料位置")
+        # Upgrade legacy point citations atomically on first edit, never on read.
+        if not any(r["name"] == "end" for r in db.execute("PRAGMA table_info(cites)")):
+            db.execute("ALTER TABLE cites RENAME TO old_cites")
+            db.execute(_CITES)
+            db.execute("INSERT INTO cites SELECT doc,digest,line,goal,actor,line FROM old_cites")
+            db.execute("DROP TABLE old_cites")
         if op == "cite":
-            db.execute("INSERT OR IGNORE INTO cites VALUES(?,?,?,?,?)", (key, version, line, goal, actor))
+            db.execute(
+                "INSERT OR IGNORE INTO cites VALUES(?,?,?,?,?,?)", (key, version, line, goal, actor, end)
+            )
         elif actor == "user":
             db.execute(
-                "DELETE FROM cites WHERE doc=? AND digest=? AND line=? AND goal=?", (key, version, line, goal)
+                "DELETE FROM cites WHERE doc=? AND digest=? AND line=? AND goal=? AND end=?",
+                (key, version, line, goal, end),
             )
-        return dict(id=key, line=line, digest=version, goal=goal)
+        return dict(id=key, line=line, end=end, digest=version, goal=goal)
     raise RunError("资料操作无效")
 
 
@@ -999,12 +1939,21 @@ def lookup(journal, op, actor, *, task=None):
         return _lookup(db, op, actor, task=task)
 
 
-def dispatch(home, data, *, byte_range=None, language=None):
+def dispatch(home, data, *, byte_range=None, language=None, copied=None):
     from .pilot import _project
     from .state import home_path
 
     home = home_path(home)
     run = data.get("run")
+    if data.get("action") == "original" and "origin" in data:
+        # A draft has no project yet. The receipt must belong to this home and
+        # cover the exact attached text. Never accept a path or raw identifier.
+        if set(data) != {"action", "origin", "digest"}:
+            raise RunError("原件凭据无效")
+        meta = _origin(home, data["origin"], None)
+        if meta.get("format") != "pdf" or meta.get("digest") != data["digest"]:
+            raise RunError("附件内容与原件不匹配")
+        return papers.read(home, meta.get("id"), byte_range=byte_range)
     if data.get("action") in ("batch", "batch_status", "batch_retry", "stage"):
         from .reference_jobs import dispatch as batch
 
@@ -1021,7 +1970,7 @@ def dispatch(home, data, *, byte_range=None, language=None):
         if data["action"] == "copy":
             from .reference_library import copy_to
 
-            return copy_to(home, data, folder, row, config)
+            return copy_to(home, data, folder, row, config, copied=copied)
         result = _dispatch(home, data, folder, row, config, run, byte_range=byte_range)
     if data["action"] in ("list", "search", "detail"):
         from .reference_jobs import progress
@@ -1038,6 +1987,7 @@ def _dispatch(home, data, folder, row, config, run, *, byte_range=None):
                 _seed(home, folder, db, config)
             if op in ("parse", "deep"):
                 _card(db, data["id"])
+                _pdf_properties(home, db, data["id"], retry=True)
                 _upgrade(db, data["id"], retry=True)
                 doc = _detail(db, data["id"])
         if op in ("parse", "deep"):
@@ -1091,6 +2041,7 @@ def _dispatch(home, data, folder, row, config, run, *, byte_range=None):
             target = data.get("id") if op == "upload" else None
             if target:
                 _card(db, target)
+            outcome = {}
             key = _add(
                 db,
                 home,
@@ -1099,8 +2050,21 @@ def _dispatch(home, data, folder, row, config, run, *, byte_range=None):
                 fields=data.get("fields"),
                 key=target or None,
                 auto=data.get("auto") is not False,
+                outcome=outcome if op == "upload" else None,
             )
-            return _detail(db, key)
+            if (
+                op == "upload"
+                and data.get("auto") is not False
+                and name.lower().endswith(".tex")
+                and file.get("bibfiles")
+            ):
+                digest = _hash(file["content"])
+                try:
+                    results = _bibfiles(db, key, digest, file["bibfiles"])
+                except RunError as exc:
+                    results = [dict(name="", digest=digest, keys=[], added=0, error=str(exc))]
+                outcome["bibfiles"] = results
+            return dict(_detail(db, key), **outcome)
         if op == "original":
             # Multiple originals (e.g. scans) can have the same extracted text.
             # Bind every segment to a specific original and skip fetching the text.
@@ -1119,7 +2083,10 @@ def _dispatch(home, data, folder, row, config, run, *, byte_range=None):
             if f["raw"] != f["digest"]:
                 return papers.read(home, f["raw"], f["name"], byte_range=byte_range)
             return f["content"].encode(), "text/plain", "source." + ("tex" if f["fmt"] == "tex" else "txt")
-        return _lookup(db, data, "user")
+        if op == "detail":
+            _pdf_properties(home, db, data["id"])
+        decorate = partial(_intake_roles, home, folder, config, source=row["source"]) if run else None
+        return _lookup(db, data, "user", decorate=decorate)
 
 
 def pilot_catalog(folder):

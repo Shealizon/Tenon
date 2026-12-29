@@ -127,6 +127,12 @@ def snapshot(config, *, editable, home=None):
         capabilities=caps,
         choices=list(dict.fromkeys([m for m in choices if _name(m)] + list(caps))),
     )
+    if home:
+        last = (config.get("meter") or {}).get("last_account")
+        if isinstance(last, str) and re.fullmatch(r"(?:codex|opencode-go|deepseek|api):[0-9a-f]{20}", last):
+            result["last_account"] = last
+        if editable and connections.compatible(active, default, defaults):
+            result["next_account"] = connections.account_ref(home, state=state)
     if home and supported:
         result["codex_efforts"] = supported
     if (

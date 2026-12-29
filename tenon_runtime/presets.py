@@ -7,8 +7,9 @@ The publication token binds the checked proposal to an immutable base version.
 """
 
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout, wait
 from contextlib import contextmanager
+import errno
 from hashlib import sha256
 import json
 import os
@@ -27,7 +28,7 @@ from tenon.portable import directory_fd, file_lock, kill_tree, mount_directory, 
 from . import monitor_report as report
 from .declarations import MODULE, _masked, file_key, module_imports, module_name
 from .lean_index import parse_module, resolve_refs
-from .monitor_data import _json, _local_owner, _read
+from .monitor_data import _json, _local_owner, _read, claim_index
 from .monitor_library import _bytes, _digest, _safe_name, _visible
 from .proof import (
     LAKE_FILES,
@@ -63,12 +64,85 @@ _FIELDS = {
     "restore": {"id", "version", "base"},
     "import": {"source", "name", "path", "url", "filename", "content", "id", "base"},
     "audit": {"id", "version", "mode", "target"},
-    "audit_status": {"id", "version"},
+    "audit_status": {"id", "version", "receipt"},
 }
 
 # Only ship toolchain/revision pairs known by this version of Tenon. Never
 # derive a dependency URL, a revision or a Lake command from model output.
 _preparing = {}
+_MATHLIB_STAGES = {
+    "deps": "获取锁定依赖",
+    "build": "构建缓存工具",
+    "index": "检查已有缓存",
+    "download": "下载编译缓存",
+    "unpack": "解压编译缓存",
+    "verify": "检查导入",
+    "publish": "核对依赖",
+}
+_MATHLIB_REASONS = {
+    "locked": "文件正被其他进程占用",
+    "access": "没有访问权限",
+    "space": "磁盘空间不足",
+    "path_too_long": "文件路径过长",
+    "network": "网络连接失败",
+    "timeout": "命令超时",
+    "command": "命令未成功，具体原因未知",
+    "io": "本地文件操作失败",
+}
+_WINDOWS_ERRORS = {5: "access", 32: "locked", 33: "locked", 112: "space", 206: "path_too_long"}
+_GIT_STEPS = {"clone": "克隆", "fetch": "获取更新", "checkout": "检出"}
+_DEP_DETAILS = {
+    "dns": "域名解析失败",
+    "certificate": "证书校验失败",
+    "auth": "远端要求或拒绝身份验证",
+    "reset": "连接被重置",
+    "incomplete": "数据传输中断",
+    "tls": "TLS 握手失败",
+    "connect_timeout": "连接超时",
+}
+
+
+class MathlibInstallError(RunError):
+    """Only fixed labels and the actual process exit code may cross the installer boundary."""
+
+    transient = False
+
+    def __init__(self, stage, reason, exit_code=None, *, git_step=None, detail_code=None, git_exit_code=None):
+        self.diagnostic = dict(stage=stage, reason=reason)
+        cause = _MATHLIB_REASONS[reason]
+        if stage == "deps":
+            if git_step in _GIT_STEPS:
+                self.diagnostic["git_step"] = git_step
+            if detail_code in _DEP_DETAILS:
+                self.diagnostic["detail_code"] = detail_code
+                cause = _DEP_DETAILS[detail_code]
+            if type(git_exit_code) is int and 0 < git_exit_code <= 255:
+                self.diagnostic["git_exit_code"] = git_exit_code
+        message = f"准备 Mathlib 失败，{_MATHLIB_STAGES[stage]}时{cause}"
+        if "git_step" in self.diagnostic:
+            message += f"，最近的 Git 步骤为{_GIT_STEPS[git_step]}"
+        if "git_exit_code" in self.diagnostic:
+            message += f"，Git 退出码 {git_exit_code}"
+        if exit_code is not None:
+            self.diagnostic["exit_code"] = exit_code
+            message += f"（Lake 退出码 {exit_code}）"
+        super().__init__(message)
+
+
+def _mathlib_reason(line):
+    line = line.lower()
+    if os.name == "nt" and (hit := re.search(rb"\b(?:os error |winerror )(\d{1,5})\b", line)):
+        if reason := _WINDOWS_ERRORS.get(int(hit[1])):
+            return reason
+    for reason, markers in (
+        ("locked", (b"sharing violation", b"being used by another process")),
+        ("space", (b"no space left", b"not enough space on the disk")),
+        ("access", (b"permission denied", b"access is denied")),
+        ("path_too_long", (b"file name too long", b"filename or extension is too long")),
+        ("network", (b"could not resolve host", b"connection timed out", b"couldn't connect to server")),
+    ):
+        if any(marker in line for marker in markers):
+            return reason
 
 
 def _system(key, toolchain=DEFAULT_TOOLCHAIN, revision=MATHLIB_REVISION):
@@ -97,8 +171,110 @@ def _systems(home):
     return [lib, _system("basic")]
 
 
-def _cache_progress(stream, progress):
-    """Interpret only counters from Lake and the pinned Mathlib cache client."""
+def _dependency_lines(stream):
+    """Git progress uses CR. Only parse whole, bounded lines, including the last at EOF."""
+    tail = b""
+    for chunk in iter(lambda: stream.read1(16384), b""):
+        *lines, rest = chunk.replace(b"\r", b"\n").split(b"\n")
+        for line in lines:
+            if tail is not None and len(tail) + len(line) <= 16384:
+                yield tail + line
+            tail = b""
+        # Drop the entire oversized line, including any command-like suffix.
+        if tail is not None:
+            tail = tail + rest if len(tail) + len(rest) <= 16384 else None
+    if tail:
+        yield tail
+
+
+def _dependency_diagnostic(stream, diagnostic):
+    """Only fixed signals from Lake's existing output. Never store a URL, argv or stderr."""
+    markers = (
+        (
+            "certificate",
+            (
+                b"ssl certificate problem",
+                b"certificate verify failed",
+                b"cert_e_untrustedroot",
+                b"sec_e_untrusted_root",
+            ),
+        ),
+        (
+            "auth",
+            (
+                b"authentication failed",
+                b"terminal prompts disabled",
+                b"could not read username",
+                b"returned error: 401",
+            ),
+        ),
+        ("dns", (b"could not resolve host", b"could not resolve proxy")),
+        ("connect_timeout", (b"connection timed out", b"connection timeout")),
+        ("reset", (b"connection reset by peer", b"recv failure: connection was reset")),
+        ("tls", (b"tls handshake failed", b"ssl handshake failed")),
+        (
+            "incomplete",
+            (
+                b"early eof",
+                b"unexpected disconnect",
+                b"transfer closed with",
+                b"was not closed cleanly",
+            ),
+        ),
+    )
+    # An access, trust or storage error vetoes a retry even if a later
+    # transport error is the last message from Git.
+    denied = interrupted = False
+    transient = {"reset", "incomplete", "connect_timeout"}
+    for raw in _dependency_lines(stream):
+        line = raw.strip().lower()
+        if step := re.match(rb"^(?:info: [\w.-]+: )?(cloning|fetching|checking out)\b", line):
+            diagnostic["git_step"] = {b"cloning": "clone", b"fetching": "fetch", b"checking out": "checkout"}[
+                step[1]
+            ]
+            interrupted = False
+            diagnostic.pop("git_exit_code", None)
+            diagnostic.pop("detail_code", None)
+            diagnostic["reason"] = "command"
+            continue
+        if match := re.fullmatch(
+            rb"""(?:error: )?external command ['"]?git(?:\.exe)?['"]? exited with code ([1-9]\d{0,2})\.?""",
+            line,
+        ):
+            if int(match[1]) <= 255:
+                diagnostic["git_exit_code"] = int(match[1])
+            continue
+        if reason := _mathlib_reason(line):
+            denied |= reason != "network"
+            diagnostic["reason"] = reason
+            if reason != "network":
+                diagnostic.pop("detail_code", None)
+        if re.search(rb"returned error: [45]\d\d|repository not found|invalid username|not authorized", line):
+            denied = True
+        for code, signals in markers:
+            if any(s in line for s in signals):
+                denied |= code not in transient
+                if diagnostic["reason"] in ("command", "network") and line.startswith(
+                    (b"error:", b"fatal:", b"fetch-pack:", b"curl:")
+                ):
+                    diagnostic.setdefault("detail_code", code)
+                    # Bare "early EOF" can also mean a local corrupt object.
+                    interrupted |= code in transient and (code != "incomplete" or b"early eof" not in line)
+    return (
+        interrupted
+        and not denied
+        and diagnostic.get("git_step") in ("clone", "fetch")
+        and diagnostic.get("detail_code") in transient
+        and diagnostic.get("git_exit_code", 128) == 128
+    )
+
+
+def _cache_progress(stream, progress, diagnostic=None):
+    """Stream bounded progress and allowlisted failure signals, never raw command output."""
+    if diagnostic is None:
+        diagnostic = {}
+    if diagnostic.get("stage") == "deps":
+        return _dependency_diagnostic(stream, diagnostic)
     tail, last, total, downloaded = b"", None, 0, 0
     for chunk in iter(lambda: stream.read1(16384), b""):
         # Cache prints a leading CR and flushes without a trailing newline.
@@ -106,6 +282,19 @@ def _cache_progress(stream, progress):
         lines = (tail + chunk).replace(b"\r", b"\n").split(b"\n")
         tail = lines[-1][-512:]
         for line in lines:
+            if reason := _mathlib_reason(line):
+                diagnostic["reason"] = reason
+            # Cache/Requests.lean drains decompression before reporting transfer
+            # failures. The last progress counter alone can name the wrong phase.
+            if re.match(rb"^(?:\d+ download\(s\) failed|Downloading \d+ files failed)", line):
+                diagnostic["stage"] = "download"
+                continue
+            if re.match(rb"^(?:\d+ decompression\(s\) failed|Decompression of already-cached files )", line):
+                diagnostic["stage"] = "unpack"
+                # A concurrent transfer error does not explain a failed extraction.
+                if diagnostic.get("reason") == "network":
+                    diagnostic["reason"] = "command"
+                continue
             transfer = re.match(rb"Downloaded: (\d{1,9}) file\(s\) \[attempted (\d{1,9})/(\d{1,9}) =", line)
             start = re.match(rb"Attempting to download (\d{1,9}) file\(s\)", line)
             if transfer or start:
@@ -134,11 +323,23 @@ def _cache_progress(stream, progress):
             else:
                 continue
             if item != last:
-                progress(item)
+                diagnostic["stage"] = item["stage"]
+                if progress is not None:
+                    progress(item)
                 last = item
 
 
-def _lake(folder, *args, data=None, progress=None):
+def _checkpoint(cancel, deadline=None):
+    if cancel is not None and cancel.is_set():
+        raise RunError("已取消准备 Mathlib")
+    if deadline is not None and time.monotonic() >= deadline:
+        raise MathlibInstallError("deps", "timeout")
+
+
+def _lake(folder, *args, data=None, progress=None, cancel=None, deadline=None):
+    _checkpoint(cancel, deadline)
+    if deadline is None:
+        deadline = time.monotonic() + 1800
     env = {
         k: v
         for k, v in os.environ.items()
@@ -151,7 +352,8 @@ def _lake(folder, *args, data=None, progress=None):
         GIT_CONFIG_NOSYSTEM="1",
         MATHLIB_NO_CACHE_ON_UPDATE="1",
     )
-    watch = progress is not None and args == ("exe", "cache", "get")
+    stage = "deps" if args == ("update",) else "build" if args == ("exe", "cache", "get") else "verify"
+    diagnostic = dict(stage=stage, reason="command")
     with (
         subprocess.Popen(
             ["lake", *args],
@@ -160,18 +362,30 @@ def _lake(folder, *args, data=None, progress=None):
             start_new_session=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE if watch else subprocess.DEVNULL,
+            stdout=subprocess.PIPE if data is None else subprocess.DEVNULL,
             stderr=subprocess.STDOUT,
         ) as proc,
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
+
+        def drain():
+            if data is not None:
+                proc.communicate(data.encode("utf-8"))
+                return False
+            retry = _cache_progress(proc.stdout, progress, diagnostic)
+            proc.wait()
+            return retry
+
         try:
-            if watch:
-                deadline = time.monotonic() + 1800
-                pool.submit(_cache_progress, proc.stdout, progress).result(timeout=1800)
-                proc.wait(timeout=max(0, deadline - time.monotonic()))
-            else:
-                proc.communicate(data.encode("utf-8") if data is not None else None, timeout=1800)
+            reader = pool.submit(drain)
+            while True:
+                _checkpoint(cancel)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise FutureTimeout()
+                if wait([reader], timeout=min(0.2, remaining) if cancel is not None else remaining).done:
+                    retry = reader.result()
+                    break
         except BaseException as exc:
             # A closed observer must not leave Lake blocked writing to a full pipe.
             try:
@@ -179,24 +393,49 @@ def _lake(folder, *args, data=None, progress=None):
             except ProcessLookupError:
                 pass
             if isinstance(exc, (subprocess.TimeoutExpired, FutureTimeout)):
-                raise RunError("准备 Mathlib 超时，请检查网络并重试") from None
+                raise MathlibInstallError(
+                    diagnostic["stage"], "timeout", git_step=diagnostic.get("git_step")
+                ) from None
             raise
         if proc.returncode:
-            raise RunError("准备 Mathlib 失败，请检查 Lean、网络及可用空间后重试")
+            error = MathlibInstallError(**diagnostic, exit_code=proc.returncode)
+            error.transient = retry is True and proc.returncode == 1
+            raise error
 
 
-def _install_mathlib(home, progress=None):
+def _dependencies(stage, report, cancel):
+    # One retry, within the original update deadline and the same exclusive lock.
+    deadline = time.monotonic() + 1800
+    main = stage / "main"
+    for attempt in range(2):
+        _checkpoint(cancel, deadline)
+        basic_workspace(stage, DEFAULT_TOOLCHAIN)
+        mathlib_config(main, MATHLIB_REVISION)
+        try:
+            _lake(main, "update", cancel=cancel, deadline=deadline)
+            _checkpoint(cancel, deadline)
+            return main
+        except MathlibInstallError as exc:
+            if attempt or not exc.transient:
+                raise
+            _checkpoint(cancel, deadline)
+            main.rename(stage / "discard")
+            report(dict(stage="deps", retry=True))
+            delay = min(1.0, max(0, deadline - time.monotonic()))
+            if cancel is None:
+                time.sleep(delay)
+            else:
+                cancel.wait(delay)
+
+
+def _install_mathlib(home, progress=None, cancel=None):
     """One explicit download. Publish only a complete, importable dependency set."""
 
     started = time.monotonic()
 
     def report(row):
         # Same progress for first-use callers (systems) and the desktop subprocess.
-        label = {
-            "deps": "获取锁定依赖",
-            "verify": "检查导入",
-            "publish": "核对依赖",
-        }.get(row["stage"], "下载编译缓存")
+        label = _MATHLIB_STAGES[row["stage"]]
         _preparing[home] = (started, label, row)
         if progress is not None:
             progress(row)
@@ -206,14 +445,25 @@ def _install_mathlib(home, progress=None):
         with tempfile.TemporaryDirectory(dir=parent) as folder:
             try:
                 yield Path(folder)
-            except Exception:
+            except Exception as exc:
                 # A failed cache extraction can leave thousands of files to remove.
                 # Keep the failing phase for diagnostics, but drop the obsolete counts.
                 if home in _preparing:
-                    report(dict(stage=_preparing[home][2]["stage"], cleaning=True))
+                    stage = _preparing[home][2]["stage"]
+                    if isinstance(exc, OSError):
+                        reason = _WINDOWS_ERRORS.get(getattr(exc, "winerror", None)) or {
+                            errno.ENOSPC: "space",
+                            errno.EACCES: "access",
+                            errno.ENAMETOOLONG: "path_too_long",
+                        }.get(exc.errno, "io")
+                        exc = MathlibInstallError(stage, reason)
+                    if isinstance(exc, MathlibInstallError):
+                        report(dict(exc.diagnostic, cleaning=True))
+                        raise exc from None
+                    report(dict(stage=stage, cleaning=True))
                 raise
 
-    root = mathlib_cache_path(home, DEFAULT_TOOLCHAIN)
+    root = mathlib_cache_path(home, DEFAULT_TOOLCHAIN, install=True)
     parent = inside(home, root.parent.relative_to(home))
     parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = directory_fd(parent)
@@ -232,11 +482,8 @@ def _install_mathlib(home, progress=None):
         if root.exists():
             raise RunError("已安装的系统预设不完整，请改用本机目录或检查缓存")
         with staging(parent) as stage:
-            basic_workspace(stage, DEFAULT_TOOLCHAIN)
-            main = stage / "main"
-            mathlib_config(main, MATHLIB_REVISION)
             report(dict(stage="deps"))
-            _lake(main, "update")
+            main = _dependencies(stage, report, cancel)
             lock = (main / "lake-manifest.json").read_bytes()
             deps = json.loads(lock)
             if (
@@ -246,13 +493,15 @@ def _install_mathlib(home, progress=None):
             ):
                 raise RunError("Mathlib 版本不匹配")
             report(dict(stage="build"))
-            _lake(main, "exe", "cache", "get", progress=report)
+            opts = {"cancel": cancel} if cancel is not None else {}
+            _lake(main, "exe", "cache", "get", progress=report, **opts)
             report(dict(stage="verify"))
-            _lake(main, "env", "lean", "--stdin", data="import Mathlib\n")
+            _lake(main, "env", "lean", "--stdin", data="import Mathlib\n", **opts)
             if (main / "lake-manifest.json").read_bytes() != lock:
                 raise RunError("Mathlib 锁定版本发生变化")
             report(dict(stage="publish"))
             list(_package_inputs(main, {}))
+            _checkpoint(cancel)
             main.rename(root)
             try:
                 mathlib_environment(home, DEFAULT_TOOLCHAIN, revision=MATHLIB_REVISION)
@@ -299,10 +548,25 @@ def _db(home):
                 created TEXT, updated TEXT, summary TEXT, count INTEGER, terms TEXT,
                 digest TEXT, payload TEXT, PRIMARY KEY (id,version));
             CREATE TABLE IF NOT EXISTS drafts (token TEXT PRIMARY KEY, expires INTEGER, payload TEXT);
-            CREATE TABLE IF NOT EXISTS audits (
-                id TEXT NOT NULL, version TEXT NOT NULL, digest TEXT, report TEXT, PRIMARY KEY(id,version));
         """)
         with db:
+            # Preserve the legacy version's most recent report, including a
+            # pending worker's failure receipt. Serialize concurrent upgrades.
+            if not any(c["name"] == "receipt" for c in db.execute("PRAGMA table_info(audits)")):
+                db.execute("BEGIN IMMEDIATE")
+                fields = {c["name"] for c in db.execute("PRAGMA table_info(audits)")}
+                if "receipt" not in fields:
+                    if fields:
+                        db.execute("ALTER TABLE audits RENAME TO old_audits")
+                    db.execute(
+                        "CREATE TABLE audits (receipt INTEGER PRIMARY KEY, id TEXT NOT NULL,"
+                        " version TEXT NOT NULL, digest TEXT, report TEXT)"
+                    )
+                    db.execute("CREATE INDEX scoped_audits ON audits(id,version,digest,receipt)")
+                    if fields:
+                        db.execute("INSERT INTO audits(id,version,digest,report) SELECT * FROM old_audits")
+                        db.execute("DROP TABLE old_audits")
+                db.commit()
             yield db
     finally:
         db.close()
@@ -369,23 +633,37 @@ def _list(home, data):
         sql = f"""SELECT {columns} FROM versions v
                   WHERE version=(SELECT MAX(version) FROM versions WHERE id=v.id)"""
         if tokens:
-            sql += " AND instr(terms,?)>0"
+            # Old pins predate searchable source headings. Resolve only their
+            # public aliases without rewriting the audited snapshot or its terms.
+            sql += """ AND (instr(terms,?)>0 OR EXISTS (
+                SELECT 1 FROM json_each(payload,'$.public') p
+                WHERE json_extract(p.value,'$.run') IS NOT NULL
+                  AND json_extract(p.value,'$.source_id') IS NULL))"""
         items = []
         for row in db.execute(sql + " ORDER BY updated DESC", (max(tokens, key=len),) if tokens else ()):
             item = dict(row)
             if item.pop("external", None):
                 item["external"] = True
             terms = item.pop("terms", "")
-            if not all(t in terms for t in tokens):
-                continue
             if tokens:
                 visible = _slug(item["name"] + " " + (item["summary"] or "")[:48])
                 hidden = next((t for t in tokens if t not in visible), None)
                 if hidden:
-                    # Fetch one matching heading only when a declaration caused the hit.
                     value = _load(db, item["id"], item["version"])
+                    aliases = {
+                        b["name"]: (_heading(b), b.get("source_id") or "")
+                        for b in _search_blocks(home, value)
+                    }
+                    extra = _slug(" ".join(" ".join(pair) for pair in aliases.values()))
+                    if not all(t in terms or t in extra for t in tokens):
+                        continue
                     for name, info in value["public"].items():
-                        fields = (info.get("short_name"), info.get("statement"), info.get("section"), name)
+                        fields = (
+                            *aliases.get(name, ()),
+                            info.get("statement"),
+                            info.get("section"),
+                            name,
+                        )
                         match = next((s for s in fields if s and hidden in _slug(s)), None)
                         if match:
                             start = max(0, _slug(match).index(hidden) - 10)
@@ -463,6 +741,49 @@ def _labels(blocks):
     return labels
 
 
+def _source_labels(home, run):
+    index = claim_index(home, run, include_dependencies=False)
+    titles = {item["goal"]: item.get("short_name") for item in (index.get("scope") or {}).get("items", [])}
+    return index["goals"], titles
+
+
+def _legacy_labels(home, item):
+    """Enrich old display records in memory only if the original declaration still matches."""
+    if item.get("external"):
+        return
+    sources = {}
+    for block in item["blocks"]:
+        if not block["public"] or block.get("source_id"):
+            continue
+        info = item["public"][block["name"]]
+        run, key = info.get("run"), info.get("goal")
+        if not run or not key:
+            continue
+        if run not in sources:
+            try:
+                sources[run] = _source_labels(home, run)
+            except (RunError, OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+                sources[run] = {}, {}
+        goals, titles = sources[run]
+        claim = goals.get(key, {})
+        if (
+            claim.get("decl") == block["name"]
+            and claim.get("file") == info["path"].partition("/")[2]
+            and claim.get("statement") == info["statement"]
+        ):
+            if claim.get("display_id"):
+                block["source_id"] = claim["display_id"]
+            title = titles.get(key)
+            if isinstance(title, str) and 0 < len(title.strip()) <= 80 and _visible(title):
+                block["short_name"] = title.strip()
+
+
+def _search_blocks(home, item):
+    if home is not None:
+        _legacy_labels(home, item)
+    return (b for b in item["blocks"] if b.get("public"))
+
+
 def _contents(item, *, detail=False):
     labels = _labels(item["blocks"])
     names, blocks = {}, []
@@ -477,7 +798,12 @@ def _contents(item, *, detail=False):
                 for k in ("name", "file", "public", "section", "statement", "keyword", "kind", "line", "end")
             }
         )
-        blocks.append(dict(fields, label=label))
+        block = dict(fields, label=label)
+        if b.get("source_id"):
+            block["source_id"] = b["source_id"]
+        if b["public"] and item.get("public", {}).get(b["name"], {}).get("dependency"):
+            block["dependency"] = True
+        blocks.append(block)
     configs = {
         "lean-toolchain": "Lean 工具链",
         "lakefile.toml": "Lake 工程配置",
@@ -507,9 +833,10 @@ def _inspect(home, data):
             item = _draft(db, data["token"])
         else:
             item = _load(db, data.get("id"), _version(data.get("version")))
-    contents = _contents(item)
     if data["action"] == "contents":
-        return contents
+        _legacy_labels(home, item)
+        return _contents(item)
+    contents = _contents(item)
     path = data.get("path")
     if not _safe_name(path) or path not in item["files"]:
         raise RunError("找不到该预设文件")
@@ -543,6 +870,12 @@ def _detail(home, data):
             and type(selected.get("version")) is int
         ):
             usage.append(dict(id=run, title=title, version=selected["version"]))
+    from .background import preview
+
+    live = preview(home / "presets" / ".audit.lock")
+    if live.get("id") == item["id"] and live.get("version") == item["version"]:
+        item["audit_receipt"] = live.get("receipt")
+    _legacy_labels(home, item)
     item.update(_contents(item, detail=True))
     return dict(item, versions=versions, usage=usage)
 
@@ -556,6 +889,9 @@ def _source(home, run):
     if not primary:
         raise RunError("请先完成项目核验并确认工程可导出")
     _, goals, roots = report._layout(folder, config)
+    # Read titles and display numbers from the same project view as the picker.
+    # The verified plan and manifest below remain the sole source of declarations.
+    claims, titles = _source_labels(home, run)
     entry = next(w for w, p in roots.items() if p == primary)
     manifest, records = {}, {}
     for w, root in roots.items():
@@ -593,9 +929,13 @@ def _source(home, run):
             statement=goal.get("statement", ""),
             children=goal.get("children", []),
         )
+        claim = claims.get(key, {})
+        if claim.get("display_id"):
+            available[key]["source_id"] = claim["display_id"]
         display = goal.get("display")
         title = (
-            goal.get("short_name")
+            titles.get(key)
+            or goal.get("short_name")
             or (display.get("label") if isinstance(display, dict) else display)
             or goal.get("title")
         )
@@ -693,8 +1033,9 @@ def _index(files, public):
                 section=info.get("section", ""),
                 statement=info.get("statement", ""),
             )
-            if info.get("short_name"):
-                b["short_name"] = info["short_name"]
+            for field in ("short_name", "source_id"):
+                if info.get(field):
+                    b[field] = info[field]
             blocks.append(b)
     if set(public) - seen:
         raise RunError("未定位公开声明 " + "、".join(sorted(set(public) - seen)[:3]))
@@ -756,7 +1097,7 @@ def _pins(home, root, source=None):
     return dest
 
 
-def environment(home, stage, selected):
+def environment(home, stage, selected, *, imports=None):
     """Only used in a temporary intake. ProofProject copies the pinned dependencies."""
     if not isinstance(selected, dict) or selected.keys() - {"id", "name", "version"}:
         raise RunError("请指定预设及版本")
@@ -769,6 +1110,28 @@ def environment(home, stage, selected):
     if cache:
         (entry / ".lake").mkdir()
         mount_directory(cache, entry / ".lake/packages")
+    if imports is not None:
+        # Freeze only published declarations and their audited public calls.
+        # A neighbouring theorem or an internal helper is not an audited node.
+        blocks = {b["name"]: b for b in record["blocks"] if b["public"]}
+        public = {}
+        for name, info in record["public"].items():
+            block = blocks[name]
+            signature = block.get("header") or info.get("header")
+            if signature and block["file"] == info["path"]:
+                public[name] = dict(
+                    file=Path(info["path"]).relative_to(record["entry"]).as_posix(),
+                    header=signature,
+                    kind=info["kind"],
+                    title=info.get("short_name") or name.rpartition(".")[2],
+                    statement=info.get("statement") or name,
+                    calls=sorted(set(block["refs"]) & record["public"].keys()),
+                )
+        if public:
+            imports.update(
+                public=public,
+                files={path: _digest(text.encode()) for path, text in record["files"].items()},
+            )
     return entry, {k: record[k] for k in ("id", "name", "version")}
 
 
@@ -838,6 +1201,7 @@ def _verify(home, src, record, *, progress, export=None):
         names = {b["name"] for b in record["blocks"]}
         for b in record["blocks"]:
             if b["public"]:
+                b["header"] = kernel_gate.header_hash(rows[b["name"]])
                 b["refs"] = sorted(set(rows[b["name"]]["refs"]) & names)
         return {
             name: (sorted(row["axioms"]), sorted(set(row["refs"]) & rows.keys()))
@@ -928,8 +1292,12 @@ def _curate(home, src, keys, mode, previous, suggested, *, progress, revision):
 
 
 def _organize(home, src, chosen, mode, name, previous, *, progress, revision):
-    if mode == "direct" and name and not previous and not revision:
-        return chosen, name, "", {}, None
+    if mode == "direct" and not revision:
+        # Naming and merging are local. Only an explicit arrangement or
+        # revision request authorizes a Curator turn.
+        if not name:
+            name = _text((src.config.get("title") or src.run)[:80], 80, "预设名")
+        return chosen, name, (previous or {}).get("summary", ""), {}, None
     result, usage = _curate(home, src, chosen, mode, previous, name, progress=progress, revision=revision)
     labels, allowed = {}, set(chosen)
     for section in result["sections"]:
@@ -1016,6 +1384,14 @@ def _make_version(previous, key, name, entry, files, public, blocks, summary, **
     )
 
 
+def _unchanged(previous, record):
+    # Ignore process metadata (timestamp, request, model usage, reuse counts).
+    # Changes to the organized headings/summary are real user edits.
+    return previous is not None and all(
+        record.get(k) == previous.get(k) for k in ("name", "entry", "files", "public", "summary")
+    )
+
+
 def _unique(db, name):
     if db.execute("SELECT 1 FROM versions WHERE slug=?", (_slug(name),)).fetchone():
         raise RunError("预设名称已存在，请改名或选择合并")
@@ -1055,8 +1431,11 @@ def _prepare(home, data, *, progress=lambda *a, **kw: None, revision=None, threa
     progress("closure", selected=len(chosen), name=name)
     key = previous["id"] if previous else secrets.token_hex(12)
     plan, files, public = _closure(src, chosen)
+    dependencies = set(plan["dependencies"])
     for info in public.values():
         info.update(section=labels.get(info["goal"], ""), run=src.run)
+        if info["goal"] in dependencies:
+            info["dependency"] = True
     blocks = _index(files, public)
     details = _selection_info(src, plan, blocks)
     progress("merge", dependencies=len(details["dependencies"]))
@@ -1079,28 +1458,43 @@ def _prepare(home, data, *, progress=lambda *a, **kw: None, revision=None, threa
         reused=reused,
         source_hash=src.fingerprint,
     )
+    unchanged = _unchanged(previous, version)
     progress("environment", declarations=len(blocks))
     _verify(home, src, version, progress=progress)
     public_blocks = {b["name"]: b for b in blocks if b["public"]}
     focus = [
-        dict(key=k, path=b["file"], line=b["line"], label=details["labels"][b["name"]])
-        for k in chosen[:3]
+        dict(
+            key=k,
+            path=b["file"],
+            line=b["line"],
+            label=details["labels"][b["name"]],
+            dependency=k in dependencies,
+        )
+        for k in (chosen[:2] + plan["dependencies"][:1] if dependencies else chosen[:3])
         for b in [public_blocks[src.available[k]["name"]]]
     ]
     # A pending preview is not a published preset. Expire unconfirmed content.
-    value = encode(dict(version=version, nonce=secrets.token_hex(16), thread=thread))
-    token = sha256(value.encode()).hexdigest()
-    expires = time.time() + 3600
-    with _db(home) as db:
-        if not previous:
-            _unique(db, name)
-        db.execute("DELETE FROM drafts WHERE expires<=?", (time.time(),))
-        db.execute("INSERT INTO drafts VALUES (?,?,?)", (token, expires, value))
+    token, expires = None, 0
+    if not (thread and unchanged):
+        value = encode(dict(version=version, nonce=secrets.token_hex(16), thread=thread))
+        token = sha256(value.encode()).hexdigest()
+        expires = time.time() + 3600
+        with _db(home) as db:
+            if not previous:
+                _unique(db, name)
+            db.execute("DELETE FROM drafts WHERE expires<=?", (time.time(),))
+            db.execute("INSERT INTO drafts VALUES (?,?,?)", (token, expires, value))
     return dict(
         details,
         id=key,
         name=name,
-        version=version["version"],
+        version=previous["version"] if unchanged else version["version"],
+        unchanged=unchanged,
+        summary_changed=bool(previous and previous.get("summary") != summary),
+        regrouped=sum(
+            previous["public"][name].get("section") != public[name].get("section") for name in reused
+        ),
+        public_count=version["count"],
         summary=summary,
         reused=reused,
         diff=version["diff"],
@@ -1119,7 +1513,9 @@ def _commit(db, record):
     if version == 1:
         _unique(db, record["name"])
     else:
-        _base(db, dict(id=record["id"], base=version - 1))
+        previous = _base(db, dict(id=record["id"], base=version - 1))
+        if not record.get("external") and _unchanged(previous, record):
+            return {field: previous[field] for field in ("id", "name", "version")}
     terms = _slug(
         " ".join(
             [
@@ -1127,7 +1523,7 @@ def _commit(db, record):
                 record["summary"],
                 *record["public"],
                 *(
-                    t.get("section", "") + " " + t.get("statement", "") + " " + t.get("short_name", "")
+                    " ".join(t.get(k, "") for k in ("section", "statement", "short_name", "source_id"))
                     for t in record["public"].values()
                 ),
             ]
@@ -1190,7 +1586,7 @@ def _restore(home, data):
         return _commit(db, item)
 
 
-def dispatch(home, data, *, progress=None):
+def dispatch(home, data, *, progress=None, cancel=None):
     if (
         not isinstance(data, dict)
         or not isinstance(data.get("action"), str)
@@ -1207,7 +1603,7 @@ def dispatch(home, data, *, progress=None):
             return preset_audit.dispatch(home, data)
         if action in ("systems", "install_mathlib"):
             if action == "install_mathlib":
-                _install_mathlib(home, progress)
+                _install_mathlib(home, progress, cancel)
             return dict(systems=_systems(home))
         if action == "list":
             return _list(home, data)

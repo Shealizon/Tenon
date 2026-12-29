@@ -163,8 +163,9 @@ def _cpu_ms():
 
 
 class Startup:
-    def __init__(self, home, progress):
+    def __init__(self, home, progress, previous=None):
         self.home, self.progress = home, progress
+        self.previous, self.seal = previous, None
         self.start, self.cpu = monotonic(), _cpu_ms()
         self.metrics = dict(cache="cold", claim_ms=0, copy_ms=0, import_ms=0)
         self.stage = None
@@ -180,6 +181,29 @@ class Startup:
             self.progress(stage, **self.metrics)
 
     def claim(self, source, dest):
+        if self.previous:
+            main, seal = self.previous
+            self.step("claim")
+            try:
+                valid = (
+                    main.resolve(strict=True) == main
+                    and _signature(main) == _signature(source)
+                    and _seal(main) == seal
+                )
+                if valid:
+                    _check_packages(source)
+                    _check_packages(main)
+            except _errors:
+                valid = False
+            if valid:
+                # Keep the live directory untouched until the guarded publish.
+                # An empty inventory only needs the three Lake input files.
+                dest.mkdir()
+                for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    shutil.copyfile(source / name, dest / name)
+                self.seal = seal
+                self.metrics.update(cache="existing")
+                return True
         slot = _slot(self.home)
         try:
             if (
@@ -200,6 +224,7 @@ class Startup:
                     _check_packages(source)
                     _check_packages(main)
                     main.rename(dest)
+                self.seal = r["seal"]
                 self.metrics.update(cache="warm", precheck_ms=r["timing"]["import_ms"])
                 return True
         except RunError:
@@ -215,6 +240,12 @@ class Startup:
         if self.metrics["cache"] == "cold":
             self.step("import")
             _probe(project)
+            self.step("seal")
+            try:
+                self.seal = _seal(project._workspace(project.environment))
+            except _errors:
+                # A local reuse receipt is optional and never a proof receipt.
+                self.seal = None
         self.step("ready")
         return self.metrics
 
@@ -298,7 +329,7 @@ def warm(home, *, progress=None, background=False):
             main = root / "main"
             timer.step("copy")
             copy_workspace(source, main, False)
-            copy_pinned_packages(source, main)
+            copy_pinned_packages(source, main, metrics=timer.metrics if os.name == "nt" else None)
             signature = _signature(main)
             if signature != _signature(source):
                 raise ValueError("environment changed")
@@ -379,8 +410,8 @@ def _background(home):
                 _failures[home] = result
 
 
-def prewarm(home):
-    """Non-blocking, offline refill after startup or a successful claim."""
+def prewarm(home, *, wait=False):
+    """Offline refill after startup or a successful claim. Only detached workers wait."""
     home = home_path(home)
     if status(home)["state"] not in ("empty", "deferred", "error"):
         return False
@@ -389,7 +420,10 @@ def prewarm(home):
             return False
         _failures.pop(home, None)
         _active[home] = dict(state="preparing", stage="environment")
-    threading.Thread(target=_background, args=(home,), name="mathlib-standby", daemon=True).start()
+    if wait:
+        _background(home)
+    else:
+        threading.Thread(target=_background, args=(home,), name="mathlib-standby", daemon=True).start()
     return True
 
 

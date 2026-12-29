@@ -30,6 +30,7 @@ from .codex import (
     _mismatch,
 )
 from .state import RunError
+from . import draft_intent
 from .tools import TOOLS
 
 
@@ -581,6 +582,25 @@ def _trim(history, budget):
     return old != len(history)
 
 
+def _review_context(schema, snapshot, history, changed, room):
+    """Keep the actual proposal exchange or expire it before a context reset.
+
+    A speculative flash snapshot can be discarded. Do not call it for an
+    outstanding review while the last complete request and response still fit.
+    """
+    narrowed = draft_intent.without_offer(schema)
+    if not narrowed:
+        return False, None
+    if not changed and history and sum(map(len, history[-1])) <= room:
+        return True, None
+    if not snapshot:
+        raise CodexError("确认上下文已失效，请重新读取任务", "invalid_request")
+    text, shape = snapshot()
+    if shape != narrowed:
+        raise CodexError("任务接口已更改，请重新读取任务", "invalid_request")
+    return False, (text, shape)
+
+
 class ApiClient:
     """One request per turn, no native action execution or automatic provider fallback."""
 
@@ -619,7 +639,10 @@ class ApiClient:
         snapshot=None,
         basic=False,
         delivery=False,
+        isolated=False,
     ):
+        if isolated and thread_id is not None:
+            raise CodexError("独立请求不能恢复已有会话", "invalid_request")
         _check(cancel, time.monotonic() + self.timeout)
         search = self.on_search is not None
         if search and (thread_id is not None or steer or images):
@@ -628,11 +651,15 @@ class ApiClient:
             config = connections.resolve(self.home, self.model)
         except RunError:
             raise CodexError("模型连接不可用", "model_unavailable") from None
-        body = _request(config, schema, effort, search)
-        if focus and basic and flash.enabled(config):
-            body["messages"][0]["content"] += (
-                "\n环境为基础 Lean，未安装 Mathlib。使用 Nat、Int 等原生类型名，不能用 ℕ、ℤ 或依赖 Mathlib 的策略。"
-            )
+        def request(shape):
+            body = _request(config, shape, effort, search)
+            if focus and basic and flash.enabled(config):
+                body["messages"][0]["content"] += (
+                    "\n环境为基础 Lean，未安装 Mathlib。使用 Nat、Int 等原生类型名，不能用 ℕ、ℤ 或依赖 Mathlib 的策略。"
+                )
+            return body
+
+        body = request(schema)
         if images and not supports_images(config):
             raise CodexError("模型不支持图片", "images_unavailable")
         if len(images) > 4 or any(
@@ -656,7 +683,7 @@ class ApiClient:
             config = dict(config, _go_session=thread)
 
         def persist():
-            if not search:
+            if not search and not isolated:
                 _store(self.cwd, thread, state)
 
         turn_id = None
@@ -684,7 +711,15 @@ class ApiClient:
         room = limit - len(_encode(body))
         # HTTP cannot accept a mid-flight steer. Leave later arrivals queued for the next turn.
         addition = steer() if steer else None
-        if focus and snapshot and thread_id is not None and flash.enabled(config) and not search:
+        reviewing, reset_review = _review_context(
+            schema, snapshot, history, bool(focus and focus != state.get("focus")),
+            room - len(prompt) - len(addition or "") - 128,  # Same reminder allowance as below.
+        )
+        if reset_review:
+            prompt, schema = reset_review
+            body = request(schema)
+            room = limit - len(_encode(body))
+        if not reviewing and focus and snapshot and thread_id is not None and flash.enabled(config) and not search:
             changed = focus != state.get("focus")
             incoming = len(prompt) + len(addition or "") + 128  # include the JSON reminder
             tail = flash.window(history, changed, incoming)
@@ -738,6 +773,8 @@ class ApiClient:
                 prompt = reminder + "\n" + prompt
         budget = max(0, room - len(prompt))
         trimmed = _trim(history, budget)
+        if reviewing and not history:
+            raise CodexError("缺少上一回合整稿提案，禁止确认", "invalid_request")
         template = hashlib.sha256(_encode(body).encode()).hexdigest()[:16]
         messages = body["messages"]
         # Delivery is a self-contained, read-only report with a different
@@ -764,7 +801,10 @@ class ApiClient:
             raise CodexError("请移除消息中的凭据", "invalid_request")
         if thread_id is None:
             persist()
-        emit("thread_started" if thread_id is None else "thread_resumed")
+        emit(
+            "thread_started" if thread_id is None else "thread_resumed",
+            **({"ephemeral": True} if isolated else {}),
+        )
         turn_id = uuid.uuid4().hex
         emit("turn_started", template=template)
         if trimmed:

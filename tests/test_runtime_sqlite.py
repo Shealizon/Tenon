@@ -5,9 +5,9 @@ import sqlite3
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
-from tenon_runtime.state import Journal, JournalOpenError
+from tenon_runtime.state import Journal, JournalBusy, JournalOpenError
 
 
 def io_error(name=None, code=None):
@@ -85,7 +85,7 @@ class JournalRetryTests(unittest.TestCase):
             self.assertEqual(exc.sqlite_errorname, "SQLITE_IOERR_LOCK" if phase == "begin" else None)
             self.assertEqual(self.sleep.call_args_list, [call(0.05), call(0.2)])
 
-    def test_permanent_errors_and_sqlite_busy_timeout_are_not_retried(self):
+    def test_connect_errors_and_permanent_errors_are_not_retried_as_writes(self):
         for error in (
             sqlite3.OperationalError("database or disk is full"),
             sqlite3.OperationalError("attempt to write a readonly database"),
@@ -113,6 +113,75 @@ class JournalRetryTests(unittest.TestCase):
         self.assertIs(raised.exception, error)
         self.sleep.assert_not_called()
         self.assertEqual(len(self.journal.events()), 1)
+
+    def test_real_reader_or_writer_releases_lock_and_body_runs_once(self):
+        for phase in ("begin", "commit"):
+            with self.subTest(phase=phase):
+                holder = self.connection()
+                holder.execute("BEGIN IMMEDIATE" if phase == "begin" else "BEGIN")
+                holder.execute("SELECT * FROM run").fetchall()
+                writer = self.connection()
+                writer.execute("PRAGMA busy_timeout=5")
+                calls = []
+
+                def release(_):
+                    self.assertEqual(writer.in_transaction, phase == "commit")
+                    self.assertEqual(len(calls), int(phase == "commit"))
+                    holder.rollback()
+
+                self.sleep.side_effect = release
+                with patch("sqlite3.connect", return_value=writer) as connect:
+                    with self.journal.connect(write=True) as db:
+                        calls.append(phase)
+                        db.execute("UPDATE run SET goal=goal||?", (phase,))
+                connect.assert_called_once()
+                self.assertEqual(calls, [phase])
+                self.assertTrue(self.journal.info()["goal"].endswith(phase))
+        self.assertEqual(self.journal.info()["goal"], "examplebegincommit")
+        self.assertEqual(self.sleep.call_count, 2)
+
+    def test_persistent_contention_rolls_back_and_pauses_before_next_dispatch(self):
+        from tenon_runtime.runtime import Supervisor
+
+        runner = Mock(db=self.journal)
+        holder = self.connection()
+        writer = self.connection()
+        writer.execute("PRAGMA busy_timeout=5")
+        runner._cycle.side_effect = lambda: self._blocked_turn(holder, writer)
+        Supervisor.run(runner)
+        runner._cycle.assert_called_once()
+        self.assertEqual(self.journal.info()["state"], "paused")
+        self.assertIn("数据库", self.journal.info()["detail"])
+        self.assertNotIn("task_queued", [e["kind"] for e in self.journal.events()])
+        self.assertEqual(self.sleep.call_count, 1)
+        self.journal.event("task_queued")
+        self.assertEqual([e["kind"] for e in self.journal.events()].count("task_queued"), 1)
+
+    def _blocked_turn(self, holder, writer):
+        holder.execute("BEGIN")
+        holder.execute("SELECT * FROM run").fetchall()
+        try:
+            with patch("sqlite3.connect", return_value=writer):
+                self.journal.event("task_queued")
+        except JournalBusy as exc:
+            self.assertEqual(exc.phase, "commit")
+            raise
+        finally:
+            holder.rollback()
+
+    def test_busy_after_commit_is_not_a_retryable_commit(self):
+        class AlreadyCommitted(sqlite3.Connection):
+            def commit(self):
+                super().commit()
+                raise sqlite3.OperationalError("database is locked")
+
+        with (
+            patch("sqlite3.connect", return_value=self.connection(AlreadyCommitted)),
+            self.assertRaisesRegex(sqlite3.OperationalError, "database is locked"),
+        ):
+            self.journal.event("test")
+        self.sleep.assert_not_called()
+        self.assertEqual([e["kind"] for e in self.journal.events()], ["prepared", "test"])
 
     def test_ambiguous_commit_is_never_replayed(self):
         with (

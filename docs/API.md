@@ -1,6 +1,6 @@
 # Tenon 工作区与 Agent API
 
-本机用户可直接通过 `tenon_runtime.Workspace` 管理工作区。项目参与者可以通过 `tenon call` 或 `tenon_runtime.Session` 操作同一运行。两个入口共用[工具目录](../tenon_runtime/tools.py)、[授权规则](../tenon_runtime/roles.py)和[执行逻辑](../tenon_runtime/session.py)。本文示例适用于 `tenon-lean 0.22.0`，启动、预算、等待和恢复见 [CLI](CLI.md)。
+本机用户可直接通过 `tenon_runtime.Workspace` 管理工作区。项目参与者可以通过 `tenon call` 或 `tenon_runtime.Session` 操作同一运行。两个入口共用[工具目录](../tenon_runtime/tools.py)、[授权规则](../tenon_runtime/roles.py)和[执行逻辑](../tenon_runtime/session.py)。本文示例适用于 `tenon-lean 0.23.0`，启动、预算、等待和恢复见 [CLI](CLI.md)。
 
 - [本机工作区与角色会话](#本机工作区与角色会话)
 - [管理接口速查](#管理接口速查) · [异步任务与恢复](#异步任务与恢复)
@@ -83,6 +83,8 @@ with (home / name).open("xb") as out:
 | `connection.authorize` | 使用 `connection.list` 返回的连接 `id` 和当前 `version` 显式请求授权。macOS 复查新进程的访问权限后返回公开的连接列表。拒绝时由用户决定何时重试，禁止轮询此操作 |
 | `connection.discover`、`connection.codex_refresh` | 前者只读探测。后者传 `connection.list` 的 `version`，检测当前 Codex 账号并更新模型与思考强度列表。返回格式与 `connection.list` 一致。失败保留上次结果，不自动切换已选模型 |
 | `settings.show`、`connection.list`、`collection.list` | 分别查新项目默认值、模型连接和项目分组。连接及分组写操作传最新 `version`。永久清理先 `purge.preview`，经明确确认后在同一个 `Workspace` 实例用返回的 `token` 调 `purge.confirm` |
+| `feedback.issue`、`feedback.write` | 前者传 `id` 读取讨论或传 `search` 检索。后者创建时提供 `title` 和 `detail`，更新时带上 `id` 和刚读取的 `revision`。详见[反馈协作](Feedback.md#参与讨论)。 |
+| `pilot.settings` | 传 `thread` 查看当前对话。若返回 `settings.transfer`，向用户说明新连接及历史文字的使用范围，取得明确确认后将该对象和当前连接下的 `session_model`、`session_effort` 一起传回。设置、对话或最后一条消息变化时请重新确认。 |
 | `pilot.send`、`pilot.read` | `message` 为问题。续聊传 `thread`，提供稳定的 `request_id` 支持重试。主页省略 `run`，项目对话每次传原 `run`。`pilot.search` 用 `query` 搜索命题。确认委托用 `pilot.confirm_draft` 加 `thread` 与最新卡片的 `proposal`，默认暂停 |
 | `reference.list`、`reference.batch` | 省略 `run` 使用全局库。项目批次需显式指定运行。`reference.identify` 用 `text` 拆分题录。`reference.copy` 用 `id` 和 `**{"from": "@library"}` 复制到项目。见 [批次动作和重试](CLI.md#资料批次) |
 | `library.list`、`library.read` | `blocks[].id` 指向项目的声明块。`library.source`、`library.definitions` 按 `goal` 取源码或定义。`preset.list` 列出共享预设，传 `run` 可查看项目使用的版本 |
@@ -91,6 +93,10 @@ with (home / name).open("xb") as out:
 | `delivery.axioms`、`delivery.note` | 前者读取交付证据和公理路径。后者要传匹配的 `fingerprint`，会调用 Owner 补写缺失的说明。整轮验收用 `Session.call("delivery.show")` 的 `accepted` 判断 |
 
 **项目模型。** 新建时可用 `models.default` 和 `efforts.default` 设置项目默认值，用同名角色键单独指定模型和强度。未修改的系统角色配置会随项目保存。已创建的项目用 `project.models` 提交 `changes` 和 `efforts`，其中角色模型设为 `null` 表示跟随项目，`changes.default=null` 重新载入当前系统模型。所有角色受同一连接约束。已结束项目仅展示最后保存的配置，历史请求以日志为准。
+
+**证明依赖。** `project.snapshot` 的 `proof_dependencies` 单独列出已核验的复用节点和调用边。使用预设创建的项目会固定版本、源码摘要与公开声明，核验时核对实际调用的模块及签名。匹配的节点含 `preset`，可用 `project.graph` 双向追踪并通过 `library.source` 查看源码。复用节点只读，不计入委托目标。旧项目缺少调用记录时不会按名称补边。
+
+Pilot 的模型切换边界、授权与上下文范围见[模型接入与会话切换](Pilot-connections.zh-CN.md)。
 
 **主页命题链接。** Pilot 用 `[[project:RUN_ID:claim:KEY]]` 引用项目命题。客户端按每条消息的 `claim_refs` 生成跳转。项目内仍用 `[[claim:KEY]]`。主页旧消息仅在其来源项目均可查阅且命题唯一时提供链接。
 
@@ -102,7 +108,7 @@ with (home / name).open("xb") as out:
 | --- | --- | --- |
 | `pilot.send`、`pilot.organize` | `pilot.read` 传 `thread=receipt["thread"]["id"]`。项目内等待要保留 `run` | `status` 为 `idle` 或 `error` 时返回。检查 `error` 和最后一条 Pilot 消息，操作卡仍需确认 |
 | `reference.batch`、`reference.batch_retry` | `reference.batch_status` 传 `job=receipt["job"]`，等待使用同一资料库 `run` | `state` 为 `completed` 时逐项检查，`interrupted` 可按原 `job` 恢复未完成项 |
-| `preset.audit` | `preset.audit_status`，查询和等待均传原 `id`、`version`。同一工作区同时只核验一个预设 | 查看 `state`、`mode`、`errors` 和 `rows`。系统环境 `ready`、指定声明通过和全工程通过各有不同范围 |
+| `preset.audit` | `preset.audit_status`，查询传原 `id`、`version`。可用 `receipt` 查询同一快照的指定核验记录，省略时返回最新一次及 `history` 摘要。同一工作区同时只核验一个预设 | 查看 `state`、`mode`、`errors` 和 `rows`。系统环境 `ready`、指定声明通过和全工程通过各有不同范围 |
 
 以上三种查询结果本身也可以传给 `wait`。`project.create`、`project.control` 等操作独立通过项目快照或 `tenon wait --run ID` 跟踪。下例接续上面的脚本，重新打开工作区核验基础 Lean 环境。
 
@@ -307,7 +313,7 @@ CLI 为 `--token-out` 独占创建权限为 `0600` 的新文件。Python 的 `ac
 | 操作 | 工具与约定 |
 | --- | --- |
 | 接件 | `scope.show` 读取委托，未固定时可能返回 `null`。`scope.assign` 固定一次 `items`、`assumptions`、`instruction`。新建并启用自动接件的项目中，每项含 `goal`、`statement`、`start`、`end` 和可选 `short_name`。TeX 行号从 1 起，两端均包含，无 TeX 时填两个 0。已有计划传空数组 |
-| 规划 | `plan.show` 返回 `goals`。`plan.next`、`plan.check` 和 `verify.status` 返回含 `state`、`ready`、`blocked` 的报告。`task.context` 读取目标与工作区，`view="parent"` 支持 `offset` |
+| 规划 | `plan.show` 返回 `goals`。`plan.next`、`plan.check` 和 `verify.status` 返回含 `state`、`ready`、`blocked` 的报告。`task.context` 读取目标与工作区，`view="parent"` 支持 `offset`。本项规划者可用 `view="history"`、`query` 和 `offset` 分页查找允许的历史候选 |
 | 建图 | `plan.split` 提交 `via` 和 `children`，`extend=true` 追加直接依赖。新目标给 `id`、`statement`，已有目标复用 ID。`plan.bind` 用 `ref="工作区#节点ID"` 绑定已有证明 |
 | 固定声明 | `proof.declare` 接受 `file`、`decl`、`header` 及可选 `modules`。声明头以 `:= by` 结束。`plan.route` 可同时登记一层声明与依赖 |
 | 分工 | `task.assign` 将已固定声明且当前可证明或合成的任务交给 `agent`，附 `instruction`。`task.release` 交回尚未提交的分工并保留草稿。`task.propose` 提交建议，`task.block` 和 `task.resume` 登记或解除阻碍 |
@@ -321,13 +327,24 @@ CLI 为 `--token-out` 独占创建权限为 `0600` 的新文件。Python 的 `ac
 
 `plan.route` 的 `children` 是完整的本层依赖列表，`steps` 是文字步骤数组，`via` 说明如何合成。已有目标可直接用 ID，新增目标可以携带 `target`，其中包含 `workspace`、`file`、`decl`、`header`。修订路线还需 `reason`。已有声明保持原接口。外部调用 `plan.route`、`task.refute`、`plan.replan` 需要整轮 Manager 权限。
 
+派工前，分层 Manager 可在 `task.context` 的 `manager.matching_statements` 查到同工作区内参数和结论文本相同的已核验声明。Prover 在 `matching_statements` 查看同类提示。键为当前目标 ID 或 `工作区#节点ID`，值为声明全名，最多三项。提示只比较声明文本。核对导入、作用域和类型后，可用 `leanblock.use(decl=全名)` 导入。提交仍检查当前证据、实际调用和全部指定依赖。
+
+同一草稿可用 `leanblock.use(decls=["Main.a", "Main.b"], revision=当前版本, base=当前基准)` 一次新增 1 至 8 个同工作区已核验全名。只填新增项，与 `decl` 二选一。累计最多 8 项。可选的 `revision` 和 `base` 均对应导入前的草稿。任一项无效则整批不写，成功只增加一个版本，需要重新试检。
+
 ## 并发更新与错误恢复
 
 从检查点恢复时，Tenon 根据 Lake 的库声明校正尚未发布的自动模块，并同步更新对应的导入和下游检查。库名不明确时需指定实际的库名。手写的下游检查、已发布的证明和固定接口会保留。修复声明后仍需通过原有核验流程。
 
+`stall_assessed` 记录调度资格、有效工作时间、不同退回候选数和最近进展事件。计划中的单项障碍不直接决定运行状态。详见[运行停滞与任务等待](RuntimeProgress.zh-CN.md)。
+
 读取运行日志时，`interface_repaired` 记录声明环境的修复，`branch_reopened` 记录分支恢复。新日志使用 `issue_handled` 表示重新派工、等待、改线或仍然受阻。只有 `issue_resolved` 且 `action=verified` 才表示相应目标和问题来源均已通过核验。旧日志中的 `issue_resolved` 可能只记录了一次派工。项目整体验收以 `verified` 和交付记录为准。
 
 **把 `revision` 和 `base` 成对传递。** 前者标记草稿修订，后者标记声明、依赖与编译环境。预览的 `text` 含完整上下文，`first_proof_line` 标出证明正文的起始行。传给 `proof.edit` 的 `proof` 只含正文。多模块候选还需提供 `parts`，每项为 `{"decl":"完整声明名","body":"正文"}`。
+
+`proof.read` 有两种需要先处理的只读状态。
+
+- 返回 `deferred` 时，原辅助稿在其中保留，`deferred.premises` 列出未完成的前提。条件预览只使用主稿。前提完成后重读草稿，核对并重新试检全部正文。
+- 返回 `unavailable_reuse` 时，列表中的声明缺少当前可用的核验证据。此时原稿仍可读，`text` 为空，`first_proof_line` 为 `null`。重新核验依赖后再读取。若明确要撤回本稿增加的全部辅助声明和复用项，可用 `leanblock.reset`。
 
 1. 读取 `proof.read`。若 `stale=true`，先刷新 `task.context` 和相关声明，再按新输入保存全部正文。
 2. 将读到的 `revision`、`base` 传给 `proof.edit(check=True)`。保存先于试检。即使 `check.ok=false` 也可能已有新修订，继续使用返回版本。检查 `diagnostics`、`first_goal`、`error_region` 或 `interface_error`，必要时修复声明依赖。
@@ -355,3 +372,28 @@ tenon delivery show --run "$id" --json
 在本地使用 `ws.call("delivery.axioms", run=run)` 读取传递公理审计。核对 `checked` 和 `total`，再检查各项的 `custom`、`sorry` 和 `paths`。摘要路径的末步可能包含间接引用。
 
 按需调用 `ws.call("delivery.axioms", run=run, goal=goal, axiom="Classical.choice", fingerprint=report["fingerprint"])`，获得一条从交付声明到指定公理的最短引用路径。路径与 `revision` 和 `fingerprint` 对应。每一步的 `source` 标明所属工程或依赖，`via` 表示上一项在类型、证明、定义体或构造子中引用了当前项。路径描述具体实现中的引用，无法据此断言该公理在数学上必需。若本机不支持隔离检查或缺少匹配版本的编译产物，仍可读取审计摘要。
+
+带 `fingerprint` 的路径查询仅检查所选目标，缓存未命中时返回 `unavailable="cache"`。用户选择本地复核后，以相同参数追加 `rebuild=True`。复核期间，同一工作区进程内可用 `ws.call("delivery.axiom-status", run=run, goal=goal, fingerprint=report["fingerprint"])` 读取 `progress`，未运行时为 `None`。重试时仅在来源、工具链和依赖仍匹配时复用上次隔离编译的完整模块。此操作不会调用模型或改变验收记录。
+
+已通过核验的目标在工作区的 `cache/axiom-paths` 保存本地路径记录，最多 256 份，每份最多 128 KiB。记录只供查阅，不参与验收。重启或兼容升级后，交付、核验记录、源码、Lean、依赖和提取程序仍匹配时可复用，`reused` 与 `traced_at` 标明来源和提取时间。清除此目录不影响证明。
+
+省略 `goal` 可找回当前项目、交付指纹和进程内的手动复核。仅当 `progress.manual` 为真且含 `check` 时，可用 `ws.call("delivery.axiom-cancel", run=run, goal=progress["goal"], fingerprint=report["fingerprint"], check=progress["check"])` 请求中止。相同目标的各公理路径共享这一次复核，关闭页面不取消。过期标识不能中止下一次请求，正式核验独立运行。
+
+
+### 本地项目备份与分享
+
+交互式工作区的所有者可以直接在 Python 中使用 `tenon_runtime.transfer`，无需面板。项目运行中需先暂停。用私有临时文件接收导出，成功后保存到目标位置。
+
+```python
+from tempfile import TemporaryFile
+from tenon_runtime import transfer
+
+with TemporaryFile() as stream:
+    digest = transfer.package(home, run, out=stream)
+    result = transfer.unpack(other_home, stream, expected=digest)
+    copied_run = result["id"]
+```
+
+`out` 为可读写且可定位的空二进制文件，返回 SHA-256 字符串。省略 `out` 的旧接口只返回不超过 128 MiB 的字节串。文件流支持最多 2 GiB，展开后最多 8 GiB 和 32,768 个条目。保留历史计量和验证记录，排除构建缓存、Git 元数据、模型会话和本机登录配置。完整备份预检可返回原项目名 `source_title`。新版将名称保存在 `tenon.json` 的 ZIP 条目注释中，受整包摘要保护，导入时与项目配置核对。旧包只读预览的数据库上限为 64 MiB，配置上限为 1,048,576 个字符，超出时省略名称。完整备份含私人对话、附件和日志，请仅向可信方提供。导入不启动 Lean 或模型，续跑仍需目标工作区配置相应依赖和账号。
+
+用 `transfer.available(home, run)` 查询可分享内容。给 `package` 传入非空 `parts` 生成只读 ZIP，可选 `request`、`lean`、`results`、`references`、`chat` 和 `log`。`unpack(..., readonly=True)` 只校验只读包，返回 `shared`、`files`、`bytes` 和校验后的相对文件名 `entries`，不会登记可续跑的项目。PDF 原件和同名提取文本属于一份资料，文件数量按两项统计。跨设备导入需从可信来源另行取得完整摘要，摘要匹配不证明工程安全。

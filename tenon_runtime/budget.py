@@ -175,11 +175,16 @@ def _go_connection(home, model):
     return None
 
 
-def _source(go):
-    # Bind cached limits to the account. Never persist a keychain reference.
+def _source(go, home):
+    # Old clients use a non-null quota_source as the Go window discriminator.
     if go:
         return sha256(f"{go['id']}:{go.get('key_id')}".encode()).hexdigest()
-    return None  # Original Codex journals have no source field.
+    account = connections.account_ref(home) if home else None
+    return account if account and account.startswith("codex:") and account != "codex:local" else None
+
+
+def _recorded_source(meter):
+    return meter.get("quota_source") or meter.get("quota_account")
 
 
 def snapshot(db, config=None, *, home=None, pricing=None):
@@ -196,7 +201,7 @@ def snapshot(db, config=None, *, home=None, pricing=None):
         except RunError:
             pass  # A deleted connection must not make a project unreadable.
     provider = "opencode-go" if go else None if api_only or pricing is not None else "codex"
-    current = bool(provider) and m.get("quota_source") == _source(go)
+    current = bool(provider and m["windows"]) and _recorded_source(m) == _source(go, home)
     fresh = current and _fresh(m)
     floor = config.get("min_remaining_percent") if provider else None
     tokens = m["tokens"]
@@ -300,11 +305,11 @@ def reset(config):
         meter.pop("quota_retry", None)
 
 
-def admit(db, name, *, pricing=None):
+def admit(db, name, *, pricing=None, home=None):
     config = _read(db)
     meter = _meter(db, config)
     # Keep the saved reserve even when the project uses a metered API.
-    view = snapshot(db, config, pricing=pricing)
+    view = snapshot(db, config, pricing=pricing, home=home)
     floor = view["min_remaining_percent"] if view["quota_provider"] else None
     if view["reason"]:
         raise BudgetExhausted(view["reason"])
@@ -375,13 +380,14 @@ def local_denial(data):
     )
 
 
-def observe(db, name, kind, data):
+def observe(db, name, kind, data, *, home=None):
     config = _read(db)
     meter = _meter(db, config)
     active = meter["active"]
     if kind == "rate_limits":
-        if meter.pop("quota_source", None):
-            meter.update(windows=[], checked=None)
+        source = _source(None, home)
+        if _recorded_source(meter) != source:
+            meter.update(windows=[], checked=None, quota_source=None, quota_account=source)
         # Notifications can update just one of several account windows.
         windows = {w["name"]: w for w in meter["windows"]}
         for w in data["windows"]:
@@ -418,7 +424,10 @@ def observe(db, name, kind, data):
             active[name] = "rejected"
     elif kind == "turn_started" and active.get(name) == "requested":
         active[name] = "started"
+        if home:
+            meter["last_account"] = connections.account_ref(home, admitted=True)
     elif kind == "token_usage":
+        data["charged_tokens"] = 0
         # Advance even for chat. A resumed automatic thread may share its
         # cumulative baseline with a preceding manual turn.
         thread, total = data["thread_id"], data["total"]
@@ -438,7 +447,9 @@ def observe(db, name, kind, data):
                 else:
                     data["api_cents"] = charge
                     meter["api_cents"] += charge
-            meter["tokens"] += total - (last[0] if last else 0)
+            # Journal the actual debit, including zero for duplicates and manual turns.
+            data["charged_tokens"] = total - (last[0] if last else 0)
+            meter["tokens"] += data["charged_tokens"]
             active[name] = "metered"
     else:
         return
@@ -485,8 +496,8 @@ def refresh(journal, executable, *, wait=time.sleep, manual=False):
             required = manual or config.get("min_remaining_percent")
             if not go and not required:
                 return
-            source = _source(go)
-            if before.get("quota_source") == source and _fresh(before):
+            source = _source(go, journal.home)
+            if _recorded_source(before) == source and _fresh(before):
                 return
             if not required and before.get("quota_retry", 0) > time.time():
                 return
@@ -503,7 +514,9 @@ def refresh(journal, executable, *, wait=time.sleep, manual=False):
                 return
             meter = _meter(db, config)
             stamp = time.time()
-            if windows and not go and meter.get("quota_source") is None and meter.get("revision") != revision:
+            if windows and not go and source != _source(None, journal.home):
+                raise RunError("账号已切换，请重新读取订阅额度")
+            if windows and not go and _recorded_source(meter) == source and meter.get("revision") != revision:
                 # In-flight turns can lower the balance during a refresh.
                 current = {w["name"]: w for w in windows}
                 for w in meter["windows"]:
@@ -514,7 +527,13 @@ def refresh(journal, executable, *, wait=time.sleep, manual=False):
                         current[w["name"]] = {**(prior or {}), **w}
                 windows = list(current.values())
             if windows and _fresh(dict(windows=windows, checked=stamp)):
-                meter.update(windows=windows, observed_at=int(stamp), checked=stamp, quota_source=source)
+                meter.update(
+                    windows=windows,
+                    observed_at=int(stamp),
+                    checked=stamp,
+                    quota_source=source if go else None,
+                    quota_account=None if go else source,
+                )
                 meter.pop("quota_retry", None)
                 _save(db, config)
                 record(db, "rate_limits", windows=windows, source="account", duration_ms=elapsed)

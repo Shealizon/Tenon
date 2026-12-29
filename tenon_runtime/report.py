@@ -9,7 +9,132 @@ from . import budget, connections
 from .proof import META, write
 from .scheduling import effective_mode
 from .scope import delivery, management_log
-from .state import LIVE
+from .state import LIVE, RUN_ID
+
+
+# Reporting only. Budget checks keep using the unmodified cumulative meter.
+_USAGE = ("turns", "tokens", "cents")
+
+
+def _legacy_prefix(db, key, source, totals):
+    """Trust old copy attribution only when the journal reconciles with all three counters."""
+    parts, threads = {}, {}
+    for event, kind, raw in db.execute("""SELECT id,kind,data FROM events
+            WHERE kind IN ('model_request','chat_request','token_usage') ORDER BY id"""):
+        row = json.loads(raw)
+        origin = row.get("run_id")
+        if kind == "chat_request" or not isinstance(origin, str) or not RUN_ID.fullmatch(origin):
+            return None
+        if origin not in parts:
+            parts[origin] = dict(id=origin, turns=0, tokens=0, cents=0)
+        elif origin != next(reversed(parts)):
+            return None
+        part = parts[origin]
+        part["through"] = [1, event]
+        if kind == "model_request":
+            part["turns"] += 1
+        else:
+            thread, total = row["thread_id"], row["total"]
+            previous = threads.get(thread, 0)
+            threads[thread] = max(total, previous)
+            part["tokens"] += row.get("charged_tokens", max(0, total - previous))
+            part["cents"] += row.get("api_cents", 0)
+    if any(sum(p[k] for p in parts.values()) != totals[k] for k in _USAGE):
+        return None
+    if key in parts and key != next(reversed(parts)):
+        return None
+    parts.pop(key, None)
+    if source not in parts or source != next(reversed(parts)):
+        return None
+    return list(parts.values())
+
+
+def usage_segments(db, key, config):
+    """One append-only segment per origin, including prefixes retained after a project is deleted."""
+    meter = config.get("meter") or {}
+    turns = config.get("charged_turns", 0)
+    invalid = not isinstance(meter, dict) or any(
+        type(n) is not int or n < 0 for n in (turns, meter.get("tokens", 0), meter.get("api_cents", 0))
+    )
+    if invalid:
+        turns, meter = 0, {}
+    totals = dict(
+        turns=turns,
+        tokens=meter.get("tokens", 0),
+        cents=meter.get("api_cents", 0),
+        partial=bool(invalid or meter.get("incomplete") or turns and not meter),
+        cost_partial=bool(meter.get("api_incomplete")),
+    )
+    # A commission revision starts event IDs over but retains the meter.
+    end = [config.get("revision", 1), db.execute("SELECT coalesce(max(id),0) FROM events").fetchone()[0]]
+    own = dict(id=key, through=end, **{k: totals[k] for k in _USAGE})
+    prefix = config.get("usage_prefix", [])
+    source = config.get("duplicated_from") or config.get("restored_from")
+    try:
+        if source and "usage_prefix" not in config:
+            prefix = _legacy_prefix(db, key, source, totals)
+        if not isinstance(prefix, list) or (source and not prefix):
+            raise ValueError
+        if prefix and prefix[-1]["id"] not in (source, config.get("restored_from")):
+            raise ValueError
+        seen, last = {key}, [1, 0]
+        for p in prefix:
+            if (
+                not RUN_ID.fullmatch(p["id"])
+                or p["id"] in seen
+                or p.get("uncertain")
+                or not isinstance(p["through"], list)
+                or len(p["through"]) != 2
+                or any(type(n) is not int or n < 0 for n in p["through"])
+                or not last <= p["through"] <= end
+                or any(type(p[k]) is not int or not 0 <= p[k] <= own[k] for k in _USAGE)
+            ):
+                raise ValueError
+            seen.add(p["id"])
+            last = p["through"]
+            for k in _USAGE:
+                own[k] -= p[k]
+        return totals, [*prefix, own]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        # Never infer shared history from equal titles, dates or usage alone.
+        return totals, [dict(id=key, through=end, uncertain=True, **{k: totals[k] for k in _USAGE})]
+
+
+def delivery_status(data):
+    """Keep portable report headings and filenames on the same evidence boundary."""
+    if data["integrity"]:
+        return "review", "当前工程待复核"
+    if data["accepted"]:
+        return "verified", "已通过 Lean 核验"
+    if data.get("verdict") == "refuted":
+        return "refuted", "原命题已证伪 · 否定命题已核验"
+    return "progress", "阶段记录 · 整体验收未通过"
+
+
+def cumulative_usage(data):
+    scope = data.get("usage_scope")
+    if not scope:
+        return ""
+    detail = "本版" if scope == "revision" else "可追溯的"
+    calls, tokens = data.get("charged_calls"), data.get("cumulative_tokens")
+    budget = f"{calls:,} 次" if calls is not None else "未知"
+    recorded = f"{tokens:,}" if tokens is not None else "未知"
+    if tokens is not None and data.get("meter_incomplete"):
+        recorded = "至少 " + recorded
+    return f"请求尝试和 Token 明细仅含{detail}记录。累计计入预算 {budget}，累计 Token {recorded}。"
+
+
+def fork_usage(fork):
+    """Metered requests only. No source IDs or speculative attribution in portable reports."""
+    if not fork:
+        return ""
+    if fork.get("uncertain"):
+        return "自动请求的继承与新增用量无法分离。"
+    return (
+        ("仅含已记录用量。" if fork.get("partial") else "")
+        + f"自动请求　继承 {fork['inherited_turns']:,} 次、{fork['inherited_tokens']:,} Token，"
+        f"新增 {fork['turns']:,} 次、{fork['tokens']:,} Token。"
+    )
 
 
 def budget_snapshot(db):
@@ -271,7 +396,7 @@ def model_stats(conn, state, slots):
     setup = prepared = None
     busy_ms = accepted = slot_adjustment = 0
     models, threads, metered, totals = set(), set(), set(), {}
-    local_denials = set()
+    local_denials, started_turns = set(), {}
     incomplete = False
     current, finished, groups, misses = {}, {}, {}, []
     generation = 0
@@ -317,6 +442,8 @@ def model_stats(conn, state, slots):
                 threads.add(thread)
             if e["kind"] == "turn_started" and thread and e["agent"] in current:
                 call = current[e["agent"]]
+                if usage.get("turn_id"):
+                    started_turns[call["event"]] = (thread, usage["turn_id"])
                 call.update(
                     thread=thread,
                     template=usage.get("template"),
@@ -472,6 +599,14 @@ def model_stats(conn, state, slots):
         model_cost=model_cost,
         performance=metrics,
         calls=requests,
+        blocked_calls=len(local_denials),
+        # A local denial has known zero usage. No receipt for a started
+        # turn is a separate issue. Never estimate missing tokens.
+        missing_usage_calls=(
+            sum(turn not in metered for key, turn in started_turns.items() if key not in local_denials)
+            if state not in LIVE and len(started_turns.keys() | local_denials) == requests
+            else None
+        ),
         unknown_calls=unknown,
         pending_calls=pending,
         failed_calls=sum(not c["success"] and not c["interrupted"] for c in times),
@@ -609,6 +744,8 @@ def review(db):
         for b in db.rows("SELECT data FROM events WHERE kind='background_built' ORDER BY id")
     ]
     managers, issues = management_log(db)
+    route_review = []
+    receipt = delivery(db, route_review=route_review)
     usage, requested = _usage(db)
     return dict(
         id=row["id"],
@@ -626,7 +763,8 @@ def review(db):
         integrations=integrations,
         conflicts=conflicts,
         conditions=conditions,
-        delivery=delivery(db),
+        delivery=receipt,
+        route_review=route_review,
         statement=goals[row["goal"]]["statement"],
         source=row["source"],
         project=str(db.project),
@@ -880,6 +1018,10 @@ def markdown(result):
         lines.extend(["", "## 决策", ""])
         for item in result["decisions"]:
             lines.append(f"- D-{item['id']:03d} {item['state']}　{item['question']} {item['note'] or ''}")
+    if result.get("route_review"):
+        from .route_review import render
+
+        lines.extend(render(result["route_review"]))
     if result["invalid_actions"] or result["failed_calls"]:
         lines.extend(["", "## 调度诊断", ""])
         for reason in result["invalid_actions"]:
@@ -891,7 +1033,7 @@ def markdown(result):
         lines.append("上次验收后证据或委托发生变化，当前结果需重新核验。")
     elif result["state"] == "completed":
         lines.append("所选目标已闭合。本次只对本轮选定范围作结论。")
-    elif result["state"] == "blocked" and result["delivery"]["all_answered"]:
+    elif result["state"] in ("blocked", "paused") and result["delivery"]["all_answered"]:
         lines.append("每项均已判定。原命题中有反驳证据，不能报告原目标全部证成。")
     else:
         for kind in ("ready", "blocked"):
@@ -916,9 +1058,11 @@ def delivery_markdown(data, *, heading=True):
                 "",
             ]
         )
-    verdict = "通过" if data["accepted"] else "未通过"
+    verdict = "原目标整体验收通过" if data["accepted"] else "原目标整体验收未通过"
+    if data.get("all_answered") and data.get("counts", {}).get("refuted"):
+        verdict = "已完成判定，原命题有证伪结果"
     lines += [
-        f"**原目标整体验收{verdict}**　运行状态 {data['state']}，共 {len(data['items'])} 项。",
+        f"**{verdict}**　共 {len(data['items'])} 项。",
         "验收依据为本轮计划、Lean 声明和实际引用。原文覆盖与语义对应需另行判断。",
         "",
     ]
@@ -930,8 +1074,11 @@ def delivery_markdown(data, *, heading=True):
     if data.get("reuse"):
         lines.append("")
     labels = {"proved": "已证", "refuted": "已反驳", "blocked": "受阻", "pending": "待办"}
+    from .graph import paper_id
+
     for entry in data["items"]:
-        lines.append(f"- **{labels[entry['status']]}**　{entry['statement']}")
+        tag = paper_id(entry)
+        lines.append(f"- **{tag + ' · ' if tag else ''}{labels[entry['status']]}**　{entry['statement']}")
         lines.append(f"  - {entry['goal']}　{entry.get('source', '')}")
         e = entry["evidence"]
         if e:

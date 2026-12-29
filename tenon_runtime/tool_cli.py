@@ -25,6 +25,7 @@ def add_tools(commands, base):
     data.add_argument("--args", default="{}", help="参数对象，默认 {}")
     data.add_argument("--input", help="参数文件，- 表示读取标准输入")
     groups = {}
+    exclusive = {"lean.search": ("query?", "queries?"), "leanblock.use": ("decl?", "decls?")}
     for name, spec in TOOLS.items():
         group, verb = name.split(".")
         if group not in groups:
@@ -38,7 +39,8 @@ def add_tools(commands, base):
             argument_default=argparse.SUPPRESS,
         )
         sub.set_defaults(tool_name=name)
-        terms = sub.add_mutually_exclusive_group(required=True) if name == "lean.search" else None
+        alternatives = exclusive.get(name)
+        terms = sub.add_mutually_exclusive_group(required=True) if alternatives else None
         for key, kind in TOOLS[name].parameters.items():
             fields = {"required": not key.endswith("?")}
             if kind is bool:
@@ -49,7 +51,7 @@ def add_tools(commands, base):
                 fields.update(type=json.loads, help="JSON 数组或对象")
             else:
                 fields["type"] = kind
-            target = terms if terms and key in ("query?", "queries?") else sub
+            target = terms if terms and key in alternatives else sub
             target.add_argument("--" + key.rstrip("?").replace("_", "-"), **fields)
 
     return groups

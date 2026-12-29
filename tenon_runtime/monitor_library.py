@@ -6,7 +6,7 @@ No ProofProject session, writer lock, recovery or Lean process is opened.
 """
 
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime
 from functools import lru_cache
 from hashlib import sha256
@@ -14,17 +14,20 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
 from threading import Lock
+from typing import NamedTuple, Optional
 
-from tenon.portable import local_file_stat, open_local
+from tenon.portable import file_change_token, local_file_stat, open_local
 from .declarations import MODULE, ProofError, conditional_source, extend_target, outputs, render
-from .proof import LAKE_FILES, condition_imports, draft_base, preview_imports
+from .proof import LAKE_FILES, PENDING, condition_imports, draft_base, preview_imports
 from .lean_index import parse_module, resolve_refs
-from .monitor_data import _SECRET, _conditional_results, _current_premises, _json, _read
-from .state import RunError
+from .monitor_data import _SECRET, _conditional_results, _current_premises, _json, _local_owner, _read
+from .state import RunError, check_database, encode
 
 
+_WINDOWS = os.name == "nt"
 _MB = 1024 * 1024
 _MAX_BLOCKS = 16000
 _HEX = re.compile(r"[0-9a-f]{64}")
@@ -44,26 +47,53 @@ def _identity(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def _file_identity(fd, info):
+    stamp = _identity(info)
+    if not _WINDOWS:
+        return stamp
+    # Windows ctime may be creation time. Use the same open-handle change
+    # token as the PDF reader. If unavailable, bind the cache to the bytes.
+    token = file_change_token(fd, info)
+    if token is None:
+        digest = sha256()
+        remaining = info.st_size
+        while remaining:
+            chunk = os.read(fd, min(remaining, _MB))
+            if not chunk:
+                raise RunError("文件正在更新")
+            digest.update(chunk)
+            remaining -= len(chunk)
+        os.lseek(fd, 0, os.SEEK_SET)
+        token = digest.hexdigest()
+    return (*stamp[:4], token)
+
+
 def _stamp(path, limit=16 * _MB):
     """Fingerprint an ordinary file. Refuse links even beneath hidden build directories."""
+    fd = None
     try:
-        attrs = local_file_stat(path)
+        if _WINDOWS:
+            fd = open_local(path, os.O_RDONLY)
+        attrs = os.fstat(fd) if fd is not None else local_file_stat(path)
         if (
             stat.S_ISREG(attrs.st_mode)
             and attrs.st_nlink == 1
             and (limit is None or attrs.st_size <= limit)
             and path.resolve() == path
         ):
-            return _identity(attrs)
+            return _file_identity(fd, attrs)
     except (OSError, RuntimeError):
         pass
+    finally:
+        if fd is not None:
+            os.close(fd)
     return None
 
 
 @contextmanager
 def _checked_file(path, stamp):
     with os.fdopen(open_local(path, os.O_RDONLY), "rb") as stream:
-        if _identity(os.fstat(stream.fileno())) == stamp:
+        if _file_identity(stream.fileno(), os.fstat(stream.fileno())) == stamp:
             yield stream
             # A writer may have replaced the path while we held the old handle.
             if _stamp(path, limit=None) == stamp:
@@ -82,8 +112,8 @@ def _bytes(path):
     return _read_bytes(path, _stamp(path))
 
 
-def _ledger(path):
-    return _ledger_reader(path)()
+def _ledger(path, *, end=None):
+    return _ledger_reader(path)(end)
 
 
 @lru_cache(maxsize=4)
@@ -92,17 +122,25 @@ def _ledger_reader(path):
     lock = Lock()
     previous = None
 
-    def read():
+    def read(end):
         nonlocal previous
         with lock:
             stamp = _stamp(path, limit=None)
             if not stamp or not stamp[2]:
                 raise RunError("缺少核验记录")
-            if not previous or previous[0] != stamp:
+            bounded = end is not None
+            if not bounded:
+                end = stamp[2]
+            if type(end) is not int or not 0 < end <= stamp[2]:
+                raise RunError("核验记录边界无效")
+            # A verification transaction may be appending evidence. The reader
+            # must not include any part of it before the transaction commits.
+            key = (*stamp, end)
+            if not previous or previous[0] != key:
                 with _checked_file(path, stamp) as stream:
                     digest, index = sha256(), {}
-                    if previous and previous[0][:2] == stamp[:2] and previous[0][2] < stamp[2]:
-                        remaining = previous[0][2]
+                    if previous and previous[0][:2] == stamp[:2] and previous[0][-1] < end:
+                        remaining = previous[0][-1]
                         while remaining:
                             chunk = stream.read(min(remaining, _MB))
                             if not chunk:
@@ -114,14 +152,20 @@ def _ledger_reader(path):
                         else:
                             stream.seek(0)
                             digest = sha256()
-                    result, complete = _index_ledger(path, stream, index, digest)
-                previous = (stamp, digest.digest() if complete else None, result)
+                    result, complete = _index_ledger(path, stream, index, digest, end)
+                    if stream.tell() != end:
+                        raise RunError("核验记录不完整")
+                previous = (key, digest.digest() if complete else None, result)
+            # An explicit transaction cut must end on a complete record, even
+            # when an unbounded reader cached the same bytes before an append.
+            if bounded and previous[1] is None:
+                raise RunError("核验记录不完整")
             return previous[2]
 
     return read
 
 
-def _index_ledger(path, stream, index, digest):
+def _index_ledger(path, stream, index, digest, end):
     audits = path.name == "verifications.jsonl"
     key, field, expected = (
         ("node_id", "verifier", "lean_kernel") if audits else ("call_id", "channel", "lake")
@@ -137,6 +181,7 @@ def _index_ledger(path, stream, index, digest):
             "axioms",
             "direct_refs",
             "external_refs",
+            "mathlib_refs",
             "git_commit",
             "created_at",
         )
@@ -147,7 +192,12 @@ def _index_ledger(path, stream, index, digest):
     # Decode every record, retaining only the latest matching row per key.
     # Projecting every revision wastes work on large append-only histories.
     latest = {}
-    for line in iter(lambda: stream.readline(16 * _MB + 1), b""):
+    remaining = end - stream.tell()
+    while remaining:
+        line = stream.readline(min(remaining, 16 * _MB + 1))
+        if not line:
+            raise RunError("核验记录不完整")
+        remaining -= len(line)
         try:
             entry = _json(line.decode("utf-8")) if len(line) <= 16 * _MB else None
         except UnicodeDecodeError:
@@ -268,18 +318,37 @@ def _draft(target, goal, draft, goals, targets, load, internal=None):
         return target, {}, True
 
 
-def _evidence(root, run_id, hashes):
-    """A Lean expression hash alone is not proof that these file bytes were checked."""
+def _evidence(root, run_id, hashes, *, prior, workspace, goals, linked):
+    """Match the displayed source to the exact receipt whose calls were checked."""
     state = root / ".tenon"
-    raw = _bytes(state / "nodes.json")
+    undo = (prior or {}).get(workspace)
+    raw = undo["nodes"] if undo else _bytes(state / "nodes.json")
     rows = _json(raw, list)
     nodes = {n["id"]: n for n in rows if isinstance(n, dict) and isinstance(n.get("id"), str)}
-    if not nodes or len(nodes) != len(rows):
+    if prior is None or not hashes or not nodes or len(nodes) != len(rows):
+        return nodes, {}
+    if prior or len(nodes) != 1 or any("kind" in n or "depends_on" in n for n in rows):
+        valid = linked()
+        verified = {}
+        for k, n in nodes.items():
+            row = valid.get(workspace + "#" + k)
+            if row and row["binding"] == n and hashes.get(row["file"]) == row["source_hash"]:
+                verified[k] = row["verification"]
+        return nodes, verified
+    # Legacy, file-only catalogs have neither bindings nor revision data.
+    # This compatibility path is never used for a pending transaction.
+    ref = workspace + "#" + rows[0]["id"]
+    if len(goals) != 1 or not any(
+        g.get("proof") == ref and not g.get("children") and set(g) <= {"proof", "children"}
+        for g in goals.values()
+    ):
         return nodes, {}
     try:
         audits, _ = _ledger(state / "verifications.jsonl")
         checks, _ = _ledger(state / "operations.jsonl")
     except (OSError, RunError):
+        return nodes, {}
+    if any(a[k] is not None for a in audits.values() for k in ("git_commit", "direct_refs", "external_refs")):
         return nodes, {}
     return nodes, _verified(state, run_id, hashes, nodes, _digest(raw), audits, checks)
 
@@ -319,8 +388,77 @@ def _verified(state, run_id, hashes, nodes, nodes_hash, audits, checks):
             manifests[snapshot] = _json(data) if _digest(data) == snapshot else {}
         manifest = manifests[snapshot]
         if manifest.get(".tenon/nodes.json") == nodes_hash and manifest.get(file) == hashes[file]:
-            verified[key] = check["tool"]
+            refs = audit.get("mathlib_refs")
+            names = [
+                name
+                for name in (refs[:32] if isinstance(refs, list) else [])
+                if isinstance(name, str) and len(name) <= 180 and MODULE.fullmatch(name) and _visible(name)
+            ]
+            verified[key] = (check["tool"], names)
     return verified
+
+
+def _committed(project, spaces, meta):
+    """None means that the in-flight changes cannot be used for display."""
+    from .graph import _before_verify
+
+    try:
+        if not _stamp(project / PENDING, limit=None):
+            return None
+        prior = _before_verify(project, meta["plan"], spaces)
+        if prior and all(type(n) is int and n > 0 for undo in prior.values() for n in undo["sizes"].values()):
+            return prior
+    except (RunError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return None
+
+
+def _catalog_evidence(run_id, spaces, config, meta, goals, hashes, *, prior):
+    """Use the same revision, kernel calls and source files for list, detail and export."""
+
+    @lru_cache(maxsize=1)
+    def linked():
+        from .delivery_tools import proof_calls
+        from .graph import _preset_calls
+        from .graph_evidence import _manifest, _workspace, current
+
+        try:
+            # An initialized workspace with no checks cannot be a dependency,
+            # but it must not suppress unrelated verified declarations.
+            roots = {
+                ws: root
+                for ws, root in spaces.items()
+                if (stamp := _stamp(root / ".tenon/verifications.jsonl", limit=None)) and stamp[2]
+            }
+            # Check one manifest per workspace, including the same pre-verify
+            # workspace identity as the graph. Pass it through to avoid a
+            # second walk. Keep the catalog's stricter runtime-only receipts.
+            manifests = {ws: _manifest(root, prior.get(ws)) for ws, root in roots.items()}
+            sources = {}
+            for ws, root in roots.items():
+                workspace = _workspace(root, prior.get(ws), manifests[ws])
+                if not workspace:
+                    return {}
+                sources[ws] = workspace.get("source")
+            rows = proof_calls(roots, run_id, checked=manifests, prior=prior)
+            for ref, row in rows.items():
+                row["source"] = row["binding"].get("source") or sources[ref.partition("#")[0]]
+            if config.get("preset_digest") and meta.get("imports"):
+                _preset_calls(config, meta, spaces, manifests, {}, rows)
+            targets = meta.get("targets", {})
+            # Only the old structural catalog lacks *all* plan statements
+            # and declaration headers. A missing field in a full plan fails.
+            legacy = all(set(g) <= {"proof", "children"} for g in goals.values()) and all(
+                set(t) <= {"workspace", "file", "decl"} for t in targets.values()
+            )
+            _, checked = current(rows, rows.keys(), goals, targets, legacy=legacy)
+            return {ref: row for ref, row in checked.items() if "preset" not in row}
+        except (RunError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            return {}
+
+    return {
+        ws: _evidence(spaces[ws], run_id, current, prior=prior, workspace=ws, goals=goals, linked=linked)
+        for ws, current in hashes.items()
+    }
 
 
 @lru_cache(maxsize=4)
@@ -404,6 +542,103 @@ def delivery_current(folder, config, meta, commission=None, *, checked=None):
         return False
 
 
+def preset_files_match(files, roots, hashes, *, partial=False):
+    """Only the source reader may fill gaps in its partial file index."""
+    for path, expected in files.items():
+        space, _, file = path.partition("/")
+        if space not in roots or not _safe_name(file) or not expected:
+            return False
+        actual = hashes.get(space, {}).get(file)
+        if space not in hashes or (partial and actual is None):
+            raw = _bytes(roots[space] / file)
+            if not raw:
+                return False
+            actual = _digest(raw)
+        if actual != expected:
+            return False
+    return bool(files)
+
+
+def preset_sources(home, config, meta, roots, hashes=None):
+    """Attribute source files only. Never manufacture a proof binding or a call."""
+    pin = config.get("preset")
+    if not isinstance(pin, dict) or not pin.get("id") or not pin.get("version"):
+        return {}
+    try:
+        from tenon.kernel_gate import fingerprint
+
+        workspace = meta["environment"]
+        if config.get("preset_digest"):
+            index = meta["imports"]
+            if fingerprint([pin, index]) != config["preset_digest"]:
+                return {}
+            files = index["files"]
+            names = {name: item["file"] for name, item in index["public"].items()}
+        else:
+            # Old workspaces have only a version pin. Never use the latest
+            # version or create/migrate the preset database during a read.
+            from .presets import _load
+
+            path = Path(home).resolve() / "presets/catalog.sqlite3"
+            if path.resolve() != path or not check_database(path, "预设不可用", create=False):
+                return {}
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA trusted_schema=OFF")
+                record = _load(db, pin["id"], pin["version"])
+            if record.get("external") or record["entry"] != workspace:
+                return {}
+            pin = record
+            files = {name: _digest(text.encode()) for name, text in record["files"].items()}
+            names = {
+                name: Path(item["path"]).relative_to(workspace).as_posix()
+                for name, item in record["public"].items()
+            }
+        if not _visible(pin["name"]) or type(pin["version"]) is not int:
+            return {}
+        if not preset_files_match(files, roots, hashes or {}, partial=True):
+            return {}
+        label = {key: pin[key] for key in ("id", "name", "version")}
+        return {
+            (workspace, file, name): label for name, file in names.items() if f"{workspace}/{file}" in files
+        }
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RunError, sqlite3.Error):
+        return {}
+
+
+class _Boundary(NamedTuple):
+    directory: Optional[tuple]
+    transaction: Optional[tuple]
+    revision: Optional[tuple]
+    binding: tuple
+
+    @property
+    def pending(self):
+        return self.transaction is not None or self.revision is not None
+
+
+def _binding_stamp(project, plan):
+    # An in-place edit does not change the parent directory's metadata.
+    return (_stamp(project / ".proof-project.json"), _stamp(project / plan) if _safe_name(plan) else None)
+
+
+def _boundary(project, plan):
+    # Directory changes also catch a transaction that starts and rolls back
+    # entirely within one catalog read, leaving no pending marker at either end.
+    def identity(path):
+        try:
+            return _identity(path.lstat())
+        except FileNotFoundError:
+            return None
+
+    return _Boundary(
+        identity(project),
+        identity(project / PENDING),
+        identity(project.parent / "revision.pending"),
+        _binding_stamp(project, plan),
+    )
+
+
 def _project(home, run_id, *, source_only=False):
     with _read(home, run_id) as (folder, db, row):
         if (folder / "runtime.sqlite3").stat().st_nlink != 1:
@@ -411,9 +646,10 @@ def _project(home, run_id, *, source_only=False):
         config = _json(row.get("config"))
         jobs, drafts = ({}, {}) if source_only else _tables(db)
     root = folder / "project"
+    plan = config.get("plan")
+    boundary = _boundary(root, plan)
     meta_path = root / ".proof-project.json"
     meta = _json(_bytes(meta_path))
-    plan = config.get("plan")
     if not (_safe_name(plan) and plan.endswith(".json") and meta.get("plan") == plan):
         raise RunError("没有可读取的项目")
     base = (root / plan).parent
@@ -433,8 +669,18 @@ def _project(home, run_id, *, source_only=False):
         for ws in meta.get("workspaces", [])
         if _safe_name(ws) and (base / ws).resolve() == base / ws and (base / ws).is_dir()
     }
-    pending = (root / ".proof-pending.json").exists()
-    return meta.get("targets", {}), meta_path.stat().st_mtime, goals, workspaces, jobs, drafts, final, pending
+    return (
+        meta.get("targets", {}),
+        meta_path.stat().st_mtime,
+        goals,
+        workspaces,
+        jobs,
+        drafts,
+        final,
+        config,
+        meta,
+        (root, plan, boundary),
+    )
 
 
 class Library:
@@ -444,15 +690,69 @@ class Library:
         self.home = base = Path(home).expanduser().resolve()
         self._catalog = lru_cache(maxsize=2)(lambda run_id: _Catalog(base, run_id))
 
+    def rejected(self, run_id, event):
+        """Only a saved submission matching this earlier failure receipt, never a mutable draft."""
+        with _read(self.home, run_id) as (folder, db, _):
+            if not _local_owner(folder, db):
+                raise RunError("无法查阅此项目")
+            row = db.execute(
+                """SELECT j.goal,j.result,f.data FROM events e JOIN jobs j
+                   ON j.id=json_extract(e.data,'$.job') AND j.goal=json_extract(e.data,'$.goal')
+                   JOIN events f ON f.id<e.id AND f.kind='integration_failed'
+                     AND json_extract(f.data,'$.job_id')=j.id
+                     AND json_extract(f.data,'$.task')=j.goal
+                     AND json_extract(f.data,'$.tool')='proof.submit'
+                   WHERE e.id=? AND e.kind='rejected' AND j.state='rejected'
+                   ORDER BY f.id DESC LIMIT 1""",
+                (event,),
+            ).fetchone()
+        if not row:
+            return {}
+        result, receipt = _json(row["result"]), _json(row["data"])
+        proof = result.get("proof")
+        revision = result.get("revision")
+        if (
+            not isinstance(proof, str)
+            or not proof.strip()
+            or len(proof) > 200000
+            or not _visible(proof)
+            or type(revision) is not int
+            or revision < 1
+            or receipt.get("revision") != revision
+            or receipt.get("run_id") != run_id
+            or not receipt.get("base")
+            or receipt["base"] != result.get("base")
+            or any(result.get(k) for k in ("parts", "modules", "reuse"))
+        ):
+            return {}
+        # Preserve the exact submission field order used by Session._integration_details.
+        candidate = dict(
+            proof=proof,
+            parts=[],
+            base=result["base"],
+            author=receipt.get("author"),
+            revision=revision,
+            modules=[],
+            reuse=[],
+        )
+        if sha256(encode(candidate).encode()).hexdigest() != receipt.get("candidate"):
+            return {}
+        return dict(event=event, goal=row["goal"], proof=proof)
+
     def goal(self, run_id, goal):
         """Read only the registered, published file. Never infer a verdict from its presence."""
         targets, _, goals, spaces, *_ = _project(self.home, run_id, source_only=True)
-        target = targets.get(goal, {})
+        if goal in goals:
+            target = targets.get(goal, {})
+        else:
+            from .monitor_data import snapshot
+
+            overlay = snapshot(self.home, run_id).get("proof_dependencies", {})
+            target = overlay.get("nodes", {}).get(goal, {})
         name, decl = target.get("file"), target.get("decl")
         root = spaces.get(target.get("workspace"))
         if (
-            goal in goals
-            and root
+            root
             and _safe_name(name)
             and isinstance(decl, str)
             and MODULE.fullmatch(decl)
@@ -476,6 +776,11 @@ class Library:
         return self._catalog(run_id).read(uid)
 
 
+def source_blocks(home, run_id):
+    """Transient navigation labels only. No proof status or reference resolution."""
+    return _Catalog(home, run_id)._build(index_only=True)[0]["blocks"]
+
+
 class _Catalog:
     def __init__(self, home, run_id):
         self.home, self.run_id = home, run_id
@@ -497,11 +802,25 @@ class _Catalog:
             raise RunError("未找到 LeanBlock")
         return details[uid]
 
-    def _build(self, location=None):
+    def _build(self, location=None, *, index_only=False):
+        for _ in range(2):
+            *data, (project, plan, boundary) = _project(self.home, self.run_id)
+            result = self._scan(data, project, boundary, location, index_only)
+            if _boundary(project, plan) == boundary:
+                return result
+        raise RunError("文件正在更新")
+
+    def _scan(self, data, project, boundary, location, index_only):
         run_id = self.run_id
-        targets, timestamp, goals, spaces, jobs, drafts, final, pending = _project(self.home, run_id)
+        targets, timestamp, goals, spaces, jobs, drafts, final, config, meta = data
+        pending = boundary.pending
+        prior = {}
+        if index_only or boundary.revision is not None:
+            prior = None
+        elif pending:
+            prior = _committed(project, spaces, meta)
         hashes = {ws: {} for ws in spaces}
-        cache, sources, records = {}, {}, {}
+        cache, sources = {}, {}
         limits, budget, index_budget = set(), 128 * _MB, 128 * _MB
         previous = self.previous
         for ws, root in spaces.items():
@@ -544,11 +863,13 @@ class _Catalog:
                 digest, source, parsed = cache[version]
                 hashes[ws][name] = digest
                 sources[ws, name] = (source, parsed, stamp[3] / 1e9, None, None, False)
-            records[ws] = _evidence(root, run_id, hashes[ws])
         if location and not sources:
             # A physical proof can return to a draft after a plan revision.
             with self.lock:
                 return self._build()
+        visible = {location[0]: hashes[location[0]]} if location else hashes
+        records = _catalog_evidence(run_id, spaces, config, meta, goals, visible, prior=prior)
+        origins = {} if pending else preset_sources(self.home, config, meta, spaces, hashes)
         if not location:
             self.previous = cache
             # Re-check the on-disk evidence before reusing any status. A plan,
@@ -562,7 +883,9 @@ class _Catalog:
                 drafts,
                 final,
                 pending,
+                bool(prior),
                 records,
+                origins,
                 cache.keys(),
                 [_stamp(root / name) for root in spaces.values() for name in LAKE_FILES],
             )
@@ -585,7 +908,7 @@ class _Catalog:
         for ws, (nodes, verified) in records.items():
             for node_id, node in nodes.items():
                 key = (ws, node.get("lean_file"), node.get("lean_decl_name"))
-                evidence[key] = (node_id, verified.get(node_id))
+                evidence[key] = (node_id, *verified.get(node_id, (None, [])))
 
         internal = None
         for goal, item in goals.items():
@@ -675,11 +998,12 @@ class _Catalog:
                 bound, generated = direct[key], owners[ws, file]
                 status = origin.get(entry["name"]) if isinstance(origin, dict) else origin
                 status = status or ("draft" if bound or generated or key in evidence else "source")
-                node, check = evidence.get(key, (None, None))
-                if check and not origin and not pending:
+                node, check, mathlib = evidence.get(key, (None, None, []))
+                if check and not origin:
                     status = "verified"
                     if (
                         final
+                        and not pending
                         and check == "verify.run"
                         and node in bound
                         and node in generated
@@ -700,12 +1024,24 @@ class _Catalog:
                     updated=updated,
                     status=status,
                 )
+                if status == "verified" and prior:
+                    block["evidence_scope"] = "committed_before_verify"
+                if status in ("accepted", "verified") and mathlib:
+                    # Prefer explicit calls in source order. Text only ranks kernel-reported names.
+                    code = entry["code"]
+                    block["mathlib_refs"] = sorted(
+                        mathlib, key=lambda name: pos if (pos := code.find(name)) >= 0 else len(code)
+                    )
+                if key in origins and not (origin or bound or generated or entry.get("_private")):
+                    block["preset"] = origins[key]
                 if revision:
                     block["revision"] = revision
                 if stale:
                     block["stale"] = True
                 blocks.append(block)
                 details[uid] = dict(file_code=source, code=entry["code"], notation=entry["notation"])
+        if index_only:
+            return dict(blocks=blocks), {}
         resolve_refs(blocks)
         for block in blocks:
             details[block["id"]].update(block)

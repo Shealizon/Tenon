@@ -59,6 +59,8 @@ class VerificationRecord:
     external_refs: Optional[Dict[str, str]] = None
     run_id: Optional[str] = None
     call_id: Optional[str] = None
+    # Display-only sample of Mathlib theorem constants in the live proof term.
+    mathlib_refs: Optional[List[str]] = None
 
 
 @dataclass(frozen=True)

@@ -17,7 +17,17 @@
 
 在 Mac 或终端上可以直接[快速配置](#快速配置)。想先看看证明图，可以[打开三维挂谷回放](https://shealizon.github.io/Tenon-Panel/examples/kakeya/?opening=home&play=1&lang=zh-CN)。
 
+## 0.23.0 主要变化
+
+- 单个任务受阻后，调度器会检查其他可推进的工作。判断整个项目是否停滞时，记录不同失败候选的数量和执行者实际工作时间。
+- 执行者可先试检改动，再决定是否保存。长稿支持分页回读，整份替换多文件稿需要按当前输入确认。
+- 子命题经核验证伪后，结果会返回给调用方。交付报告单独判断用户委托的目标是否已证伪。
+
+详见[停滞与等待判定](docs/RuntimeProgress.zh-CN.md)和[工具接口](docs/API.md)。使用桌面界面时请配套安装 0.23.0 面板。
+
 ## 性能与资源消耗
+
+下方为早期版本的实测记录。0.23.0 尚未按这套方案复测。
 
 我选了四道不同规模的列表题，每道题跑 6 次。**24 次都在预算内交付，并通过独立 Lean 核验。** 下表给出每次证明的平均消耗，内存取每组测得的最高值。
 
@@ -77,10 +87,10 @@
 
 ## 快速配置
 
-**使用面板。** 在搭载 Apple 芯片的 Mac 上，打开桌面包里的 **Tenon.app**。在 macOS 或 Linux 上，也可以用 [uv](https://docs.astral.sh/uv/getting-started/installation/) 启动本地安装包。在解压后的 **0.22.0** 目录运行以下命令。
+**使用面板。** 在搭载 Apple 芯片的 Mac 上，打开桌面包里的 **Tenon.app**。在 macOS 或 Linux 上，也可以用 [uv](https://docs.astral.sh/uv/getting-started/installation/) 启动本地安装包。在解压后的 **0.23.0** 目录运行以下命令。
 
 ```sh
-uvx --offline --no-index --find-links ./wheels tenon-panel@0.22.0
+uvx --offline --no-index --find-links ./wheels tenon-panel@0.23.0
 ```
 
 在浏览器里检查 Lean 环境、选择模型并保存新项目的运行偏好。长期使用可参考[面板的 uv 与 Homebrew 安装说明](https://github.com/Shealizon/Tenon-Panel/blob/main/README.zh-CN.md#安装)。在同一环境装好核心与面板后，运行 `tenon` 就能打开工作区。`tenon desktop --status` 可以找回面板地址。
@@ -150,7 +160,7 @@ tenon delivery show --run "$id" --json
 
 **第四步，查看结果。** 交付记录中出现 `"accepted": true` 就表示整体验收通过。如果运行暂停，用 `tenon status --run "$id"` 查看原因。重新打开终端后，可以用 `tenon list` 找回运行 ID。
 
-在 [Tenon Panel 0.22.0](https://github.com/Shealizon/Tenon-Panel/blob/main/README.zh-CN.md#核对交付结果) 中打开「交付 → 公理审计」，可查看每项结果传递依赖的公理，导出 JSON 报告。Owner 是否生成交付说明不影响 Lean 核验结果。
+在 [Tenon Panel 0.23.0](https://github.com/Shealizon/Tenon-Panel/blob/main/README.zh-CN.md#核对交付结果) 中打开「交付 → 公理审计」，可查看每项结果传递依赖的公理，导出 JSON 报告。Owner 是否生成交付说明不影响 Lean 核验结果。
 
 | 你想做的事 | 命令 |
 | --- | --- |

@@ -30,6 +30,17 @@ class VerificationWindowTests(TestCase):
         window.poll()
         return window
 
+    def test_fallback_progress_exposes_only_a_known_reason(self):
+        window = self.window()
+        progress = window.folder / "progress.json"
+        data = dict(window.last, fallback=32, fallback_reason="unmapped")
+        progress.write_text(json.dumps(data))
+        window.poll()
+        self.assertEqual(self.events[-1]["fallback_reason"], "unmapped")
+        progress.write_text(json.dumps(dict(data, done=5, fallback_reason="private Lean output")))
+        window.poll()
+        self.assertEqual(window.last, data)
+
     def test_grouping_cold_inputs_and_wall_limit(self):
         window = self.window()
         self.assertEqual(window.limit, 2649)

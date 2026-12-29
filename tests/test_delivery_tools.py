@@ -1,6 +1,10 @@
 """End-to-end Lean checks on temporary projects. No model connection."""
 
+import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -26,7 +30,7 @@ class DeliveryToolsTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name).resolve()
 
-    def completed(self):
+    def completed(self, request=""):
         db = Journal.new(self.home)
         source = db.path / "input"
         prepare("nat", source)
@@ -37,6 +41,7 @@ class DeliveryToolsTests(unittest.TestCase):
             dict(
                 plan="plan.json",
                 owner="llm",
+                request=request,
                 codex="disabled",
                 max_agents=4,
                 max_turns=8,
@@ -56,6 +61,39 @@ class DeliveryToolsTests(unittest.TestCase):
         save_review(db)
         self.assertIsNone(snapshot(self.home, db.id)["integrity"])
         return db
+
+    def test_preset_import_without_local_node_is_rebuilt_from_pinned_closure(self):
+        from tenon_runtime import axiom_paths as paths
+        from tenon_runtime import monitor_library as library
+
+        root = self.home
+        files = {"Main": "Main.lean", "Imported": "Imported.lean", "Unrelated": "Unrelated.lean"}
+        for name, src in {
+            "Main": "import Imported",
+            "Imported": "import Init",
+            "Unrelated": "import Init",
+        }.items():
+            (root / files[name]).write_text(src)
+        snapshot = {file: library._digest((root / file).read_bytes()) for file in files.values()}
+        targets = [("Main", "goal", ["propext"])]
+        pinned = paths._closure(root, snapshot, files, targets)
+        with patch.object(paths.sandbox, "_compile") as compile:
+            paths._rebuild(root, root, [], pinned, targets)
+            self.assertEqual([c.args[3] for c in compile.call_args_list], ["Imported", "Main"])
+            compile.reset_mock()
+            large = {**pinned, **{f"Extra{n}": "import Init" for n in range(7)}}
+            with self.assertRaises(paths.sandbox._Unavailable) as ctx:
+                paths._rebuild(root, root, [], large, targets)
+            self.assertEqual(ctx.exception.reason, "cache")
+            with paths._rebuilding, self.assertRaises(paths.sandbox._Unavailable) as busy:
+                paths._rebuild(root, root, [], large, targets, rebuild=True)
+            self.assertEqual(busy.exception.reason, "busy")
+            compile.assert_not_called()
+            paths._rebuild(root, root, [], large, targets, rebuild=True)
+            self.assertEqual([c.args[3] for c in compile.call_args_list], ["Imported", "Main"])
+        (root / files["Imported"]).write_text("axiom bad : False")
+        with self.assertRaises(RunError):
+            paths._closure(root, snapshot, files, targets)
 
     def test_real_audit_and_stale_source(self):
         db = self.completed()
@@ -127,11 +165,12 @@ class DeliveryToolsTests(unittest.TestCase):
 
             def reply(*args, **kwargs):
                 self.assertIsNone(kwargs["thread_id"])
+                self.assertTrue(kwargs["isolated"])
                 client.call_args.kwargs["on_event"]("thread_started", {"thread_id": "fresh"})
                 return "fresh", dict(message="Accepted")
 
             client.return_value.turn.side_effect = reply
-            client.return_value.cwd = db.path / "sessions/delivery-retry"
+            client.return_value.cwd = db.path / "sessions/reporter"
             self.assertTrue(dispatch(self.home, args)["ok"])
             with self.assertRaises(RunError):
                 dispatch(self.home, args)
@@ -140,6 +179,32 @@ class DeliveryToolsTests(unittest.TestCase):
         self.assertEqual(next(a["thread_id"] for a in db.agents() if a["name"] == "owner"), "original")
         self.assertEqual(snapshot(self.home, db.id)["delivery"]["note"], "Accepted")
         self.assertEqual((db.project / "main/.tenon/verifications.jsonl").read_bytes(), before)
+
+    def test_optional_explanation_can_be_completed_without_revisiting_proof(self):
+        db = self.completed("请解释 n < a 时的情形")
+        receipt = snapshot(self.home, db.id)["delivery"]
+        db.event(
+            "delivery_note",
+            "owner",
+            text="已通过",
+            counts=receipt["counts"],
+            fingerprint=receipt["fingerprint"],
+        )
+        save_review(db)
+        self.assertEqual(snapshot(self.home, db.id)["delivery"]["missing_explanations"], ["n<a"])
+        args = dict(id=db.id, action="note", fingerprint=receipt["fingerprint"])
+        with (
+            patch.object(Supervisor, "run", side_effect=AssertionError),
+            patch("tenon_runtime.runtime.Agents.turn", return_value=dict(message="n < a 时同理")) as turn,
+        ):
+            self.assertTrue(dispatch(self.home, args)["ok"])
+            with self.assertRaises(RunError):
+                dispatch(self.home, args)
+            self.assertEqual(turn.call_count, 1)
+        current = snapshot(self.home, db.id)["delivery"]
+        self.assertEqual(current["missing_explanations"], [])
+        self.assertEqual(current["fingerprint"], receipt["fingerprint"])
+        self.assertTrue(current["accepted"])
 
     def test_custom_and_sorry_in_blocked_project(self):
         db = self.completed()
@@ -180,12 +245,40 @@ class DeliveryToolsTests(unittest.TestCase):
         save_review(db)
         report = axiom_audit(self.home, db.id)
         self.assertEqual(report["flagged"], 0)
+        self.assertTrue(report["path_progress"])
+        status = dict(id=db.id, action="axiom-status", goal="nat", fingerprint=report["fingerprint"])
+        with patch("tenon_runtime.axiom_paths.progress", return_value={"phase": "prepare"}) as watch:
+            self.assertEqual(dispatch(self.home, status), {"progress": {"phase": "prepare"}})
+            watch.assert_called_once_with((self.home, db.id, "nat", report["fingerprint"]))
+            dispatch(self.home, {k: v for k, v in status.items() if k != "goal"})
+            watch.assert_called_with((self.home, db.id, None, report["fingerprint"]))
+        stop = dict(status, action="axiom-cancel", check="this-check")
+        with patch("tenon_runtime.axiom_paths.cancel", return_value=True) as cancel:
+            for invalid in (dict(fingerprint="old"), dict(check=""), dict(goal=None), dict(rebuild=True)):
+                with self.assertRaises(RunError):
+                    dispatch(self.home, dict(stop, **invalid))
+            cancel.assert_not_called()
+            self.assertTrue(dispatch(self.home, stop)["ok"])
+            cancel.assert_called_once_with((self.home, db.id, "nat", report["fingerprint"]), "this-check")
+            cancel.return_value = False
+            with self.assertRaisesRegex(RunError, "已结束"):
+                dispatch(self.home, stop)
+        for invalid in (dict(fingerprint="old"), dict(rebuild=True), dict(goal=1)):
+            with self.assertRaises(RunError):
+                dispatch(self.home, dict(status, **invalid))
         self.assertEqual(report["items"][0]["standard"], ["Classical.choice"])
         args = dict(id=db.id, action="axioms", goal="nat", axiom="Classical.choice")
         with self.assertRaises(RunError):
             dispatch(self.home, dict(args, fingerprint="old"))
         with self.assertRaises(RunError):
             dispatch(self.home, dict(args, axiom="forged"))
+        for kwargs in (
+            dict(rebuild=True),
+            dict(rebuild=True, fingerprint="old"),
+            dict(rebuild=1, fingerprint=report["fingerprint"]),
+        ):
+            with self.assertRaises(RunError):
+                dispatch(self.home, dict(args, **kwargs))
         tracked = [
             root / ".tenon/verifications.jsonl",
             root / ".tenon/nodes.json",
@@ -206,8 +299,21 @@ class DeliveryToolsTests(unittest.TestCase):
         tool = PilotTools(self.home, db.id, [], "Inspect these axioms")
         home = PilotTools(self.home, "", [], "Read the project delivery")
         with patch("tenon_runtime.preset_audit._isolated", side_effect=AssertionError):
+            with patch.dict(os.environ, ELAN_HOME=str(self.home / "missing")):
+                self.assertTrue(axiom_audit(self.home, db.id)["items"][0]["verified"])
+                missing = dispatch(self.home, args)
+                self.assertEqual(missing["unavailable"], "toolchain")
+                self.assertEqual(
+                    missing["version"], (root / "lean-toolchain").read_text().strip().split(":v")[1]
+                )
+                self.assertNotIn("path", missing)
+            with patch.object(sys, "platform", "unsupported"):
+                unsupported = dispatch(self.home, args)
+                self.assertEqual(unsupported["unavailable"], "sandbox")
+                self.assertNotIn("path", unsupported)
             direct = tool.lookup(dict(kind="axiom_path", goal="nat", axiom="Classical.choice"))
-            self.assertEqual(direct, result)
+            self.assertFalse(result["reused"])
+            self.assertEqual(direct, dict(result, reused=True))
             via_home = home.lookup(
                 dict(
                     kind="inspect_project",
@@ -219,14 +325,79 @@ class DeliveryToolsTests(unittest.TestCase):
                 )
             )
             self.assertEqual(via_home["result"]["path"], result["path"])
+            for file in (root / "lean-toolchain", root / ".tenon/nodes.json"):
+                old = file.read_bytes()
+                file.write_bytes(old + b"\n")
+                with self.assertRaises(RunError):
+                    dispatch(self.home, args)
+                file.write_bytes(old)
             source.write_text("-- changed after trace")
             with self.assertRaises(RunError):
                 dispatch(self.home, args)
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS read-only Lean probe")
+    def test_path_after_restart_without_project_oleans(self):
+        db = self.completed()
+        root = db.project / "main"
+        (root / "Demo/Main.lean").write_text(
+            "import Init\ntheorem Demo.addZero (n : Nat) : n + 0 = n := Classical.choice ⟨rfl⟩\n"
+        )
+        verify(Store(root), incremental=True)
+        db.state("blocked")
+        save_review(db)
+        fp = axiom_audit(self.home, db.id)["fingerprint"]
+        args = dict(id=db.id, action="axioms", goal="nat", axiom="Classical.choice", fingerprint=fp)
+        shutil.rmtree(root / ".lake")
+        miss = dispatch(self.home, args)
+        self.assertEqual((miss["unavailable"], miss["module_count"]), ("cache", 1))
+        first = dispatch(self.home, dict(args, rebuild=True))
+        self.assertFalse(first["reused"])
+        # No warm LRU. A release-only change must not spawn a Lean process.
+        cold = subprocess.check_output(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                "from unittest.mock import patch\n"
+                "from tenon_runtime.delivery_tools import dispatch\n"
+                "with patch('tenon_runtime.version.__version__', '99.0.0'), "
+                "patch('tenon_runtime.preset_audit._isolated', side_effect=AssertionError):\n"
+                "    print(json.dumps(dispatch(Path(sys.argv[1]), json.loads(sys.argv[2]))))",
+                str(self.home),
+                json.dumps(args),
+            ],
+            cwd=Path(__file__).resolve().parents[1],
+        )
+        self.assertEqual(json.loads(cold), dict(first, reused=True))
+        self.assertFalse((root / ".lake").exists())
+        with patch("tenon_runtime.axiom_paths._PROBE", "updated"):
+            stale = dispatch(self.home, args)
+            self.assertEqual((stale["unavailable"], stale["cache_reason"]), ("cache", "probe"))
+        (record,) = (self.home / "cache/axiom-paths").glob("*.json")
+        record.write_bytes(record.read_bytes().replace(b"Demo.addZero", b"Demo.modified"))
+        self.assertEqual(dispatch(self.home, args)["cache_reason"], "damaged")
+        record.unlink()
+        self.assertEqual(dispatch(self.home, args)["unavailable"], "cache")
+
     def test_bounded_prompt_and_paths(self):
         prompt, _ = delivery_request(
             dict(
-                items=[dict(goal="g", status="proved", statement="x" * 300, evidence={"file": "long" * 999})]
+                items=[
+                    dict(
+                        goal="g",
+                        status="proved",
+                        statement="x" * 300,
+                        evidence=dict(
+                            file="long" * 999,
+                            decl="Main.g",
+                            calls=["first_step"],
+                            mathlib_refs=["Nat.succ_lt_succ"],
+                            dependencies=[dict(node="indirect_child")],
+                        ),
+                    )
+                ]
                 * 500,
                 counts={"proved": 500},
                 all_proved=True,
@@ -236,6 +407,9 @@ class DeliveryToolsTests(unittest.TestCase):
         )
         self.assertLess(len(prompt), 42000)
         self.assertNotIn("longlong", prompt)
+        self.assertIn("first_step", prompt)
+        self.assertIn("Nat.succ_lt_succ", prompt)
+        self.assertNotIn("indirect_child", prompt)
         records = {
             "x": dict(decl="proof", calls=["y"]),
             "y": dict(decl="lemma", calls=["x"], axioms=["sorryAx"]),

@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from tenon_runtime import collections, commission, pilot_drafts
 from tenon_runtime.pilot_tools import PilotTools
-from tenon_runtime.state import Journal, RunError
+from tenon_runtime.state import Journal, RunError, record
 
 
 class CollectionTests(unittest.TestCase):
@@ -42,6 +42,48 @@ class CollectionTests(unittest.TestCase):
 
     def create(self, name="Number theory", **fields):
         return self.update("save", name=name, **fields)["groups"][-1]["id"]
+
+    def test_names_trim_invisible_edges_and_preserve_joined_letters(self):
+        self.create("\u200b　示例项目\u200b ")
+        self.assertEqual(self.snapshot["groups"][0]["name"], "示例项目")
+        for invalid in ["\u200b", "\u200d\u200c", "示例项目\u200b", "示\u200b例项目"]:
+            with self.assertRaises(RunError):
+                self.create(invalid)
+        for name in ["👨\u200d👧", "می\u200cروم"]:
+            self.create(name)
+            self.assertEqual(self.snapshot["groups"][-1]["name"], name)
+
+    def test_new_collection_icon_preserves_existing_choices(self):
+        self.create("Existing", icon="folder")
+        self.create("Default")
+        self.create("Custom", icon="tree")
+        icons = [g["icon"] for g in collections.read(self.home)["groups"]]
+        self.assertEqual(icons, ["folder", "collection", "tree"])
+        self.assertEqual(collections.ICONS[0], "collection")
+
+    def test_old_copies_require_matching_event_attribution_and_counters(self):
+        group = self.create()
+        meter = dict(tokens=120, api_cents=32)
+        original = self.project("X", charged_turns=1, meter=meter)
+        other = self.project("X", charged_turns=1, meter=meter)
+        copy = self.project("X", charged_turns=1, meter=meter, duplicated_from=original, archived=True)
+        for key in (original, copy, other):
+            db = Journal.select(self.home, key)
+            with db.connect(write=True) as conn:
+                for kind, payload in (
+                    ("model_request", {}),
+                    ("token_usage", {"thread_id": "old", "total": 90}),
+                    ("token_usage", {"thread_id": "old", "total": 120, "api_cents": 32}),
+                ):
+                    record(conn, kind, "manager", run_id=original if key == copy else key, **payload)
+        self.update("move", moves=[dict(id=key, to=group) for key in (original, copy, other)])
+        total = collections.overview(self.home)["group_usage"][group]
+        self.assertEqual((total["turns"], total["tokens"], total["cents"]), (2, 240, 64))
+        self.assertTrue(total["shared"])
+        Journal.select(self.home, copy).event("model_request", "manager")
+        uncertain = collections.overview(self.home)["group_usage"][group]
+        self.assertTrue(uncertain["uncertain"])
+        self.assertNotIn("tokens", uncertain)
 
     def test_organization_is_logical_and_exclusive(self):
         a, b = self.project("A", charged_turns=2, meter={"tokens": 500, "api_cents": 110}), self.project("B")
@@ -105,6 +147,9 @@ class CollectionTests(unittest.TestCase):
         )
         with self.assertRaises(RunError):
             PilotTools(self.home, "", [], "organize projects", {"access": "read"}).card(op)
+        # Whitespace alone must not turn into an instruction to remove a project from its collection.
+        with self.assertRaises(RunError):
+            tools.card({**op, "moves": [dict(id=a, collection="\u200b ", reason="empty")]})
         params = tools.card(op)["params"]
         self.assertEqual(collections.read(self.home)["members"], {a: g})
         self.update("move", moves=params["moves"], create=params["create"])

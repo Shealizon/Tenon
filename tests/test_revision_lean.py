@@ -4,7 +4,7 @@ from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 
 from tenon_runtime import commission, revisions, scope
 from tenon_runtime.graph import graph
@@ -99,14 +99,70 @@ class RevisionLeanTests(unittest.TestCase):
             "import Main.nat_add_zero",
         )
 
+    def test_recheck_keeps_only_last_committed_calls(self):
+        self.extend("required", "Main.nat_add_zero")
+        # The helper submits directly, without the normal runtime actor. First
+        # obtain a committed verifier receipt, then simulate the next recheck.
+        self.verify()
+        with self.db.connect(write=True) as conn:
+            conn.execute("UPDATE run SET state='running'")
+        graph_before = snapshot(self.home, self.db.id)["proof_dependencies"]
+        state = self.p.root / "main/.tenon"
+        with self.assertRaisesRegex(RuntimeError, "undo"):
+            with self.p._transaction("main"):
+                for path in ("operations.jsonl", "verifications.jsonl"):
+                    with (state / path).open("ab") as stream:
+                        stream.write(b'{"unfinished":')
+                self.assertEqual(snapshot(self.home, self.db.id)["proof_dependencies"], graph_before)
+                from tenon_runtime import graph as display
+
+                # A poll may start just before the transaction marker appears.
+                with patch.object(
+                    display, "_before_verify", wraps=display._before_verify, side_effect=[{}, DEFAULT]
+                ):
+                    self.assertEqual(snapshot(self.home, self.db.id)["proof_dependencies"], graph_before)
+                raise RuntimeError("undo")
+        self.assertEqual(snapshot(self.home, self.db.id)["proof_dependencies"], graph_before)
+        lean = self.p.root / "main/Main/add_m.lean"
+        with self.p._transaction("main", lean):
+            self.assertNotIn("proof_dependencies", snapshot(self.home, self.db.id))
+        self.assertEqual(snapshot(self.home, self.db.id)["proof_dependencies"], graph_before)
+
     def test_required_project_theorem_cannot_be_replaced_by_library_theorem(self):
         self.extend("required", "Nat.add_zero")
-        result = self.verify("blocked")
+        result = self.verify("paused")
         self.assertEqual(result["counts"], {"proved": 1})
         self.assertEqual(result["reuse"][0]["usage"], "unused")
         self.assertIn("Main.nat_add_zero", result["reuse_error"])
         self.assertIn(result["reuse_error"], self.db.info()["detail"])
         self.assertNotIn("verified", [e["kind"] for e in self.db.events()])
+
+    def test_reuse_review_preserves_verified_proof_but_requires_fresh_acceptance(self):
+        self.extend("direct", "Nat.add_zero")
+        self.verify("paused")
+        base = dict(run=self.db.id)
+        info = revisions.dispatch(self.home, base)
+        confirm = dict(
+            base,
+            action="revise",
+            **{k: info[k] for k in ("problem", "version", "state", "updated", "review_reuse")},
+        )
+        self.assertEqual(info["review_reuse"][0]["mode"], "direct")
+        for changed in (
+            dict(updated="stale"),
+            dict(problem="changed"),
+            dict(review_reuse=[]),
+            dict(reuse={"nat_add_zero": "prefer"}),
+        ):
+            with self.assertRaises(RunError):
+                revisions.dispatch(self.home, confirm | changed)
+        self.assertTrue(scope.delivery(self.db)["reuse_error"])
+        revisions.dispatch(self.home, confirm)
+        self.assertFalse(scope.delivery(self.db)["accepted"])
+        self.assertEqual(self.db.info()["config"]["revision"], 3)
+        accepted = self.verify()
+        self.assertEqual(accepted["reuse"][0]["usage"], "unused")
+        self.assertEqual(accepted["reuse"][0]["mode"], "prefer")
 
     def test_history_cannot_prove_a_changed_statement_by_binding(self):
         self.add_zero()
@@ -169,11 +225,15 @@ class RevisionLeanTests(unittest.TestCase):
         )
 
     def test_early_verified_source_can_be_selected_two_revisions_later(self):
+        import json
+
         from tenon_runtime.state import encode
 
         self.add_zero()
         self.revise({})
         self.assign(dict(different="A different theorem"))
+        archive = self.db.path / "revisions/v1/history.json"
+        self.assertEqual(json.loads(archive.read_bytes())["nodes"][0]["decl"], "Main.nat_add_zero")
         config = self.db.info()["config"]
         config["management"] = "layered"
         config["prior_proofs"].update({f"main#other{i}": f"Main.other{i}" for i in range(75)})
@@ -327,7 +387,7 @@ class RevisionLeanTests(unittest.TestCase):
 
     def test_exclusion_rejects_actual_call_despite_lean_success(self):
         self.extend("exclude", "Main.nat_add_zero")
-        result = self.verify("blocked")
+        result = self.verify("paused")
         self.assertEqual(result["reuse"][0]["usage"], "direct")
         self.assertIn("Main.nat_add_zero", result["reuse_error"])
 
@@ -349,14 +409,14 @@ class RevisionLeanTests(unittest.TestCase):
             "exact congrArg (fun i => i + m) (Main.alias_zero n)",
             "import Main.alias_zero",
         )
-        self.assertEqual(self.verify("blocked")["reuse"][0]["usage"], "indirect")
+        self.assertEqual(self.verify("paused")["reuse"][0]["usage"], "indirect")
         view = snapshot(self.home, self.db.id)
         self.assertEqual(
             view["proof_dependencies"]["edges"], {"add_m": ["alias_zero"], "alias_zero": ["nat_add_zero"]}
         )
         self.assertEqual(len(graph(view, node="nat_add_zero", dependents=True, depth=1)["nodes"]), 2)
         self.assertEqual(len(graph(view, node="nat_add_zero", dependents=True, depth=2)["nodes"]), 3)
-        self.assertEqual(view["state"], "blocked")
+        self.assertEqual(view["state"], "paused")
 
     def test_combined_statement_preserves_separate_hypotheses_and_all_three_calls(self):
         old = {

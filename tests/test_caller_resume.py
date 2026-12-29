@@ -107,7 +107,8 @@ class ResumeTests(unittest.TestCase):
         case = self.run_case
         (case.store.root / "Dependency.lean").write_text("import Init\n")
         self.verify()
-        self.assertEqual(case.calls, list(case.checks.values()))
+        self.assertCountEqual(case.calls, case.checks.values())
+        self.assertEqual(json.loads(self.progress.read_text())["resumed"], 0)
 
     def test_artifact_changed_mid_interrupted_check_is_not_staged(self):
         case = self.run_case
@@ -133,7 +134,9 @@ class ResumeTests(unittest.TestCase):
         self.interrupt()
         case.names["a"] += "changed"
         rows = self.verify(generated="acd")
-        self.assertEqual(json.loads(self.progress.read_text())["fallback"], 2)
+        progress = json.loads(self.progress.read_text())
+        self.assertEqual(progress["fallback"], 2)
+        self.assertEqual(progress["fallback_reason"], "changed")
         self.assertTrue(any(r["action_kind"] == "downstream_batch" for r in rows))
         self.assertFalse(any(r.get("caller_batch") or not r["duration_ms"] for r in rows))
         self.assertCountEqual([s for s in case.calls if "section" not in s], case.checks.values())

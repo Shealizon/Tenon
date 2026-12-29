@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from threading import Barrier
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tenon.portable import (
     alive,
@@ -164,6 +164,29 @@ class NativeTests(unittest.TestCase):
             writer.commit()
             self.assertTrue(reader.result(timeout=2))
             self.assertEqual(writer.execute("SELECT n FROM sample").fetchall(), [(1,)])
+
+    def test_commit_unlinks_journal_during_lstat(self):
+        db = self.home / "local.db"
+        check_database(db, "unsafe")
+        journal = db.with_name("local.db-journal")
+        original = Path.lstat
+
+        def during_commit(path):
+            if path == journal and not seen:
+                seen.append(path)
+                return Mock(st_nlink=0)
+            return original(path)
+
+        seen = []
+        with patch.object(Path, "lstat", during_commit):
+            self.assertTrue(check_database(db, "unsafe", create=False))
+        self.assertEqual(seen, [journal])
+        # A new sidecar at the same path still has to pass all safety checks.
+        seen.clear()
+        journal.write_bytes(b"replacement")
+        os.link(journal, self.home / "linked")
+        with patch.object(Path, "lstat", during_commit), self.assertRaises(RunError):
+            check_database(db, "unsafe", create=False)
 
     def test_untrusted_journal_stays_rejected(self):
         path = self.home / "local.db"

@@ -120,6 +120,44 @@ end A
         self.assertIn("set_option", blocks[1]["code"])
         self.assertTrue(blocks[1]["code"].endswith("exact proofOf"))
 
+    def test_absolute_calls_in_generated_wrappers_with_and_without_ilean(self):
+        source = """import Base
+namespace Test
+theorem wrapped (A : Nat) : True := by
+  exact @_root_.A.core @_root_.A.lemma1
+end Test"""
+        lines = source.splitlines()
+
+        def loc(word):
+            start = lines[3].index(word)
+            return [3, start, 3, start + len(word), "Test.wrapped"]
+
+        index = dict(
+            decls={"Test.wrapped": [2, 0, 3, len(lines[3]), 2, 8, 2, 15]},
+            references={
+                json.dumps({"c": {"m": "Base", "n": "A.core"}}): dict(usages=[loc("_root_.A.core")]),
+                json.dumps({"c": {"m": "Base", "n": "A.lemma1"}}): dict(usages=[loc("A.lemma1")]),
+            },
+        )
+        for compiled in (None, index):
+            base = module("Base", "theorem A.core : True := trivial\ntheorem A.lemma1 : True := trivial")
+            (wrapped,) = module("Test", source, compiled)
+            resolve_refs([*base, wrapped])
+            self.assertEqual(links(wrapped), [("_root_." + b["name"], b["id"]) for b in base])
+
+    def test_absolute_calls_ignore_opened_and_ambiguous_names(self):
+        base = module("Base", "def A.only := 1\ndef A.both := 2\ndef A.unused := 3")
+        other = module("Other", "def A.both := 4")
+        (use,) = module(
+            "Test",
+            """import Base
+import Other
+open A
+def use := (_root_.only, _root_.A.both, "x _root_.A.unused") -- _root_.A.unused""",
+        )
+        resolve_refs([*base, *other, use])
+        self.assertFalse(links(use))
+
     def test_uncompiled_uses_imports_not_guesses(self):
         core = module(
             "Base",

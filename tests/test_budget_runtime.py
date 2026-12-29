@@ -243,6 +243,21 @@ class BudgetRuntimeTests(unittest.TestCase):
         self.assertCountEqual(view["hit"], ["max_tokens", "max_responses"])
         self.assertEqual(len(self.events("chat_request")), 1)
 
+    def test_budget_stop_finishes_the_queued_task_as_paused(self):
+        budget.update(self.db, dict(max_turns=1))
+        self.ask("a")
+        with self.assertRaises(BudgetExhausted):
+            with self.runner._task("manager:a", "plan", "plan:a", "a"):
+                self.ask("a")
+        event = self.events("task_finished")[-1]
+        self.assertEqual(event["status"], "paused")
+        self.assertEqual(event["reason"], self.view()["reason"])
+        self.assertEqual(self.calls.call_count, 1)
+        with self.assertRaises(CodexError):
+            with self.runner._task("manager:a", "plan", "plan:a", "a"):
+                raise CodexError("offline", "api_connection")
+        self.assertEqual(self.events("task_finished")[-1]["status"], "failed")
+
     def test_supervisor_blocks_retry_at_token_cap_then_resumes_the_same_thread(self):
         budget.update(self.db, dict(max_tokens=15, max_responses=1))
 
@@ -256,7 +271,7 @@ class BudgetRuntimeTests(unittest.TestCase):
         self.on_reply = failed
         with patch.object(self.runner, "_cycle", side_effect=cycle):
             self.runner.run()
-        self.assertEqual(self.db.info()["state"], "blocked")
+        self.assertEqual(self.db.info()["state"], "paused")
         self.assertEqual(len(self.events("budget_exhausted")), 1)
         self.assertEqual(self.calls.call_count, 1)
         self.assertEqual(self.view()["hit"], ["max_tokens"])

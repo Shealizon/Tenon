@@ -139,6 +139,22 @@ class PlanTests(unittest.TestCase):
         self.plan("split", "middle", "--extend", data=json.dumps(split("r")), code=2)
         self.assertEqual(before, self.file.read_bytes())
 
+    def test_report_paths_backtrack_across_shared_nodes_and_extra_roots(self):
+        chain = [f"n{i}" for i in range(2048)]
+        goals = {key: dict(statement=key, **split(child)) for key, child in zip(chain, chain[1:])}
+        goals[chain[-1]] = dict(statement="shared", kind="leaf")
+        goals["root"] = dict(statement="root", **split("left", "right"))
+        goals["left"] = dict(statement="left", **split(chain[0], "sibling"))
+        goals["right"] = dict(statement="right", **split(chain[-1], "stop"))
+        goals["sibling"] = dict(statement="sibling", kind="leaf")
+        goals["stop"] = dict(statement="stop", blocked="missing input")
+        plan = Plan(self.file, dict(root="root", goals=goals))
+        report = plan.report("left", extra_roots=["right"])
+        self.assertEqual([task["path"] for task in report["ready"]], [["left", *chain], ["left", "sibling"]])
+        self.assertEqual(report["ready"][0]["return_to"]["id"], chain[-2])
+        self.assertEqual(report["blocked"][0]["path"], ["right", "stop"])
+        self.assertEqual(report["blocked"][0]["return_to"]["id"], "right")
+
     def test_empty_collection_does_not_complete(self):
         self.plan("init", "paper", "Collect results", "--kind", "group")
         self.plan("check", code=1)

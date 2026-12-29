@@ -57,7 +57,7 @@ class IsolatedResume(unittest.TestCase):
 
     def checkpoint(self):
         db = self.start("--max-turns", "1", "--max-agents", "1")
-        self.assertEqual(self.cli("resume", "--wait", code=1)["state"], "blocked")
+        self.assertEqual(self.cli("resume", "--wait", code=3)["state"], "paused")
         self.assertEqual(self.cli("review")["counts"], {"rejected": 1, "assigned": 1})
         [history] = self.profile.glob("tenon_*")
         return db, history

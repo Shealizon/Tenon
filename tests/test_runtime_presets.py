@@ -57,8 +57,8 @@ class PresetTests(unittest.TestCase):
         report = dict(state="open", ready=ready)
         seen = []
 
-        def respond(name, task, request, **kwargs):
-            data = json.loads(request[0].splitlines()[-1])
+        def respond(prompt):
+            data = json.loads(prompt.splitlines()[-1])
             seen.append(data)
             if len(seen) == 1:
                 return dict(message="lines", action=dict(kind="read", start=2, end=2))
@@ -71,9 +71,20 @@ class PresetTests(unittest.TestCase):
                 )
             return dict(message="end", action=dict(kind="reply"))
 
+        # Only a successful send on the same thread acknowledges the paper.
+        # Mock the transport so the normal delivery checks actually run.
+        class Client:
+            def __init__(self, directory, *, model, on_event, **kwargs):
+                self.cwd, self.model, self.emit = directory, model, on_event
+
+            def turn(self, prompt, schema, *, thread_id, **kwargs):
+                if not thread_id:
+                    self.emit("thread_started", dict(thread_id="fixture"))
+                return thread_id or "fixture", respond(prompt)
+
         with (
             runner._session("manager:problem") as session,
-            patch.object(runner.agents, "turn", side_effect=respond),
+            patch("tenon_runtime.runtime.Codex", Client),
             patch.object(runner.queue, "commit", wraps=runner.queue.commit) as writer,
         ):
             runner._plan(session, report, ready, 3)
@@ -131,7 +142,8 @@ class PresetTests(unittest.TestCase):
         agents = self.runner.agents
         first = agents.manuscript("owner", self.paper)
         self.assertEqual(agents.manuscript("manager:a", self.paper), first)
-        self.assertTrue(agents.manuscript("owner", self.paper)["unchanged"])
+        # Preparing a preview does not acknowledge delivery.
+        self.assertEqual(agents.manuscript("owner", self.paper), first)
         self.paper.write_text("new")
         changed = agents.manuscript("owner", self.paper)
         self.assertNotEqual(first["version"], changed["version"])

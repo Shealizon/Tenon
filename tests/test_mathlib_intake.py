@@ -1,7 +1,8 @@
 """Mathlib selection and recovery with local git fixtures, without models or Lean."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 import errno
+import io
 import json
 import os
 from pathlib import Path
@@ -170,15 +171,254 @@ sys.exit(1)
         self.assertTrue((self.home / "seen").exists())
         self.assertEqual(events[-1], dict(stage="download", done=3, total=5))
 
+    def test_mathlib_retry_whitelist_and_one_deadline(self):
+        prefix = b"info: dep: fetching updates\r"
+        reset = b"fatal: recv failure: connection was reset\n"
+        for raw, status, count in (
+            (prefix + reset, 1, 2),
+            (b"info: dep: cloning url\nfatal: connection timed out", 1, 2),
+            (prefix + b"fatal: unexpected disconnect", 1, 2),
+            (prefix + b"fatal: early EOF", 1, 1),
+            (prefix + reset + b"remote: Authentication failed", 1, 1),
+            (prefix + b"fatal: command failed", 1, 1),
+            (prefix + reset + b"fatal: Authentication failed", 1, 1),
+            (prefix + reset + b"fatal: SSL certificate problem", 1, 1),
+            (b"fatal: permission denied\n" + prefix + reset, 1, 1),
+            (prefix + reset + b"fatal: returned error: 403", 1, 1),
+            (prefix + b"fatal: could not resolve host", 1, 1),
+            (prefix + b"fatal: no space left on device", 1, 1),
+            (b"info: dep: checking out x\n" + reset, 1, 1),
+            (reset, 1, 1),
+            (prefix + reset, -9, 1),
+        ):
+            events = []
+            with (
+                self.subTest(raw=raw, status=status),
+                patch.object(presets.subprocess, "Popen") as popen,
+                patch.object(presets.time, "sleep"),
+                patch.object(presets, "_lake", wraps=presets._lake) as lake,
+            ):
+                proc = popen.return_value.__enter__.return_value
+                proc.returncode = status
+
+                def child(*args, **kwargs):
+                    proc.stdout = io.BytesIO(raw)
+                    return popen.return_value
+
+                popen.side_effect = child
+                with self.assertRaises(presets.MathlibInstallError):
+                    presets.dispatch(self.home, {"action": "install_mathlib"}, progress=events.append)
+                self.assertEqual(lake.call_count, count)
+                self.assertEqual(len({c.kwargs["deadline"] for c in lake.call_args_list}), 1)
+                self.assertEqual(sum(row.get("retry", False) for row in events), count - 1)
+                self.assertFalse(self.base.exists())
+                self.assertNotIn(self.home, presets._preparing)
+
+    def test_mathlib_retry_lock_cancel_and_timeout(self):
+        for mode in ("stop", "timeout"):
+            cancel = threading.Event()
+            clock = [100]
+
+            def report(row):
+                if row.get("retry"):
+                    with self.assertRaisesRegex(RunError, "正在准备"):
+                        presets.dispatch(self.home, {"action": "install_mathlib"})
+                    if mode == "stop":
+                        cancel.set()
+                    else:
+                        clock[0] += 1801
+
+            with (
+                patch.object(presets.time, "monotonic", lambda: clock[0]),
+                patch.object(presets.subprocess, "Popen") as popen,
+            ):
+                proc = popen.return_value.__enter__.return_value
+                proc.stdout = io.BytesIO(b"info: dep: cloning x\nfatal: connection reset by peer\n")
+                proc.returncode = 1
+                with self.assertRaisesRegex(RunError, "取消" if mode == "stop" else "超时"):
+                    presets.dispatch(self.home, {"action": "install_mathlib"}, progress=report, cancel=cancel)
+                self.assertEqual(popen.call_count, 1)
+            self.assertFalse(self.base.exists())
+            self.assertNotIn(self.home, presets._preparing)
+
+    def test_mathlib_stop_silent_child(self):
+        spawn, cancel, children = subprocess.Popen, threading.Event(), []
+
+        def local(argv, **kwargs):
+            children.append(spawn([sys.executable, "-I", "-c", "import time;time.sleep(10)"], **kwargs))
+            cancel.set()
+            return children[-1]
+
+        with patch.object(presets.subprocess, "Popen", side_effect=local):
+            with self.assertRaisesRegex(RunError, "取消"):
+                presets.dispatch(self.home, dict(action="install_mathlib"), cancel=cancel)
+        self.assertIsNotNone(children[0].poll())
+        self.assertFalse(self.base.exists())
+        self.assertNotIn(self.home, presets._preparing)
+
     def test_mathlib_cache_timeout_stops_lake(self):
         with (
             patch.object(presets.subprocess, "Popen") as popen,
             patch.object(presets, "_cache_progress", side_effect=presets.FutureTimeout),
             patch.object(presets, "kill_tree") as stop,
         ):
-            with self.assertRaisesRegex(RunError, "超时"):
+            with self.assertRaisesRegex(RunError, "超时") as raised:
                 presets._lake(self.home, "exe", "cache", "get", progress=lambda item: None)
             stop.assert_called_once_with(popen.return_value.__enter__.return_value)
+        self.assertEqual(raised.exception.diagnostic, dict(stage="build", reason="timeout"))
+
+    def test_mathlib_download_failure_after_decompression_retains_real_stage(self):
+        # The pinned client drains the unpack queue even on a transfer failure.
+        output = (
+            b"Attempting to download 3 file(s) from https://private-url/?token=private-key\r\n"
+            b"Could not resolve host: private-url\nDecompressed 2 file(s)\r\n"
+            b"1 download(s) failed\nDownloading 1 files failed\n"
+        )
+        with patch.object(presets.subprocess, "Popen") as popen:
+            proc = popen.return_value.__enter__.return_value
+            proc.stdout, proc.returncode = io.BytesIO(output), 7
+            with self.assertRaises(presets.MathlibInstallError) as raised:
+                presets._lake(self.home, "exe", "cache", "get", progress=lambda row: None)
+        self.assertEqual(raised.exception.diagnostic, dict(stage="download", reason="network", exit_code=7))
+        self.assertNotIn("private", str(raised.exception))
+
+    def test_mathlib_failed_unpack_reports_only_safe_fields_during_cleanup(self):
+        lake = presets._lake
+
+        def install(folder, *args, **kwargs):
+            if args == ("update",):
+                dep = dict(type="git", name="mathlib", rev=presets.MATHLIB_REVISION)
+                (folder / "lake-manifest.json").write_text(json.dumps(dict(packages=[dep])))
+                return
+            self.assertEqual(args, ("exe", "cache", "get"))
+            return lake(folder, *args, **kwargs)
+
+        events = []
+        with patch.object(presets, "_lake", install), patch.object(presets.subprocess, "Popen") as popen:
+            proc = popen.return_value.__enter__.return_value
+            proc.returncode = 9
+            proc.stdout = io.BytesIO(
+                b"Still decompressing downloaded files...\r\n"
+                b"C:\\Users\\private\\work.ltar: Sharing violation\n1 decompression(s) failed\n"
+            )
+            with self.assertRaises(presets.MathlibInstallError) as raised:
+                presets.dispatch(self.home, {"action": "install_mathlib"}, progress=events.append)
+        expected = dict(stage="unpack", reason="locked", exit_code=9)
+        self.assertEqual(raised.exception.diagnostic, expected)
+        self.assertEqual(events[-1], dict(expected, cleaning=True))
+        self.assertNotIn("private", str(raised.exception) + json.dumps(events))
+        self.assertNotIn(self.home, presets._preparing)
+        self.assertFalse(self.base.exists())
+
+    def test_mathlib_cli_reports_windows_io_failure_without_paths_or_fake_exit_code(self):
+        failure = OSError(errno.EACCES, "private message", r"C:\Users\private\cache")
+        failure.winerror = 206
+        with patch.object(presets, "_lake", side_effect=failure), redirect_stderr(io.StringIO()) as err:
+            code = cli.main(["--home", str(self.home), "preset", "install", "mathlib", "--json"])
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(err.getvalue())["diagnostic"], dict(stage="deps", reason="path_too_long"))
+        self.assertNotIn("private", err.getvalue())
+
+    def test_mathlib_unknown_error_never_guesses_the_cause(self):
+        with patch.object(presets.subprocess, "Popen") as popen:
+            proc = popen.return_value.__enter__.return_value
+            proc.stdout, proc.returncode = io.BytesIO(b"private failure"), 1
+            with self.assertRaises(presets.MathlibInstallError) as raised:
+                presets._lake(self.home, "update")
+        self.assertEqual(raised.exception.diagnostic, dict(stage="deps", reason="command", exit_code=1))
+        self.assertNotIn("private", str(raised.exception))
+
+    def test_dependency_signals_are_explicit_and_never_expose_remote_output(self):
+        for signal, code in (
+            (b"SSL certificate problem: unable to get local issuer certificate", "certificate"),
+            (b"Authentication failed", "auth"),
+            (b"could not resolve host", "dns"),
+            (b"connection reset by peer", "reset"),
+            (b"unexpected disconnect while reading sideband packet", "incomplete"),
+            (b"TLS handshake failed", "tls"),
+            (b"connection timed out", "connect_timeout"),
+            (b"failed with no more details", None),
+        ):
+            with self.subTest(code=code), patch.object(presets.subprocess, "Popen") as popen:
+                proc = popen.return_value.__enter__.return_value
+                proc.stdout = io.BytesIO(
+                    b"info: mathlib: cloning https://private-user:private-key@example.invalid/\r\n"
+                    b"fatal: unable to access 'https://private-host/?token=private-key': "
+                    + signal
+                    + b"\r\nerror: external command 'git' exited with code 128"
+                )
+                proc.returncode = 1
+                with self.assertRaises(presets.MathlibInstallError) as raised:
+                    presets._lake(self.home, "update")
+                item = raised.exception.diagnostic
+                self.assertEqual(
+                    (item["stage"], item["git_step"], item.get("detail_code")), ("deps", "clone", code)
+                )
+                self.assertEqual((item["git_exit_code"], item["exit_code"]), (128, 1))
+                self.assertNotIn("private", str(raised.exception) + json.dumps(item))
+                env = popen.call_args.kwargs["env"]
+                self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "https")
+                self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+                self.assertNotIn("GIT_SSL_NO_VERIFY", env)
+                self.assertNotIn("GIT_TRACE", env)
+
+    def test_dependency_exit_not_inferred_or_carried_across_commands(self):
+        diag = dict(stage="deps", reason="command")
+        presets._cache_progress(
+            io.BytesIO(
+                b"fatal: early EOF\ninfo: mathlib: checking out revision private\n"
+                b"error: external command 'git' exited with code 9999\n"
+                b"error: external command 'curl' exited with code 128\n"
+                + b"x" * 16385
+                + b"error: external command 'git' exited with code 128\n"
+            ),
+            None,
+            diag,
+        )
+        self.assertEqual(diag, dict(stage="deps", reason="command", git_step="checkout"))
+
+    def test_dependency_progress_split_cr_and_atomic_git_exit(self):
+        class SplitPipe(io.BytesIO):
+            def read1(self, size):
+                return super().read1(min(size, 7))
+
+        pipe = SplitPipe(
+            b"progress\r" * 2000
+            + b"info: mathlib: fetching updates\r"
+            + b"error: RPC failed; curl 92 HTTP/2 stream 3 was not closed cleanly\r\n"
+            + b"error: external command 'git' exited with code 128"
+        )
+        diag = dict(stage="deps", reason="command")
+        presets._cache_progress(pipe, None, diag)
+        self.assertEqual(
+            diag,
+            dict(
+                stage="deps", reason="command", git_step="fetch", detail_code="incomplete", git_exit_code=128
+            ),
+        )
+
+    def test_mathlib_windows_error_codes_in_localized_logs(self):
+        for code, expected in (
+            (5, "access"),
+            (32, "locked"),
+            (33, "locked"),
+            (112, "space"),
+            (206, "path_too_long"),
+        ):
+            with self.subTest(code=code), patch.object(presets.os, "name", "nt"):
+                self.assertEqual(presets._mathlib_reason(f"错误 (OS error {code})".encode()), expected)
+                self.assertEqual(presets._mathlib_reason(f"[WinError {code}]".encode()), expected)
+        with patch.object(presets.os, "name", "posix"):
+            self.assertIsNone(presets._mathlib_reason(b"os error 32"))
+
+    def test_mathlib_transfer_error_cannot_explain_failed_extraction(self):
+        with patch.object(presets.subprocess, "Popen") as popen:
+            proc = popen.return_value.__enter__.return_value
+            proc.stdout = io.BytesIO(b"Could not resolve host: private\n1 decompression(s) failed\n")
+            proc.returncode = 1
+            with self.assertRaises(presets.MathlibInstallError) as raised:
+                presets._lake(self.home, "exe", "cache", "get")
+        self.assertEqual(raised.exception.diagnostic, dict(stage="unpack", reason="command", exit_code=1))
 
     def test_system_mathlib_is_pinned_and_import_checked_before_intake(self):
         package = self.register()
@@ -218,7 +458,7 @@ sys.exit(1)
         source = self.base.rename(self.home / "source")
         calls = []
 
-        def lake(folder, *args, data=None, progress=None):
+        def lake(folder, *args, data=None, progress=None, **opts):
             calls.append((args, data))
             self.assertFalse(self.base.exists())
             if args == ("update",):
@@ -318,6 +558,50 @@ sys.exit(1)
         ):
             yield calls
 
+    def test_browser_setup_receipt_retries_without_launch_or_key_grant(self):
+        jobs = []
+
+        def reserve(work, request, *, pass_fds, key_home):
+            self.assertIsNone(key_home)
+            self.assertEqual(pass_fds, (request["fd"],))
+            jobs.append((work, dict(request, fd=os.dup(request["fd"]))))
+
+        def finish():
+            work, request = jobs.pop()
+            work(request)
+
+        files = [dict(name="source.tex", content="a paper")]
+        data = dict(problem="new", files=files, system_env="mathlib", request_id="p" * 32)
+        with (
+            self.warm_fixture() as calls,
+            patch.object(commission.background, "spawn", reserve),
+            patch.object(mathlib_warm, "prewarm"),
+            patch("tenon_runtime.project_actions._finish_submission") as launch,
+        ):
+            first = commission.submit(self.home, data)
+            self.assertTrue(first["preparing"])
+            journal = Journal.select(self.home, first["id"])
+            self.assertEqual(journal.info()["state"], "preparing")
+            self.assertEqual(commission.submit(self.home, data), {"id": journal.id})
+            self.assertEqual(len(jobs), 1)
+            with patch.object(commission, "_prepare", side_effect=RunError("导入失败")):
+                finish()
+            self.assertEqual(journal.info()["state"], "setup_failed")
+            self.assertEqual(commission.template(self.home, journal.id)["files"], files)
+            self.assertEqual(commission.submit(self.home, data), {"id": journal.id})
+            self.assertFalse(jobs)
+            attempt = dict(data, request_id="r" * 32)
+            retry = commission.submit(self.home, attempt)
+            self.assertNotEqual(retry["id"], journal.id)
+            finish()
+            ready = Journal.select(self.home, retry["id"])
+            self.assertEqual(ready.info()["state"], "paused")
+            self.assertFalse(ready.agents())
+            self.assertEqual(commission.submit(self.home, attempt), {"id": ready.id})
+            self.assertEqual(len(calls), 1)
+            self.assertFalse(jobs)
+            launch.assert_not_called()
+
     def test_standby_moves_once_and_keeps_new_projects_private(self):
         self.assertEqual(mathlib_warm.status(self.home)["state"], "missing")
         self.assertFalse(mathlib_warm.prewarm(self.home))
@@ -347,6 +631,40 @@ sys.exit(1)
             second = self.create(problem="second", system_env="mathlib")
             self.assertEqual(second.info()["config"]["mathlib_startup"]["cache"], "cold")
             self.assertEqual([kw["offline"] for kw in calls], [True, False])
+
+    def test_edit_reuses_only_intact_environment_and_rolls_back(self):
+        with self.warm_fixture() as calls:
+            for warm in (False, True):
+                if warm:
+                    mathlib_warm.warm(self.home)
+                db = self.create(problem="PDF", system_env="mathlib")
+                obj = db.project / "main/.lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean"
+                inode = obj.stat().st_ino
+                before = len(calls)
+                data = dict(problem="PDF + TeX", system_env="mathlib", edit=db.id, request_id="edit" + db.id)
+                original = Path.rename
+
+                def interrupt(path, dst):
+                    if dst == db.project and path.name == "project":
+                        raise OSError("interrupted")
+                    return original(path, dst)
+
+                with patch.object(Path, "rename", interrupt), self.assertRaises(RunError):
+                    self.create(**data)
+                self.assertEqual(obj.stat().st_ino, inode)
+                self.assertEqual(db.info()["config"]["request"], "PDF")
+                self.assertIsNone(commission.edit_stage(self.home, db.id, data["request_id"]))
+                self.create(**data)
+                self.assertEqual(db.info()["config"]["mathlib_startup"]["cache"], "existing")
+                self.assertEqual(obj.stat().st_ino, inode)
+                self.assertEqual(len(calls), before)
+                self.assertFalse(db.agents())
+                self.assertEqual(commission.submit(self.home, data)["id"], db.id)
+                obj.write_bytes(b"mutated")
+                self.create(problem="replace", system_env="mathlib", edit=db.id)
+                self.assertEqual(db.info()["config"]["mathlib_startup"]["cache"], "cold")
+                self.assertEqual(obj.read_bytes(), b"fixture")
+                self.assertEqual(len(calls), before + 1)
 
     def test_background_respects_resource_pressure_and_removes_own_abandoned_stages(self):
         with self.warm_fixture() as calls:

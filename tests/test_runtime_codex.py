@@ -406,7 +406,9 @@ class CodexTests(unittest.TestCase):
         edit(doctor="new-doctor")
         agents.diagnose("a", {})
         wire = self.params("turn/start")
-        self.assertEqual(len({wire[k]["threadId"] for k in (0, 1, 5)}), 1)
+        self.assertEqual(wire[0]["threadId"], wire[1]["threadId"])
+        self.assertNotEqual(wire[0]["threadId"], wire[5]["threadId"])
+        self.assertTrue(any(p.get("ephemeral") for p in self.params("thread/start")))
         actual = [(p["model"], p.get("effort")) for p in wire]
         self.assertEqual(
             actual,

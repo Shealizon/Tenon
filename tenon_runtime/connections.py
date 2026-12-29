@@ -4,6 +4,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime
+from hashlib import sha256
 import ipaddress
 import json
 from pathlib import Path
@@ -45,6 +46,32 @@ def connection_id(model):
 
 def active_id(home):
     return connection_id(_read(home)["defaults"].get("model")) if home else "codex"
+
+
+def account_ref(home, *, state=None, admitted=False):
+    """Opaque local label, never an email, profile path or keychain reference."""
+    slot = _ADMITTED.get() if admitted else None
+    if slot and slot[0] == home:
+        row = slot[2]
+    else:
+        state = _read(home) if state is None else state
+        active = connection_id(state["defaults"].get("model"))
+        if active == "codex":
+            from .codex import checked_profile
+
+            try:
+                profile = checked_profile(home, state=state)
+            except CodexError:
+                return "codex:out"
+            if profile.name == "default":
+                return "codex:local"
+            return "codex:" + sha256(profile.name.encode()).hexdigest()[:20]
+        row = next((c for c in state["connections"] if c["id"] == active), None)
+    if not row or row.get("revoked"):
+        return "api:out"
+    provider = row["provider"] if row["provider"] in ("deepseek", "opencode-go") else "api"
+    token = sha256(f"{row['id']}:{row.get('key_id')}".encode()).hexdigest()
+    return provider + ":" + token[:20]
 
 
 def compatible(active, model, roles=None):
@@ -455,6 +482,7 @@ def public(home):
         version=state["version"],
         active=active,
         codex_login=login,
+        next_account=account_ref(home, state=state),
         key_store={"darwin": "keychain", "win32": "wincred"}.get(sys.platform, "secret-service"),
         codex_efforts=levels,
         choices=choices,

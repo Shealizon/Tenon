@@ -126,6 +126,25 @@ class CompositionDeferTests(unittest.TestCase):
             self.assertEqual(self.frontier(), ["leaf"])
         self.assertFalse(self.db.pending() or self.db.conditions())
 
+    def test_scoped_statement_handoff_is_not_a_proof_or_an_amendment(self):
+        from tenon_runtime.scope import manager_context
+
+        self.frontier()
+        before = self.sup.project.plan.read_bytes()
+        for message in ("check the statement", "check  the statement"):
+            job = self.propose(dict(kind="task.propose", message=message, category="statement"))
+            self.assertEqual(job["result"]["outcome"], "statement")
+            self.sup._conditional(job, ["child"])
+            self.assertFalse(self.db.conditions() or self.db.pending())
+            manager = manager_context(self.db, self.sup.project, "problem")
+            (issue,) = manager["issues"]
+            self.assertEqual(issue["category"], "statement")
+            self.assertIn("用户确认", issue["guidance"])
+            self.assertFalse(manager_context(self.db, self.sup.project, "child")["issues"])
+            self.sup = self.reopen()
+        self.assertEqual(self.sup.project.plan.read_bytes(), before)
+        self.assertEqual(len(self.db.rows("SELECT id FROM events WHERE kind='proposal'")), 1)
+
     def test_user_text_and_body_errors_cannot_manufacture_a_deferred_job(self):
         job = self.propose(dict(kind="task.propose", message=TIMEOUT))
         self.sup._conditional(job, ["child"])

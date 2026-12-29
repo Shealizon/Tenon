@@ -139,6 +139,7 @@ class PreviewTests(unittest.TestCase):
 
     def test_quoted_identifiers_and_delimiters_in_strings(self):
         check_signature(claim("one", '(«ṽ» : String) : «ṽ» = "Ṽ("'))
+        check_signature(claim("nested", "(h : ∀ n : Nat, n = n) : ∃ f : Nat → Nat, ∀ n, f n = n"))
 
     def test_proof_constant_in_another_type_requires_the_real_import(self):
         root = claim("result", ": Main.one = Main.one", "Main.one")
@@ -157,9 +158,71 @@ class RegistrationTests(unittest.TestCase):
     def block(name, imports="Init", library="main"):
         return dict(claim(name, imports=imports), file=block_file(library, "Main." + name))
 
+    def test_basic_template_removes_only_the_unavailable_umbrella_import(self):
+        p = self.p
+        target = self.block("result", "Main.even Mathlib", "Main")
+        signature = "(n k : Nat) : 2 ∣ n * (n + (2*k + 1))"
+        target["header"] = target["header"].replace(": True", signature)
+        p.declare("problem", target)
+        fixed = p.targets["problem"]
+        self.assertIn(signature, fixed["header"])
+        self.assertTrue(generated_caller(fixed))
+        for field in ("header", "check"):
+            self.assertIn("Main.even", module_imports(fixed[field]))
+            self.assertNotIn("Mathlib", module_imports(fixed[field]))
+        self.assertFalse(p.repair_interfaces())
+
+    def test_basic_repair_never_changes_binders_or_reinterprets_an_unknown_type(self):
+        p = self.p
+        for ty in ("(n : ℕ) : n = n", "(n : Scalar) : n = n", "(n : Nat) : n = k", ": Real.sqrt 2 > 0"):
+            target = self.block("result", "Main.even Mathlib", "Main")
+            target["header"] = target["header"].replace(": True", ty)
+            with self.subTest(ty=ty), self.assertRaisesRegex(ProofError, "未配置 Mathlib"):
+                p.declare("problem", target)
+            self.assertFalse(ProofProject.open(p.root).targets)
+        p.targets["problem"] = dynamic_target(target)
+        p._save()
+        before = (p.root / META).read_bytes()
+        self.assertFalse(p.repair_interfaces())
+        self.assertEqual((p.root / META).read_bytes(), before)
+
+    def test_mathlib_import_survives_custom_workspace_or_caller_and_fixed_target(self):
+        p = self.p
+        root = p.root / "main"
+        target = dynamic_target(self.block("result", "Main.even Mathlib", "Main"))
+        p.targets["problem"] = target
+        p._save()
+        self.assertFalse(p.repair_interfaces(fixed={"problem"}))
+        for name, text in [
+            ("lake-manifest.json", '{"packages":[{"name":"mathlib"}]}'),
+            ("lakefile.lean", "-- custom"),
+            ("Mathlib.lean", "import Init"),
+        ]:
+            with self.subTest(name=name):
+                (root / name).write_text(text)
+                self.assertFalse(p.repair_interfaces())
+                (root / name).unlink()
+        p.targets["problem"] = dict(target, check=target["check"] + "\n#check Main.result")
+        p._save()
+        self.assertFalse(p.repair_interfaces())
+        p.targets["problem"] = target
+        p._save()
+        self.assertIn("problem", p.repair_interfaces())
+        self.assertFalse(p.repair_interfaces())
+
+    def test_basic_preset_does_not_silently_drop_a_specific_mathlib_module(self):
+        p = self.p
+        target = self.block("result", "Main.even Mathlib.Data.Nat.Basic", "Main")
+        for imports in ({}, {"files": {}, "public": {}}):
+            p.imports = imports
+            with self.assertRaisesRegex(ProofError, "未配置 Mathlib"):
+                p.declare("problem", target)
+            self.assertFalse(ProofProject.open(p.root).targets)
+
     def test_route_corrects_search_scopes_and_generated_callers(self):
         from tenon_runtime import conditional
 
+        (self.p.root / "main/lake-manifest.json").write_text('{"packages":[{"name":"mathlib"}]}')
         child = self.block("child", library="mathlib")
         parent = self.block("parent", module_name(child["file"]) + " Mathlib.External", "project")
         self.p.route(
@@ -273,6 +336,44 @@ class RegistrationTests(unittest.TestCase):
         self.assertEqual(p.targets["problem"], dynamic_target(parent))
         self.assertIn("step", p.targets)
 
+    def test_stalled_leaf_cannot_be_renamed_but_a_new_hypothesis_is_allowed(self):
+        p = self.p
+        p.split(
+            "problem", "try", [dict(id="first", statement="first"), dict(id="again", statement="new name")]
+        )
+        p.declare("first", self.typed("first"))
+        p.block("first", "missing a hypothesis")
+        before = p.plan.read_bytes(), (p.root / META).read_bytes()
+        with self.assertRaisesRegex(ProofError, "again.*first.*missing a hypothesis"):
+            p.declare("again", self.typed("again"))
+        self.assertEqual(before, (p.plan.read_bytes(), (p.root / META).read_bytes()))
+        p.declare("again", self.typed("again", "(n : Nat) (h : n = 0) : n + 0 = n"))
+
+    def test_stalled_negation_cannot_be_retried_by_dropping_ae_and_a_hypothesis(self):
+        p = self.p
+        p.split("problem", "try", [dict(id="first", statement="first")])
+        p.declare("first", self.typed("first", "(n : Nat) (h : 0 < n) : ∀ᵐ x : Nat, x = n"))
+        p.refute("first", "check")
+        p.block("first-refutation", "no counterexample")
+        before = p.plan.read_bytes(), (p.root / META).read_bytes()
+        with self.assertRaisesRegex(ProofError, "again.*first.*不代表已证伪"):
+            p.route(
+                "problem",
+                "different branch",
+                [
+                    dict(
+                        id="again",
+                        statement="pointwise",
+                        target=self.typed("again", "(n : Nat) : ∀ x : Nat, x = n"),
+                    )
+                ],
+                target=self.typed("root"),
+                reason="retry",
+                steps=[],
+            )
+        self.assertEqual(before, (p.plan.read_bytes(), (p.root / META).read_bytes()))
+        self.assertNotIn("again", p.targets)
+
     def test_generated_library_case_is_repaired_without_rewriting_external_modules(self):
         p = self.p
         child = self.block("child")
@@ -356,6 +457,7 @@ class RegistrationTests(unittest.TestCase):
         for bad, token in [
             (claim("bad", ": ∃ ṽ : Nat, ṽ = ṽ"), "ṽ"),
             (claim("bad", ": (∀ s : Nat, s = s"), "括号未闭合"),
+            (claim("bad", "(n : Nat) (f : Fin n → Nat), ∃ m : Nat, m = n"), "需要冒号"),
             (claim("bad", imports="Main.Blockbad012345678901"), "未登记"),
         ]:
             with self.subTest(token=token), self.assertRaisesRegex(ProofError, token):

@@ -108,7 +108,7 @@ class ConditionalRuntimeTests(unittest.TestCase):
             with patch.object(db, "job", job), patch.object(supervisor.agents, "_client", client):
                 supervisor.run()
         info = db.info()
-        expected = "paused" if pause else ("completed" if child else "blocked")
+        expected = "completed" if child and not pause else "paused"
         self.assertEqual(info["state"], expected, info["detail"])
         self.assertTrue(parked.is_set())
         if expected == "completed":

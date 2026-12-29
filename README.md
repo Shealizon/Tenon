@@ -17,7 +17,17 @@
 
 For a terminal or a Mac, see [Quick setup](#quick-setup). To try the proof graph right away, [open the Kakeya replay](https://shealizon.github.io/Tenon-Panel/examples/kakeya/?opening=home&play=1&lang=en).
 
+## Changes in 0.23.0
+
+- A blocked task no longer ends the whole run on its own. The scheduler rechecks other work and records the distinct failed candidates and active prover time behind a stall decision.
+- A prover can check a proposed edit before saving it. Long drafts can be read in pages. Replacing a multi-file draft requires confirmation tied to the current inputs.
+- A verified refutation of a subgoal goes back to its callers. The delivery report distinguishes it from a refutation of the requested result.
+
+See [runtime decisions](docs/RuntimeProgress.zh-CN.md) and the [tool contract](docs/API.md) in Chinese. Install the matching 0.23.0 Panel if you use the desktop interface.
+
 ## Performance and resource usage
+
+The following measurements come from earlier builds. They do not measure 0.23.0.
 
 I ran four list theorems of increasing scope six times each. **All 24 runs passed independent Lean checks within budget.** The table shows the mean per run and the highest sampled memory use in each group.
 
@@ -77,10 +87,10 @@ In a separate four-workspace test, changing when the root proof started raised f
 
 ## Quick setup
 
-**With the panel.** On a Mac with Apple silicon, open **Tenon.app** in the desktop bundle. On macOS or Linux, you can run the two local wheels with [uv](https://docs.astral.sh/uv/getting-started/installation/). Run this in the extracted **0.22.0** directory.
+**With the panel.** On a Mac with Apple silicon, open **Tenon.app** in the desktop bundle. On macOS or Linux, you can run the two local wheels with [uv](https://docs.astral.sh/uv/getting-started/installation/). Run this in the extracted **0.23.0** directory.
 
 ```sh
-uvx --offline --no-index --find-links ./wheels tenon-panel@0.22.0
+uvx --offline --no-index --find-links ./wheels tenon-panel@0.23.0
 ```
 
 The setup page checks Lean, lets you choose a model and saves defaults for new projects. [Tenon Panel](https://github.com/Shealizon/Tenon-Panel#installation) covers installation with uv and Homebrew. If both packages are installed in the same environment, run `tenon` to open the workspace. Run `tenon desktop --status` to retrieve its address.
@@ -150,7 +160,7 @@ tenon delivery show --run "$id" --json
 
 **4. Read the result.** Look for `"accepted": true` in the delivery record. If the run paused, `tenon status --run "$id"` shows why. To find the ID again later, run `tenon list`.
 
-In [Tenon Panel 0.22.0](https://github.com/Shealizon/Tenon-Panel#check-the-results), open **Delivery → Axiom audit** to inspect the transitive axioms behind each result and export a JSON report. Lean verification is independent of the Owner’s delivery note.
+In [Tenon Panel 0.23.0](https://github.com/Shealizon/Tenon-Panel#check-the-results), open **Delivery → Axiom audit** to inspect the transitive axioms behind each result and export a JSON report. Lean verification is independent of the Owner’s delivery note.
 
 | Next step | Command |
 | --- | --- |

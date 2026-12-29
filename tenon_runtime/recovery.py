@@ -8,7 +8,7 @@ import sqlite3
 
 from tenon.plan import Plan
 from . import budget
-from .declarations import source_header
+from .declarations import module_imports, source_header
 from .proof import ProofError, ProofProject, inside, lake_root
 from .scope import document, matches_rules, retained_root
 from .state import LIVE, RUN_ID, RunError, encode, now, record
@@ -28,6 +28,11 @@ _BROKEN = (
 _ACTIVE = ("assigned", "delivered", "conditional", "applying")
 MISSING_MATHLIB = "unknown module prefix 'Mathlib'"
 _MAX_DECLARATION_SOURCE = 2 * 1024 * 1024
+
+
+def diagnostic_file(name):
+    """Match a Lake path to a project file without stripping directories or resolving '..'."""
+    return name.replace("\\", "/").removeprefix("./")
 
 
 def mathlib_block(detail):
@@ -73,6 +78,150 @@ def _candidate(text, conditional):
         )
     except _BROKEN:
         return False
+
+
+def _awaiting_owner(conn):
+    return conn.execute(
+        """SELECT 1 FROM messages WHERE reply IS NULL
+           UNION ALL SELECT 1 FROM decisions WHERE state='pending' LIMIT 1"""
+    ).fetchone()
+
+
+def budget_candidates(conn, folder, progress):
+    """A read-only eligibility check, repeated by the writer with live plan inputs."""
+    from tenon.kernel_gate import lean_errors
+    from .declarations import basic_arithmetic_target, generated_caller, original_layout
+    from .session import Session
+
+    try:
+        row = conn.execute("SELECT config FROM run").fetchone()
+        config = _object(row[0])
+        if config.get("owner") != "llm" or (folder / "project").is_symlink() or _awaiting_owner(conn):
+            return {}
+        active = {}
+        for job in conn.execute(
+            "SELECT * FROM jobs WHERE state IN ('assigned','delivered','applying','conditional')"
+        ):
+            if (
+                job["state"] not in ("assigned", "delivered")
+                or job["batch"]
+                or job["wait_for_job"]
+                or job["goal"] in active
+            ):
+                return {}
+            active[job["goal"]] = job
+        candidates = {}
+        project = None
+        for task in progress.get("ready", []):
+            if task.get("action") not in ("prove", "compose") or task.get("premises"):
+                continue
+            key = task["id"]
+            # Empty auto-retries and handoffs can follow a failed submission.
+            # Never replace an independent assignment or consume a provisional proof.
+            current = active.get(key)
+            old = conn.execute(
+                """SELECT * FROM jobs WHERE goal=? AND state!='assigned' AND
+                   (state!='rejected' OR coalesce(json_extract(result,'$.outcome'),'')!='handoff')
+                   ORDER BY id DESC LIMIT 1""",
+                (key,),
+            ).fetchone()
+            if (
+                not old
+                or old["batch"]
+                or old["state"] not in ("rejected", "delivered")
+                or not _candidate(old["result"], False)
+            ):
+                continue
+            if (
+                current
+                and current["id"] != old["id"]
+                and not (
+                    current["state"] == "assigned"
+                    and not current["result"]
+                    and not current["detail"]
+                    and current["first_attempt"] == 0
+                    and current["agent"] == old["agent"]
+                    and current["workspace"] == old["workspace"]
+                    and current["id"] > old["id"]
+                )
+            ):
+                continue
+            result = _object(old["result"])
+            draft = Session.read_draft(conn, key)
+            if not (
+                old["agent"] == draft["author"] == "prover:" + key
+                and result.get("revision") == draft["revision"]
+                and result.get("base")
+                and result["base"] == draft["base"]
+                and result.get("proof")
+                and result["proof"] == draft["proof"]
+                and not any(
+                    result.get(k) or draft.get(k)
+                    for k in ("outcome", "premises", "modules", "parts", "reuse", "stale", "joint")
+                )
+            ):
+                continue
+            project = project or ProofProject.open(folder / "project", recover=False)
+            target = project.targets[key]
+            if target["workspace"] != old["workspace"] or target.get("modules") or target.get("refutes"):
+                continue
+            proof, repair_import = result["proof"], False
+            if old["state"] == "rejected":
+                first = next(lean_errors(old["detail"] or ""), None)
+                if not first or diagnostic_file(first[0]) != target["file"]:
+                    continue
+                if first[2] == MISSING_MATHLIB:
+                    if (
+                        key in config.get("fixed", [])
+                        or not generated_caller(target)
+                        or not basic_arithmetic_target(target)
+                    ):
+                        continue
+                    repair_import = True
+                elif (proof := original_layout(config.get("request"), target, proof)) == result["proof"]:
+                    continue
+            if result["base"] == project.base(key):
+                candidates[key] = (old["id"], result["base"], proof, repair_import)
+        return candidates if active.keys() <= candidates.keys() else {}
+    except _BROKEN:
+        return {}
+
+
+def can_recheck(conn, folder, progress):
+    if progress.get("state") == "done":
+        # Only a revision prepared for a new reuse audit can re-enter final
+        # acceptance. Never issue another receipt for an already reviewed run.
+        row = conn.execute(
+            """SELECT kind, CASE WHEN json_valid(data) THEN json_type(data,'$.reuse_review') END
+               FROM events WHERE kind IN ('prepared','verified') ORDER BY id DESC LIMIT 1"""
+        ).fetchone()
+        return bool(
+            row
+            and row[0] == "prepared"
+            and row[1] == "true"
+            and not progress.get("ready")
+            and not progress.get("blocked")
+            and not conn.execute(
+                "SELECT 1 FROM jobs WHERE state IN ('assigned','delivered','applying','conditional') LIMIT 1"
+            ).fetchone()
+            and not _awaiting_owner(conn)
+        )
+    if progress.get("ready"):
+        # Journal.start invalidates quota freshness. Check the limit before
+        # that handoff, then let the writer revalidate only the proof inputs.
+        try:
+            return bool(
+                budget.snapshot(conn, home=folder.parent.parent)["hit"]
+                and budget_candidates(conn, folder, progress)
+            )
+        except _BROKEN:
+            return False
+    return (
+        bool(progress.get("blocked"))
+        and not conn.execute(
+            "SELECT 1 FROM jobs WHERE state IN ('assigned','delivered','applying') LIMIT 1"
+        ).fetchone()
+    )
 
 
 def _carried_declarations(project):
@@ -359,8 +508,16 @@ def _project(db, row, scope, project, issue):
         not project.environment
         and not config.get("environment")
         and config.get("input") in ("paper", "problem")
-        and db.rows(
-            "SELECT 1 FROM jobs WHERE state='rejected' AND instr(detail,?)>0 LIMIT 1", (MISSING_MATHLIB,)
+        and any(
+            plan.states.get(row["goal"]) != "done"
+            and any(
+                m.partition(".")[0] == "Mathlib"
+                for m in module_imports(project.targets.get(row["goal"], {}).get("header", ""))
+            )
+            for row in db.rows(
+                "SELECT DISTINCT goal FROM jobs WHERE state='rejected' AND instr(detail,?)>0",
+                (MISSING_MATHLIB,),
+            )
         )
     ):
         issue(

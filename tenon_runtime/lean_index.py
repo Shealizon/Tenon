@@ -213,7 +213,14 @@ def _draft_references(block, names):
         head = prefixes[-1][:-1].rpartition(".")[0]
         prefixes.append(head + "." if head else "")
     opened = {p + s + "." for s in opens for p in prefixes}
-    for token in dict.fromkeys(MODULE.findall(code)):
+    for token in dict.fromkeys(MODULE.findall(re.sub(r"«[^»\n]*»", " ", code))):
+        # Generated wrappers use @_root_.A.foo. Absolute references bypass
+        # namespace/open resolution, but the reader needs the original spelling.
+        if token.startswith("_root_."):
+            choices = names.get(token.removeprefix("_root_."), ())
+            if len(choices) == 1:
+                yield token, choices[0]
+            continue
         if token.partition(".")[0] in bound:
             continue
         while token:

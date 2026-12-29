@@ -1,6 +1,6 @@
 # Tenon 命令行
 
-适用于 `tenon-lean 0.22.0`。本文使用 macOS 或 Linux 终端。Python 客户端、工具参数和外部程序接手见 [Agent API](API.md)。
+适用于 `tenon-lean 0.23.0`。本文使用 macOS 或 Linux 终端。Python 客户端、工具参数和外部程序接手见 [Agent API](API.md)。
 
 | 目标 | 从这里开始 |
 | --- | --- |
@@ -131,6 +131,12 @@ tenon reference shelf --query '加零' --json
 
 每批 1–4096 项，支持 `recognize`、`import`、`upload`、`copy`、`parse`、`deep`。`metadataOnly` 只保存题录，联网检索、下载或 Pilot 深度解析可能产生额外开销。返回 `job` 表示已接收。`completed` 仍可能包含失败项，逐项查看 `items[].state`、`error`、`result.id` 和 `result.parsed`。省略 `--job` 查询最近批次，`reference batch_retry --job paper-demo --wait --json` 只处理未成功项。查询和重试使用原资料库。将全局文献加入项目时用 `reference copy --run "$id" --id 文献ID --input -`，传 `{"from":"@library"}`。
 
+自动解析本地 TeX 时，可在 `upload` 的 `file.bibfiles` 传入同批书目，例如 `[{"name":"refs.bib","text":"@misc{a,title={A}}","keys":["a"]}]`。每份 TeX 最多附带 64 个文件，合计 8 MiB，每个文件最多 1 MiB、200 条。只匹配 TeX 声明的文件名和引用键，可选的 `keys` 进一步限定允许关联的键。此步不联网，也不读取 TeX 中的路径。`auto:false` 时跳过。
+
+`upload` 返回的 `existing` 表示复用已有资料，`newFile` 表示本次确实加入了新的原件。查看 `result.bibfiles[]` 中的 `name`、原件 `digest`、已关联的 `keys` 和新增数 `added`。书目出错时保留正文并返回 `error`。
+
+同名文件或同键内容冲突时，工作区 API 返回 `conflict:true`。在同一资料库用 `reference.bibpreview` 传入 `id`、`digest`、`name`、`text` 和可选的 `keys`，核对 `changes`。向 `reference.bibfile` 提交同一文件、选定的键和返回的 `revision`。人工校正项保持原样，替换保留已确认的匹配或解除记录。版本过期时重新核对。不传 `revision` 只能补入缺项。
+
 ### Lean 预设与导出
 
 ```sh
@@ -141,7 +147,7 @@ printf '%s\n' '{"id":"basic","version":"4.35.0"}' |
 tenon export --run "$id" --format report --output "$TENON_HOME/activity.zip" --json
 ```
 
-系统预设版本取 `systems[].version`。`ready` 表示系统环境可用。要核验现有源码，将 `{"source":"directory","path":"/绝对工程路径"}` 或 `{"source":"github","url":"公开仓库地址"}` 传给 `tenon preset import --input - --json`。从 `preset list` 取预设 ID 和整数版本，使用 `tenon preset audit --id "$preset" --version "$version" --mode full --wait --json`。还可选 `quick` 或 `target --target 声明名`。已发起的核验用 `preset audit_status` 和同一 ID、版本查收。检查 `state`、范围、跳过项和诊断。`static`、`partial`、`failed` 均不能视作完整核验通过。
+系统预设版本取 `systems[].version`。`ready` 表示系统环境可用。要核验现有源码，将 `{"source":"directory","path":"/绝对工程路径"}` 或 `{"source":"github","url":"公开仓库地址"}` 传给 `tenon preset import --input - --json`。从 `preset list` 取预设 ID 和整数版本，使用 `tenon preset audit --id "$preset" --version "$version" --mode full --wait --json`。还可选 `quick` 或 `target --target 声明名`。已发起的核验用 `preset audit_status` 和同一 ID、版本查收。可加 `--receipt 记录号` 查阅指定记录，记录号取自发起结果或 `history`。快速编译保留之前完整核验的记录。检查 `state`、范围、跳过项和诊断。`static`、`partial`、`failed` 均不能视作完整核验通过。
 
 已交付工程可先用 `tenon preset preview --run "$id"` 预览依赖闭包。`tenon preset prepare --run "$id" --scope direct --name 名称` 直接准备新预设，`foundational`、`all`、合并已有预设或自动命名会调用整理智能体。检查 `diff`，用 `preset contents --token "$token"` 查看文件列表，确认后用 `preset publish --token "$token"` 发布。`preset restore` 以历史 `version` 和当前 `base` 创建一个新版本。
 
@@ -153,7 +159,7 @@ tenon delivery axioms --run "$id" --goal "$goal" --axiom Classical.choice --json
 
 路径查询使用本机已安装的对应版本 Lean 和 macOS 隔离环境。首次加载大型 Mathlib 工程可能需要数十秒。同进程内会复用同版结果，无需重新终验。
 
-仅当 LLM Owner 的已完成或受阻交付缺少说明时，可用 `delivery note --run "$id" --fingerprint "$fingerprint"` 请求补写，会消耗模型预算。指纹取本次交付的 `fingerprint`。`export` 支持工程 `project`、报告 `report`、两者 `bundle`，以及 `tex`、`pdf`、`full` 和带 `-stats` 的变体。`--output` 不覆盖已有文件。报告可在暂停时导出，工程导出需检查 `project summary` 的 `can_export`。
+仅当 LLM Owner 的已完成、已受阻或含精确否定判定且带本次停止标识的暂停交付缺少说明时，可用 `delivery note --run "$id" --fingerprint "$fingerprint"` 请求补写，会消耗模型预算。指纹取本次交付的 `fingerprint`。`export` 支持工程 `project`、报告 `report`、两者 `bundle`，以及 `tex`、`pdf`、`full` 和带 `-stats` 的变体。`--output` 不覆盖已有文件。报告可在暂停时导出，工程导出需检查 `project summary` 的 `can_export`。
 
 已验收的单工作区工程可用 `tenon export --run "$id" --format readable --output project.zip`。已发布的 Tenon 预设可用 `tenon preset export --id "$preset" --version "$version" --output preset.zip`。两者均按声明名整理自动生成的模块，在独立目录重新执行默认 Lake 构建，检查下游调用并比对声明、公理和直接引用。大型 Mathlib 工程可能耗时较长。核验失败时不写出 ZIP，可用 `--format project` 取得保留原模块名的项目副本。外部导入的预设仍仅支持隔离核验。
 
@@ -224,6 +230,11 @@ tenon status --run "$id" --json
 - `--environment 路径` 复制已有 Lake 工程和依赖。若还指定 `--toolchain`，应与工程的 `lean-toolchain` 一致。
 
 系统预设与自选工程互斥。未显式选环境时，CLI 根据问题文本是否要求 Mathlib 查找本机依赖。对依赖 Mathlib 的 TeX 论文宜显式选择环境。
+
+`tenon preset install mathlib --json` 在 Lake 命令失败、超时或安装阶段文件操作失败时退出码为 2。标准错误的 JSON 在 `error` 外附带 `diagnostic`，只含阶段 `stage`、原因 `reason` 和可选的 Lake 实际退出码 `exit_code`。超时或本地文件错误不填退出码。调用 `presets.dispatch` 时可从异常的 `diagnostic` 或 `progress` 回调中带 `cleaning=true` 的记录读取这些字段，记录不含命令原文、路径或网址。
+
+- 阶段有 `deps`、`build`、`index`、`download`、`unpack`、`verify`、`publish`。下载和解压可并行，明确的失败摘要优先于最后一次进度。
+- 原因有 `locked`、`access`、`space`、`path_too_long`、`network`、`timeout`、`command`、`io`。`command` 表示命令失败、原因未知，`io` 表示其他本地文件错误。
 
 ## 调度与预算
 
@@ -296,7 +307,7 @@ tenon delivery show --run "$id" --json
 
 区分三种进度。
 
-1. **运行状态**看 `status.state`。`starting/running` 表示后台活动，`pausing/stopping` 表示正在交接，`paused` 查看预算和暂停原因，`waiting` 查看决策，`blocked` 查看阻碍，`failed/interrupted` 检查运行记录。
+1. **运行状态**看 `status.state`。`starting/running` 表示后台活动，`pausing/stopping` 表示正在交接，`paused` 查看预算、等待条件和暂停原因，`waiting` 查看决策，`blocked` 查看[持续无实质进展的判定记录](RuntimeProgress.zh-CN.md)，`failed/interrupted` 检查运行记录。
 2. **证明计划**看 `plan next` 或 `plan check` 的 `state`、`ready[]`、`blocked[]`。`ready[].id` 可作为工具的 `--task`。`scope show` 在委托固定前可以是 `null`，此时自动接件的交付数组也可能为空。
 3. **交付结论**看 `delivery show`。`items[]` 按委托列出 `goal`、`statement`、`status`、`plan_state`、`reason`、`header` 和 `evidence`。逐项状态为 `proved`、`refuted`、`blocked` 或 `pending`。`counts` 只列出现过的状态。
 
@@ -318,7 +329,8 @@ tenon delivery show --run "$id" --json
 
 - **请求预算耗尽**。用 `budget --json` 找到触发项。用户允许追加请求后可用 `resume --run "$id" --extra-turns 10`，其他预算仍独立生效。
 - **模型会话失效**。`resume --run "$id" --fresh-task prover:目标ID` 只重建一个角色会话，`--fresh-agents` 重建全部。两者互斥，均保留已有证明。
-- **分支阻塞**。`resume --run "$id" --plan-task 目标ID` 可单独恢复没有自身阻塞、尚未派工的开放 Manager 分支。对已固定委托、无在途任务、有受阻项且没有待做项的 `paused/blocked` 项目，`resume --run "$id" --recheck` 可单独重验，不接受追加预算或重建会话参数。
+- **分支阻塞**。`resume --run "$id" --plan-task 目标ID` 可单独恢复没有自身阻塞、尚未派工的开放 Manager 分支。对已固定委托、无在途任务、有受阻项且没有待做项的 `paused/blocked` 项目，可单独重验已有成果。
+- **本地重验**。`resume --run "$id" --recheck` 不调用模型，不接受追加预算或重建会话参数。预算耗尽时，草稿和声明基准仍一致的候选可按原稿重验。修订仅涉及历史复用要求且证明已齐备时，可直接重新终验。运行控制须包含 `recheck`，最终交付仍须通过 Lean、下游调用和当前委托要求。
 - **记录异常**。先用 `tenon doctor --run "$id" --json` 读取 `issues` 和 `warnings`。需要修复时使用 `tenon repair --run "$id" --json`。`doctor --run "$id" --evaluate` 分析本地记录并写入反馈库，用 `tenon feedback report --run "$id"` 读取。
 - **保存与恢复**。让后台交接并释放写锁后，`tenon checkpoint --run "$id" --json` 返回 `checkpoint`。`checkpoint --list` 列出可选版本。`tenon restore --run "$id" --checkpoint "$checkpoint" --json` 恢复到新运行，返回新 `id` 和 `source_run`，省略 `--checkpoint` 使用最新版本。新副本需要重新核对参与者和授权。
 

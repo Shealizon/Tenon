@@ -2,22 +2,38 @@
 
 import json
 import sqlite3
+import time
 from collections import defaultdict
 from contextlib import contextmanager
 from threading import Lock
 
 from . import budget, slots
-from .monitor_data import _can_edit_settings, _journal_locks, _local_owner, _read
-from .state import LIVE, Journal, RunError, attributed, encode
+from .monitor_data import _can_edit_settings, _journal_entry, _journal_locks, _local_owner, _read
+from .state import LIVE, Journal, JournalBusy, RunError, attributed, encode
 
 
 class ProjectJournal(Journal):
     """Serialize short SQLite transactions with local polling, never whole model turns."""
 
     @contextmanager
-    def connect(self, *, write=False):
-        with _journal_locks[self.id], super().connect(write=write) as db:
-            yield db
+    def connect(self, *, write=False, timeout=15):
+        with _journal_entry(self.id):
+            lock = _journal_locks[self.id]
+            started = None
+            if not lock.acquire(blocking=False):
+                started = time.monotonic()
+                if timeout <= 0 or not lock.acquire(timeout=timeout):
+                    raise JournalBusy("local_lock")
+            try:
+                # A queued reader and SQLite share one busy-wait allowance.
+                if started is not None:
+                    timeout -= time.monotonic() - started
+                    if timeout <= 0:
+                        raise JournalBusy("local_lock")
+                with super().connect(write=write, timeout=timeout) as db:
+                    yield db
+            finally:
+                lock.release()
 
 
 _action_locks = defaultdict(Lock)

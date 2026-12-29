@@ -78,7 +78,7 @@ def _split_assignment(source):
     return source, "", ""
 
 
-def source_header(source, decl):
+def source_header(source, decl, *, limit=3000):
     """Extract a declaration prefix conservatively. Never scan for a later ':= by'."""
     entries = list(_DECL.finditer(source))
     exact = [m for m in entries if m["name"] == decl]
@@ -87,7 +87,7 @@ def source_header(source, decl):
         return None
     match = candidates[0]
     boundary = next((m.start() for m in entries if m.start() > match.start()), len(source))
-    prefix, sep, _ = _split_assignment(source[match.start() : min(boundary, match.start() + 3000)])
+    prefix, sep, _ = _split_assignment(source[match.start() : min(boundary, match.start() + limit)])
     # Equation-style declarations normally have no `:=` delimiter. A line
     # starting with `|` is also valid inside a type, for example a multiline
     # absolute value expression. Do not reject it here. `where`, `end`, and a
@@ -190,6 +190,7 @@ def check_signature(target):
         raise ProofError(f"{target['decl']} 第 {line} 行第 {column} 列 · {message}")
 
     stack = []
+    in_result = False
     for pos in range(command.start("name"), len(text)):
         char = text[pos]
         if char in _PAIRS:
@@ -197,6 +198,10 @@ def check_signature(target):
         elif char in _PAIRS.values():
             if not stack or stack.pop()[1] != char:
                 error(pos, f"括号 {char} 不匹配")
+        elif not stack and not in_result and char == ",":
+            error(pos, "声明参数后需要冒号，不能使用逗号")
+        elif not stack and char == ":":
+            in_result = True
         elif "\u1e00" <= char <= "\u1eff":
             # Lean's isLetterLike excludes Latin Extended Additional.
             error(pos, f"标识符含未转义字符 {char}，请使用 ASCII 名称或 «{char}»")
@@ -458,6 +463,40 @@ def module_imports(source):
     return {n for token in names if MODULE.fullmatch(n := token.replace("«", "").replace("»", ""))}
 
 
+def basic_arithmetic_target(target):
+    """Drop only a redundant umbrella import from a closed arithmetic statement.
+
+    Unknown type names can silently become implicit parameters under bare
+    Lean. Do not infer a replacement type, namespace, or missing variable.
+    """
+    header = target["header"]
+    decl = _DECL.search(header)
+    if not decl or target.get("kind") == "definition":
+        return None
+    before = header[: decl.start()]
+    prefix = re.sub(r"(?m)^[ \t]*import[ \t]+Mathlib[ \t]*\r?\n", "", before)
+    if prefix == before or any(
+        line.strip() and not re.fullmatch(r"import\s+(?:Init|Std|Lean|Main)(?:\.[\w']+)*", line.strip())
+        for line in prefix.splitlines()
+    ):
+        return None
+    try:
+        binders, result = _signature_parts(header.rstrip()[decl.end() : -len(":= by")].strip())
+    except ProofError:
+        return None
+    names = {"True", "False", "Nat", "Int"}
+    for binder in binders:
+        match = re.fullmatch(r"\(\s*([A-Za-z][\w'\s]*)\s*:\s*(?:Nat|Int)\s*\)", binder)
+        if not match:
+            return None
+        names.update(match[1].split())
+    if not re.fullmatch(r"[\w'\s():=<>+*/%^∣≤≥≠∧∨¬→↔-]+", result) or any(
+        name not in names for name in re.findall(r"[^\W\d][\w']*", result)
+    ):
+        return None
+    return dynamic_target(dict(target, header=prefix + header[decl.start() :], check=None))
+
+
 def rename_imports(source, modules):
     """Change only module identifiers, preserving strings, comments and declaration names."""
     parts, pos = [], 0
@@ -480,7 +519,7 @@ def signature_refs(header):
     if not command:
         return set()
     return {
-        name.removeprefix("_root_.") for name in re.findall(r"[\w']+(?:\.[\w']+)+", text[command.end() :])
+        name.removeprefix("_root_.") for name in re.findall(r"(?<![\w'])[\w']+(?:\.[\w']+)+", text[command.end() :])
     }
 
 
@@ -651,6 +690,10 @@ def extend_target(target, modules, reuse):
         else:
             extra.update(header=header, modules=packed, packed=True)
     if reuse:
+        # A private helper may otherwise shadow the imported declaration.
+        own = reservations(extra)
+        if any(names_for(m).intersection(own) for m in reuse):
+            raise ProofError("复用项与草稿的声明或文件同名")
         extra["reused"] = [m["decl"] for m in reuse]
     return dynamic_target(extra)
 
@@ -1000,10 +1043,35 @@ def module_nodes(goal, target):
     return nodes
 
 
+def _lean_blocks(text):
+    blocks = re.findall(r"(?ms)^```lean[ \t]*\n(.*?)^```[ \t]*$", text)
+    return blocks if text.count("```") == 2 * len(blocks) else []
+
+
+def original_layout(request, target, proof):
+    """Restore only a missing first indent, never realign a submitted tactic tree."""
+    if not request or not proof or proof[0].isspace() or "\n " not in proof:
+        return proof
+    source = "\n".join(_lean_blocks(request))
+    if not source or any(mark in source for mark in ("--", "/-", '"', "«", "\t", "\r")):
+        return proof
+    matches = [m for m in _DECL.finditer(source) if m["name"] == target["decl"]]
+    if len(matches) != 1:
+        return proof
+    signature, _, body = _split_assignment(source[matches[0].start() :])
+    header = source_header(target["header"], target["decl"])
+    if not header or signature.split() != header.split() or not body.lstrip(" ").startswith("by\n "):
+        return proof
+    original = body.partition("\n")[2].rstrip()
+    if original.lstrip(" ") == proof.rstrip():
+        return original
+    return proof
+
+
 def exact_problem(text, workspace, *, root=None):
     """Recognize only independent definitions followed by one unproved Lean statement."""
-    blocks = re.findall(r"(?ms)^```lean[ \t]*\n(.*?)^```[ \t]*$", text)
-    if not blocks or text.count("```") != 2 * len(blocks):
+    blocks = _lean_blocks(text)
+    if not blocks:
         return None
     library = "Main"
     if root is not None:
