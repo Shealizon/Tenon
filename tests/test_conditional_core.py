@@ -91,6 +91,25 @@ class CoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ProofError, "Main.TenonCore"):
             run("lake", "build", "+Main.b", cwd=self.final)
 
+    def test_input_diagnostics_separate_imports_and_body_without_storing_text(self):
+        def check(source):
+            timing = {}
+
+            def accept(*args, **kwargs):
+                return subprocess.CompletedProcess(args, 0, "TENON_CONDITIONAL_OK")
+
+            conditional.check_stdin(self.stage, source, accept, timing=timing)
+            return timing["conditional_input"]
+
+        base = check("import Init\n-- private body")
+        edit = check("import Init\n/-\nimport Main.Hidden\n-/\n-- another body")
+        extra = check("import Init\nimport Main.A\n-- private body")
+        self.assertNotIn("private", str(base))
+        self.assertEqual(base["imports"], edit["imports"])
+        self.assertNotEqual(base["source"], edit["source"])
+        self.assertNotEqual(base["imports"], extra["imports"])
+        self.assertEqual(base, check("import Init\n-- private body"))
+
     def test_mismatch_and_corrupted_artifacts(self):
         a = claim("a", ": True", ["Init"])
         b = claim("b", ": True", ["Main.a"])

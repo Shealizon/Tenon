@@ -95,3 +95,4 @@ class OperationLog:
     task: Optional[str] = None
     tool: Optional[str] = None
     caller_channel: Optional[str] = None
+    caller_fallback: Optional[dict] = None

@@ -93,8 +93,8 @@ def revisit_waits(db, project, plan, *, changed=None):
                 break
 
 
-def _manager_call(db, project, agent, key, event):
-    """Only pair a scoped Manager's issue with its own successful tool receipt."""
+def _manager_call(db, project, agent, key, event, *, tool="task.block"):
+    """Bind a scoped tool receipt to the actual Manager, run and workspace."""
     call = event.get("call_id")
     if (
         agent == event.get("actor") == "manager:" + key
@@ -103,7 +103,7 @@ def _manager_call(db, project, agent, key, event):
         and event.get("run_id") == db.id
         and event.get("task") == key
         and (key not in project.targets or event.get("workspace") == project.targets[key].get("workspace"))
-        and event.get("tool") == "task.block"
+        and event.get("tool") == tool
         and event.get("origin") in ("model", "automatic")
         and isinstance(call, str)
         and re.fullmatch("[0-9a-f]{24}", call)
@@ -780,3 +780,121 @@ def checkpoint_recovery(db, project, plan, fixed=(), *, repaired=(), duplicates=
                 recovered[key] = "所引原文已到位，请查阅并继续拆分证明，核对适用条件。 " + papers
     recovered.update(dict.fromkeys(_propagated(plan, blocks, recovered), ""))
     return recovered
+
+
+def issue_detail(task, source, reason):
+    """Bind the consumer's wait to the exact report sent by the sibling check."""
+    return reason if source == task else f"{task} 检验未通过，原命题尚未证伪。{reason}"
+
+
+class _PairReceipt(NamedTuple):
+    created: int
+    opened: int
+    hold: int
+    wait: int
+    authenticated_notice: bool
+
+
+def _pair_wait(db, project, plan, caller, source, check, boundary):
+    """Link a current check hold to an explicit wait from its actual consumer."""
+    from .refutation_notice import _original
+
+    original = _original(db, project, plan, check, db.info()["config"].get("revision", 1))
+    if not original or original[0] <= boundary:
+        return None
+    created, notice = original
+    opened = hold = wait = None
+    # A newer action invalidates the old handshake even if the prose matches.
+    for row in db.rows(
+        """SELECT id,kind,agent,data FROM events WHERE id>? AND (
+             (kind IN ('issue_opened','issue_handled','issue_resolved','branch_reopened','route',
+                       'interface_repaired','replanned','reference_wait','refuted','accepted','doctor_applied')
+              AND json_extract(data,'$.goal') IN (?,?,?))
+             OR (kind='tool_call' AND json_extract(data,'$.tool') IN ('task.block','task.resume','plan.split')
+                 AND json_extract(data,'$.outcome')='success' AND json_extract(data,'$.task') IN (?,?,?))
+           ) ORDER BY id""",
+        (created, caller, source, check, caller, source, check),
+    ):
+        data = json.loads(row["data"])
+        kind = row["kind"]
+        key = data.get("task" if kind == "tool_call" else "goal")
+        if kind == "doctor_applied":
+            if data.get("watch"):
+                opened = hold = wait = None
+            continue
+        if kind.startswith("issue_"):
+            if key != caller or data.get("source") != source:
+                continue
+            if (kind == "issue_handled" and hold and not wait and _manager_wait(row, caller, data)
+                    and not data.get("reopened") and data.get("detail") == opened[2]):
+                wait = row["id"]
+            else:
+                opened = hold = wait = None
+                if kind == "issue_opened" and not data.get("reopened") and not data.get("unused"):
+                    call = _manager_call(db, project, row["agent"], check, data)
+                    if call and call[3] == "codex":
+                        opened = row["id"], call, data.get("detail")
+            continue
+        if (kind == "tool_call" and key == check and opened and not hold
+                and _manager_call(db, project, row["agent"], check, data) == opened[1]
+                and data.get("reason") == plan.goals[check]["blocked"]
+                and opened[2] == issue_detail(check, source, data["reason"])):
+            hold = row["id"]
+        else:
+            opened = hold = wait = None
+    if not wait:
+        return None
+    # Neither the objection nor the check's failed attempt is caller evidence.
+    return _Report(
+        _PairReceipt(created, opened[0], hold, wait, bool(notice)), plan.goals[source]["blocked"],
+        dict(source=source, pending_check=True,
+             detail="原命题与其否定检查均未完成，两者均未获核验。仅复查调用关系，保留双方的冻结与核验边界。"),
+    )
+
+
+def paired_waits(db, project, plan, frozen, boundary, *, note=None):
+    """One structural review when only paired waits remain in a local scope.
+
+    A conditional proof is a legitimate consumer. Do not touch its draft or
+    either frozen leaf. An open issue already gives the Manager its own turn.
+    """
+    pairs = {}
+    for check, target in project.targets.items():
+        source = target.get("refutes")
+        if (source and check in plan.goals and check not in plan.detached and check not in plan.retired
+                and plan.goals[check].get("blocked") and plan.goals.get(source, {}).get("blocked")
+                and len(plan.parents[check]) == 1):
+            pairs.setdefault(plan.parents[check][0], []).append((source, check))
+    if not pairs:
+        return {}
+    from .scope import managed_scopes, management_log
+
+    scopes = managed_scopes(plan, project.goal)
+    busy = set(frozen) | {j["goal"] for j in db.pending()}
+    busy.update(i["goal"] for i in management_log(db)[1])
+    todo, reachable = [project.goal], set()
+    while todo:
+        k = todo.pop()
+        if k not in reachable and not plan.items[k].get("blocked"):
+            reachable.add(k)
+            todo.extend(plan.items[k].get("children", ()))
+    found = {}
+    for key, group in pairs.items():
+        members = {k for pair in group for k in pair}
+        pending = {k for k in plan.premises(key) if plan.states[k] != "done"}
+        if (key not in scopes or key in busy or members & busy or pending != members
+                or plan.items[key].get("blocked") or plan.states[key] != "blocked"
+                or project.targets.get(key, {}).get("refutes")):
+            if note:
+                note("scope_unavailable")
+            continue
+        if key not in reachable:
+            if note:
+                note("closed_path")
+            continue
+        reports = [_pair_wait(db, project, plan, key, src, chk, boundary) for src, chk in sorted(group)]
+        if all(reports):
+            found[key] = tuple(reports)
+        elif note:
+            note("unverified_wait")
+    return found

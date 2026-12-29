@@ -518,9 +518,17 @@ def signature_refs(header):
     command = _DECL.search(text)
     if not command:
         return set()
-    return {
-        name.removeprefix("_root_.") for name in re.findall(r"(?<![\w'])[\w']+(?:\.[\w']+)+", text[command.end() :])
-    }
+    return _qualified_names(text[command.end() :])
+
+
+def _qualified_names(text):
+    return {name.removeprefix("_root_.") for name in re.findall(r"(?<![\w'])[\w']+(?:\.[\w']+)+", text)}
+
+
+def mentions_removed(proof, targets, removed):
+    """Veto speculative redelivery only. Never use spelling to authorize a proof."""
+    refs = _qualified_names(_masked(proof))
+    return any(targets.get(k, {}).get("decl") in refs for k in removed)
 
 
 def with_imports(header, modules):

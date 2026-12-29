@@ -109,6 +109,13 @@ class SharedLeanTests(unittest.TestCase):
         with self.assertRaises(LeanError):
             client.check(*args, modules=[{"decl": "Main.unrelated"}])
         modules = [{"decl": "Main.unitValue"}]
+        # The local package creates a non-empty manifest. Do not adopt those new
+        # inputs during a check that started without a manifest.
+        self.assertFalse((self.root / "lake-manifest.json").exists())
+        with self.assertRaises(LeanInputsChanged):
+            client.check(*args, modules=modules)
+        manifest = json.loads((self.root / "lake-manifest.json").read_text())
+        self.assertTrue(manifest["packages"])
         self.assertTrue(client.check(*args, modules=modules)["ok"])
         self.assertTrue(client.goals(*args, 3, 1, modules=modules)["reused"])
         self.assertFalse((self.root / "Main").exists())

@@ -148,6 +148,8 @@ class JournalRetryTests(unittest.TestCase):
         writer = self.connection()
         writer.execute("PRAGMA busy_timeout=5")
         runner._cycle.side_effect = lambda: self._blocked_turn(holder, writer)
+        # Exercise actual state persistence even with a mocked worker loop.
+        runner._finish_state = Supervisor._finish_state.__get__(runner)
         Supervisor.run(runner)
         runner._cycle.assert_called_once()
         self.assertEqual(self.journal.info()["state"], "paused")

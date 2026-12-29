@@ -127,6 +127,7 @@ from .state import (
     attributed,
     encode,
     journal_diagnostic,
+    model_attempt,
     proof_slot,
     proposes_modules,
     record,
@@ -428,9 +429,14 @@ class Agents:
             )
 
     @contextmanager
-    def _slot(self, name, goal, priority, chat, alternative=None, *, announce=True, role=None):
+    def _slot(self, name, goal, priority, chat, alternative=None, *, announce=True, role=None, spare=False):
         """Owner messages lead. Other tickets age one level per wave, FIFO on ties."""
         with self.condition:
+            if spare and (
+                self.waiting or name in self.active or len(self.active) >= self.limit
+                or self.db.has_messages(self.control)
+            ):
+                raise SessionDeferred("优先处理正式任务")
             if alternative:
                 # Leave a seat for the primary even between its tool calls.
                 reserved = int("prover:" + goal not in self.active)
@@ -475,7 +481,7 @@ class Agents:
                                 self.exploring = (alternative, AlternativeStop(self.control))
                             self.started += 1
                             break
-                    if alternative:
+                    if alternative or spare:
                         raise SessionDeferred("优先处理排队任务")
                     self.condition.wait(0.15)
             finally:
@@ -577,34 +583,41 @@ class Agents:
             )
         return self.clients[name]
 
-    def diagnose(self, goal, evidence):
-        """One isolated, metered advisory turn, without a tool session or retries."""
+    def diagnose(self, goal, evidence, *, spare=False):
+        """Isolated advice. Only an unanswered transport across sleep can retry once."""
         from .protocol import doctor_request
 
         request = doctor_request(goal, evidence)
         name = "doctor:" + goal
-        with (
-            task_scope("diagnose:" + goal),
-            attributed(
-                actor=name,
-                actor_type="llm",
-                role="doctor",
-                task="diagnose",
-                channel="codex",
-                run_id=self.db.id,
-            ),
-            self.proof_session(name),
-            self._admit(name, "diagnose", request, "doctor", False, goal, 0) as lease,
-        ):
-            suspended_at = _suspend_total()
-            try:
-                answer = self._turn(name, "diagnose", request, lease)
-            except CodexError as exc:
-                self._failure(name, name, exc, lease[2], suspended_at=suspended_at)
-                self._check_admission(False)
-                raise
-            self._success()
-            return answer
+        for attempt in range(2):
+            with (
+                task_scope("diagnose:" + goal),
+                attributed(
+                    actor=name,
+                    actor_type="llm",
+                    role="doctor",
+                    task="diagnose",
+                    channel="codex",
+                    run_id=self.db.id,
+                ),
+                self.proof_session(name),
+                self._admit(name, "diagnose", request, "doctor", False, goal, 0, spare=spare) as lease,
+            ):
+                suspended_at = _suspend_total()
+                try:
+                    answer = self._turn(name, "diagnose", request, lease)
+                except CodexError as exc:
+                    category = self._failure(name, name, exc, lease[2], suspended_at=suspended_at)
+                    self._check_admission(False)
+                    if category != "wake" or attempt or spare:
+                        raise
+                else:
+                    self._success()
+                    return answer
+            # Release the lease before backoff. A fresh admission rechecks
+            # cancellation, quota, slots and the model budget.
+            self.db.event("model_retry", name, category="wake", retry=1, delay_ms=3000)
+            self._backoff(3, False)
 
     def search_paper(self, name, goal, title):
         """Last resort for a public citation. Never attach the planning conversation."""
@@ -689,7 +702,8 @@ class Agents:
             repair = ""
             timeouts = 0
             for attempt in range(len(self.RETRY_DELAYS) + 1):
-                if refresh and ((attempt and repair != "correct") or name in self.compacted):
+                refreshed = bool(refresh and ((attempt and repair != "correct") or name in self.compacted))
+                if refreshed:
                     request = refresh()
                     self.compacted.discard(name)
                 outgoing = (request[0] + "\n" + correction, request[1]) if correction else request
@@ -708,6 +722,9 @@ class Agents:
                         reuse=reuse if not attempt and not correction else None,
                         alternative=alternative,
                         members=members,
+                        attempt=attempt,
+                        trigger=("correction" if correction else "retry_refresh" if attempt and refreshed
+                                 else "retry" if attempt else "context_refresh" if refreshed else None),
                     ) as lease,
                 ):
                     suspended_at = _suspend_total()
@@ -832,6 +849,9 @@ class Agents:
         reuse=None,
         alternative=None,
         members=(),
+        spare=False,
+        attempt=0,
+        trigger=None,
     ):
         """Reserve only for the RPC. Quota refresh and budget waits hold no lease."""
         queued = time.monotonic()
@@ -839,8 +859,8 @@ class Agents:
         while True:
             try:
                 with self._slot(
-                    name, goal, priority, chat, alternative, announce=announce, role=role
-                ) as resources:
+                    name, goal, priority, chat, alternative, announce=announce, role=role, spare=spare
+                ) as resources, model_attempt(self.db.id, name, task, attempt=attempt, trigger=trigger):
                     index, route, pricing = resources
                     announce = False
                     # The parent can close while this worker waits for a shared slot.
@@ -858,6 +878,7 @@ class Agents:
                         prompt_chars=len(request[0]) if isinstance(request[0], str) else None,
                         reuse=reuse,
                         alternative=alternative,
+                        spare=spare,
                         route=route,
                         pricing=pricing,
                     )
@@ -868,7 +889,7 @@ class Agents:
             except SlotsChanged as exc:
                 self.configure(exc.limit)
             except budget.RefreshQuota:
-                if alternative:
+                if alternative or spare:
                     raise SessionDeferred("订阅额度待刷新")
                 with self.quota_lock:
                     self._check_admission(chat)
@@ -882,7 +903,7 @@ class Agents:
                         self.quota_error = str(exc)
                         raise
             except budget.AwaitResponse:
-                if alternative:
+                if alternative or spare:
                     raise SessionDeferred("响应预算已预留")
                 with self.condition:
                     self.condition.wait(0.75)
@@ -3020,7 +3041,9 @@ class Supervisor:
             error = exc
         finally:
             elapsed = round((time.monotonic() - start) * 1000)
-            limit = self._limits.get(workspace, 4 if ready else CHECKPOINT_LIMIT)
+            # A validated wide layer has demonstrated its actual capacity.
+            # A failed probe still shrinks from the attempted size.
+            limit = self._limits.get(workspace, max(4, len(batch)) if ready else CHECKPOINT_LIMIT)
             preserve = (
                 isinstance(error, (StaleCandidate, CallerError, DependencyError))
                 or isinstance(error, VerificationLimit)
@@ -3173,8 +3196,10 @@ class Supervisor:
         if first["state"] != "delivered" or report["validation"] != "lean":
             return False
         name = first["workspace"]
+        capacity = self.queue.lean_snapshot()
+        first_batch = limit is None and name not in self._limits
         limit = limit or self._limits.get(name, 4)
-        if self.queue.lean_snapshot()["pressure"]:
+        if capacity["pressure"]:
             limit = min(limit, 2)
         held = self.db.conditions()
         if len(jobs) + len(held) < 2 or limit < 2:
@@ -3182,12 +3207,27 @@ class Supervisor:
         if self._refresh_conditions(report, held, plan):
             return True
         held = [j for j in held if j["id"] not in self._check_wait]
+        # Expand only a full, already available first layer. Never delay a
+        # narrow layer, a shared prerequisite, a retry or a pending Lean user.
+        wide = (first_batch and len(jobs) >= CHECKPOINT_LIMIT and not held
+                and not capacity["pressure"] and not capacity.get("waiting")
+                and not capacity.get("verifying"))
+        if wide:
+            group = publication(jobs, (), plan, self.project.targets, report["ready"], CHECKPOINT_LIMIT)
+            if len(group) == CHECKPOINT_LIMIT and all(
+                j["state"] == "delivered" and not self.failures.get(j["goal"])
+                and len(plan.parents.get(j["goal"], ())) <= 1
+                for j in group
+            ):
+                requested = {j["goal"]: j["result"]["base"] for j in group}
+                if self.project.batch_bases(requested) == requested:
+                    return self._verify_batch(group, "ready")
         batch = publication(jobs, held, plan, self.project.targets, report["ready"], limit)
         if not batch:
             return False
-        for job in batch:
-            if job["state"] == "delivered" and self.project.base(job["goal"]) != job["result"]["base"]:
-                return False
+        direct = {j["goal"]: j["result"]["base"] for j in batch if j["state"] == "delivered"}
+        if self.project.batch_bases(direct) != direct:
+            return False
         return self._verify_batch(batch, "ready")
 
     def _integrate_ready(self, jobs):
@@ -3693,6 +3733,7 @@ class Supervisor:
         model = role_models.selected(self.config, self.agents.manager)
         shared = self.layered and flash.shared_scope(self.scope) and flash.selected(self.db.home, model)
         running, announced, deferred = {}, set(), {}
+        reviews, seen_reviews = {}, set()
         dispatch_waits = {}
         session_issue = None
         draining = False
@@ -3753,6 +3794,10 @@ class Supervisor:
                             # Preserve the original assignment, draft and
                             # branch. Only this supervisor skips it until resume.
                             deferred.update(dict.fromkeys(finished, str(exc)))
+                for key, entry in list(reviews.items()):
+                    if entry[0].done():
+                        del reviews[key]
+                        self._finish_review(entry, running)
                 if self.layered and self.control.poll() == "run":
                     self._planning_requests(running)
                 if self.route_wait and self.control.poll() == "run" and self.route_wait.retry(running):
@@ -3896,7 +3941,7 @@ class Supervisor:
                 if shared and not self.project.targets:
                     available = [] if running else available[:1]
                 if self.control.poll() == "drain" or self.db.has_messages(self.control):
-                    if not running and not verifier and (not pending or self.control.poll() == "drain"):
+                    if not running and not verifier and not reviews and (not pending or self.control.poll() == "drain"):
                         return report
                     available = []
                 if self._dispatch_known(available):
@@ -4030,7 +4075,9 @@ class Supervisor:
                             role=self.agents.manager,
                         )
                         running[key] = pool.submit(self._direct, report, [task], key, priority)
-                if not running and not verifier:
+                if self.layered and report.get("blocked") and not deferred and not window_wait:
+                    self._start_reviews(pool, reviews, seen_reviews, running, verifier, window)
+                if not running and not verifier and not reviews:
                     if deferred:
                         goal = next((k for k, v in deferred.items() if isinstance(v, OutputDeferred)), None)
                         if goal is not None:
@@ -4048,7 +4095,7 @@ class Supervisor:
                     if self._check_wait:
                         raise Halt("paused", f"核验受阻，已保留 {len(self._check_wait)} 项候选，可继续核验")
                     return dict(report, ready=frontier)
-                active = [*running.values(), *(f for f in (inbox, verifier) if f)]
+                active = [*running.values(), *(r[0] for r in reviews.values()), *(f for f in (inbox, verifier) if f)]
                 # A tool can release a slot long before its worker completes.
                 # Sample only the counters while blocked, not the whole plan.
                 capacity_wait = (
@@ -4079,7 +4126,7 @@ class Supervisor:
             raise
         finally:
             stop.set()
-            if running and not draining:
+            if (running or reviews) and not draining:
                 self.control.cancel_workers.set()
             self._pool = None
             pool.shutdown(wait=True, cancel_futures=True)
@@ -4640,20 +4687,24 @@ class Supervisor:
             current = self.project.next(early=True)["ready"]
             task = next((t for t in current if t["id"] == goal), None)
             if goal in self.project.targets and task and task["action"] in ("prove", "compose"):
+                instruction = action["instruction"].strip()
+                if not instruction:
+                    if not task.get("premises"):
+                        return  # No explicit dispatch for a closed interface.
+                    instruction = action["via"]  # Keep ordinary parallel conditional work.
                 if self._awaiting_imports(task) or goal in Session.deferred_drafts(self.db, [task]):
                     if self._defer_composition(goal, "路线已登记，保留现稿，等待前提正式通过后合成"):
                         last = self.db.rows("SELECT max(id) AS n FROM jobs WHERE goal=?", (goal,))[0]["n"]
                         handoff = dict(after_job=last, route=self._signature(self.project.load_plan().goals[goal]))
                         self._remember_hints(session.actor.name, goal, [
-                            dict(id=goal, hint=action["instruction"].strip() or action["via"],
-                                 deferred_route=handoff)
+                            dict(id=goal, hint=instruction, deferred_route=handoff)
                         ])
                     return
                 job = dict(
                     agent="prover:" + goal,
                     goal=goal,
                     workspace=self.project.targets[goal]["workspace"],
-                    instruction=action["instruction"].strip() or action["via"],
+                    instruction=instruction,
                 )
                 try:
                     (assigned,) = session._assign_batch([job])
@@ -4892,7 +4943,7 @@ class Supervisor:
             info["first_error"] = [first["line"], first.get("column")]
         return info
 
-    def _diagnosis_version(self, goal, plan, *, blocked=False, base=None, reports=()):
+    def _diagnosis_version(self, goal, plan, *, blocked=False, base=None, reports=(), receipt=0):
         sources = {r.public["source"] for r in reports}
         if (
             goal not in plan.goals
@@ -4924,6 +4975,17 @@ class Supervisor:
             ):
                 return None
             base = [base, reports]
+        if blocked:
+            from .blocked import _boundary
+            from .idle_retry import review_scope
+
+            scope = review_scope(self.project, plan, goal, receipt, _boundary(self.db))
+            if not scope:
+                return None
+        if blocked or reports:
+            # An answered user message can change intent without changing the plan.
+            messages = self.db.rows("SELECT coalesce(max(id),0) AS n FROM messages")[0]["n"]
+            base = [base, scope.version, messages] if blocked else [base, messages]
         return self._signature(
             [
                 base,
@@ -4936,7 +4998,7 @@ class Supervisor:
 
     def _diagnose(
         self, goal, reason, *, forced=False, incident=None, planning=(), missing=(), blocked=False, reports=(),
-        research=False,
+        research=False, guard=None, receipt=0, spare=False,
     ):
         """Give one independent review to a stalled interface, outside the writer gate."""
         if not self.layered or goal in self.given:
@@ -4944,13 +5006,22 @@ class Supervisor:
         with self.queue.read():
             plan = Plan.load(self.project.plan)
             target = self.project.targets.get(goal, {})
+            if guard:
+                from .blocked import _boundary
+                from .idle_retry import review_scope
+
+                receipt = guard.receipt
+                if guard != review_scope(self.project, plan, goal, receipt, _boundary(self.db), reports):
+                    return None
             caller = bool(reports) and not blocked
             idle = blocked or caller
             if not (self.policy.auto or target.get("refutes") or (idle and not self.policy.serial)
                     or ("strategy" not in self.config and not self.policy.serial and not forced)):
                 return None
             base = self.project.base(goal) if target and goal in plan.goals else None
-            current = self._diagnosis_version(goal, plan, blocked=blocked, base=base, reports=reports)
+            current = self._diagnosis_version(
+                goal, plan, blocked=blocked, base=base, reports=reports, receipt=receipt
+            )
             if current is None:
                 return None
             frozen = goal in self.fixed or target.get("refutes")
@@ -4974,6 +5045,10 @@ class Supervisor:
             dependencies = {k: plan.states[k] for k in plan.premises(goal)}
             # Textual changes to the Manager's explanation do not buy more attempts.
             fingerprint = review_fingerprint(self.project, plan, goal)
+            if caller and reports[0].public.get("pending_check"):
+                # This evaluation has no authority to replay old candidate text.
+                history = []
+                fingerprint = self._pair_fingerprint(plan, goal, reports)
             if incident and incident.get("location"):
                 fingerprint = self._signature([fingerprint, incident["interface"]])
             if planning:
@@ -5015,20 +5090,12 @@ class Supervisor:
                 available = ["stop", "audit_interface"]
                 if origin["citations"] and self.paper.is_file() and not self.paper.is_symlink():
                     available.append("review_source")
-                if (origin["callers"] and not target.get("modules") and not plan.items[goal].get("children")
-                        and plan.items[goal].get("kind") != "definition"):
+                if (plan.parents[goal] and not target.get("modules")
+                        and all(state == "done" for state in dependencies.values())
+                        and plan.items[goal].get("kind") not in ("group", "definition")):
                     available.append("consider_refutation")
             # Only a previous idle stop without child evidence can be supplemented.
-            if idle and self.db.rows(
-                """SELECT 1 FROM events WHERE id>? AND kind='doctor_applied'
-                    AND agent=? AND json_extract(data,'$.fingerprint')=?
-                    AND NOT (? AND json_extract(data,'$.idle') IS 1
-                        AND json_extract(data,'$.decision') IS 'stop'
-                        AND json_extract(data,'$.goal') IS ?
-                        AND json_extract(data,'$.watch') IS NULL
-                        AND json_extract(data,'$.dependency_review') IS NULL) LIMIT 1""",
-                (boundary, "doctor:" + goal, fingerprint, blocked and bool(reports) and not research, goal),
-            ):
+            if idle and self._reviewed(goal, fingerprint, boundary, blocked and bool(reports) and not research):
                 return None
             evidence = dict(
                 allowed=available,
@@ -5053,17 +5120,46 @@ class Supervisor:
                 evidence["blocked_dependencies"] = [r.public for r in reports]
             if origin:
                 evidence["lineage"] = origin
-            if reports or research:
-                keys = [r.public["source"] for r in reports] or list(dependencies)[:4]
+            if blocked and not reports and not research:
+                from .scope import managed_scopes
+
+                manager = managed_scopes(plan, self.project.goal).get(goal)
+                if manager and not manager["parents"]:
+                    evidence["no_parent_manager"] = True
+            if reports or research or (blocked and dependencies):
+                keys = [r.public["source"] for r in reports] or list(dependencies)
+                # Supply actual local signatures, not proof bodies or old model
+                # reports. The wire budget still bounds this read-only packet.
                 evidence["interfaces"] = {
-                    k: self.project.targets.get(k, {}).get("header", "")[:1500] for k in keys
+                    k: self.project.targets[k]["header"] for k in keys
+                    if k in self.project.targets and self.project.targets[k].get("header")
                 }
             if missing:
                 evidence["missing_references"] = missing
-        decision, text = self._doctor_advice(goal, evidence, fingerprint, current)
+            from .doctor import review_context
+
+            facts = review_context(
+                goal, dict(evidence, previous=[dict(history[0])] if history else []),
+                caller=caller, targets=self.project.targets, revision=self.config.get("revision", 1),
+            )
+            if facts:
+                evidence["review"] = facts
+        decision, text = self._doctor_advice(goal, evidence, fingerprint, current, spare=spare)
         return decision, text, current, fingerprint
 
-    def _doctor_advice(self, goal, evidence, fingerprint, current):
+    def _reviewed(self, goal, fingerprint, boundary, supplement=False):
+        return bool(self.db.rows(
+            """SELECT 1 FROM events WHERE id>? AND kind='doctor_applied'
+                AND agent=? AND json_extract(data,'$.fingerprint')=?
+                AND NOT (? AND json_extract(data,'$.idle') IS 1
+                    AND json_extract(data,'$.decision') IS 'stop'
+                    AND json_extract(data,'$.goal') IS ?
+                    AND json_extract(data,'$.watch') IS NULL
+                    AND json_extract(data,'$.dependency_review') IS NULL) LIMIT 1""",
+            (boundary, "doctor:" + goal, fingerprint, supplement, goal),
+        ))
+
+    def _doctor_advice(self, goal, evidence, fingerprint, current, *, spare=False):
         from .blocked import _boundary
 
         available, reason = evidence["allowed"], evidence["error"]
@@ -5098,12 +5194,22 @@ class Supervisor:
                 **fields,
                 attempts=len(evidence["previous"]),
                 allowed=available,
+                **({"review": evidence["review"]} if evidence.get("review") else {}),
                 **evidence.get("incident", {}),
             )
-            response = self.agents.diagnose(goal, evidence)
+            try:
+                if spare:
+                    response = self.agents.diagnose(goal, evidence, spare=True)
+                else:
+                    response = self.agents.diagnose(goal, evidence)
+            except SessionDeferred as exc:
+                if not spare:
+                    raise
+                raise BranchClosed(goal) from exc
             decision = response.get("decision") if isinstance(response, dict) else None
             text = response.get("message") if isinstance(response, dict) else None
             if decision not in available or not isinstance(text, str) or not text.strip():
+                fields["invalid"] = True
                 decision, text = "stop", "诊断结果无效，保留原失败记录。" + reason
             text = text.strip()[:1200]
             self.db.event("doctor_decision", name, **fields, decision=decision, detail=text, version=current)
@@ -5714,6 +5820,240 @@ class Supervisor:
             )
         )
 
+    def _review_interrupted(self, cursor):
+        return (
+            self.control.poll() != "run" or self.project.reopened_scopes or self.route_wait
+            or self._priority or self._superseded(cursor) or self.db.has_messages(self.control)
+            or any(d["state"] == "pending" for d in self.db.decisions())
+        )
+
+    def _review_trace(self, event, **fields):
+        """Diagnostic counters only. The detached supervisor already redirects stderr."""
+        entry = dict(event=event, **fields)
+        if getattr(self, "_last_review_trace", None) == entry:
+            return
+        self._last_review_trace = entry
+        try:
+            print("review", encode(dict(at=time.time(), **entry)), file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
+
+    def _pair_fingerprint(self, plan, key, reports):
+        from .blocked import review_fingerprint
+
+        # One evaluation of this caller's actual interface per mandate. Neither
+        # a fresh explanation, a restart nor publication elsewhere renews it.
+        return self._signature(["pending_check", review_fingerprint(self.project, plan, key),
+                                sorted(r.public["source"] for r in reports)])
+
+    def _pair_scopes(self, plan, active, seen, boundary, note):
+        from .blocked import paired_waits, review_fingerprint
+        from .idle_retry import review_scope
+
+        frozen = self.fixed | set(self.given) | set(self._watches)
+        for key, reports in paired_waits(self.db, self.project, plan, frozen, boundary, note=note).items():
+            # Give an authenticated, as-yet unreviewed check its ordinary turn first.
+            if any(r.receipt.authenticated_notice and not self._reviewed(
+                r.public["source"] + "-refutation",
+                review_fingerprint(self.project, plan, r.public["source"] + "-refutation"), boundary,
+            ) for r in reports):
+                note("check_first")
+                continue
+            if self._reviewed(key, self._pair_fingerprint(plan, key, reports), boundary):
+                note("already_reviewed")
+                continue
+            scope = review_scope(self.project, plan, key, max(r.receipt.wait for r in reports), boundary, reports)
+            if not scope or scope.version in seen or scope.conflicts(plan, active):
+                note("overlap")
+                continue
+            yield scope
+
+    def _paired_advice(self, scope, *, spare):
+        return self._diagnose(
+            scope.key, "本层未完成的直接前提只剩未决的原命题与否定检查。"
+            "请独立评估当前调用关系是否仍需调整。未通过否定检查不能判定原命题真假。"
+            "只可建议本层复查或保持等待，不解冻原命题，也不重启检查。",
+            forced=True, reports=scope.reports, guard=scope, spare=spare,
+        )
+
+    def _finish_pair(self, scope, decision, cursor, running, *, spare):
+        """Reconstruct the authorized handoff under the single writer before consuming it."""
+        from .blocked import _boundary
+
+        if not decision:
+            self._review_trace("pair", result="no_advice", spare=spare)
+            return False
+        with self.queue.commit():
+            self.control.checkpoint(boundary=True)
+            plan = self.project.load_plan()
+            active = set(running) | {j["goal"] for j in self.db.pending()}
+            key = scope.key
+            if (
+                self._review_interrupted(cursor) or (not spare and active)
+                or scope not in self._pair_scopes(plan, active, set(), _boundary(self.db), lambda _: None)
+                or self._diagnosis_version(key, plan, reports=scope.reports) != decision[2]
+                or self._pair_fingerprint(plan, key, scope.reports) != decision[3]
+                or self._review_interrupted(cursor)
+            ):
+                self._review_trace("pair", result="expired", spare=spare)
+                return False
+            self._publish_caller(key, scope.reports, decision, spare=spare)
+        self._review_trace("pair", result=decision[0], spare=spare, receipt=scope.receipt)
+        return decision[0] == "replan"
+
+    def _independent_reviews(self, plan, active, seen, *, idle=False):
+        """Direct holds and independent consumer evaluations share existing slots."""
+        from .blocked import _boundary, review_fingerprint, reviewable
+        from .idle_retry import next_retry, protected_scopes, researchable, review_scope
+        from .stagnation import assess
+
+        boundary = _boundary(self.db)
+        protected = protected_scopes(self.db, self.project, self.fixed, set(self.given) | set(self._watches))
+        active = set(active) | {j["goal"] for j in self.db.pending()}
+        evidence, receipts, callers = {}, {}, {}
+        ordinary, extra = [], []
+        excluded = {}
+
+        def note(reason):
+            excluded[reason] = excluded.get(reason, 0) + 1
+
+        for key, parents, reason in reviewable(
+            self.db, self.project, plan, self.fixed, changed_only=True,
+            evidence=evidence, frozen=self.given, receipts=receipts, callers=callers if idle else None,
+        ):
+            record = receipts[key]
+            call = record.get("call")
+            if (
+                parents or evidence.get(key) or key in protected or key in active
+                or not call or call[3] != "codex" or record["event"] <= boundary
+                or record["report"].get("obstacle") in ("tool", "resource")
+            ):
+                note("not_independent")
+                continue
+            scope = review_scope(self.project, plan, key, record["event"], boundary)
+            if not scope or scope.version in seen or scope.conflicts(plan, active):
+                note("overlap")
+                continue
+            research = self._reviewed(key, review_fingerprint(self.project, plan, key), boundary)
+            if research and not researchable(self.db, self.project, plan, key, parents, record, protected):
+                note("no_new_evidence")
+                continue
+            (extra if research else ordinary).append((scope, reason, research))
+        pairs = list(self._pair_scopes(plan, active, seen, boundary, note))
+        self._review_trace("scan", idle=idle, active=len(active), direct=len(ordinary),
+                           supplemental=len(extra), pairs=len(pairs), excluded=excluded)
+        if not ordinary and not extra and not pairs:
+            return []
+        if idle or extra or pairs:
+            # Never displace a correction already earned by a failed attempt.
+            if next_retry(self.db, self.project, plan, self.fixed, protected):
+                self._review_trace("gate", reason="retry_priority")
+                return ordinary if not idle else []
+        if callers or not (extra or pairs):
+            return ordinary
+        stats = assess(self.db, self.project)
+        if stats["prolonged"] or stats.get("unavailable"):
+            return ordinary
+        return (ordinary or extra) + [(scope, "", False) for scope in pairs]
+
+    def _start_reviews(self, pool, reviews, seen, running, verifier, window):
+        if self.policy.mode != "fast" or self.policy.serial or self.agents.limit < 2:
+            self._review_trace("gate", reason="mode_or_limit")
+            return
+        if self.policy.busy(self.queue.lean_snapshot()) or self._check_wait:
+            self._review_trace("gate", reason="verification_pressure")
+            return
+        workers = len(set(running.values()))
+        with self.agents.condition:
+            seats = min(window, self.agents.limit) - max(len(self.agents.active), workers + len(reviews))
+            queued = bool(self.agents.waiting)
+        if seats <= 0 or queued:
+            self._review_trace("gate", reason="capacity_or_queue")
+            return
+        idle = not (workers or verifier or reviews)
+        with self.queue.read():
+            cursor = self._brief_cursor
+            if self._review_interrupted(cursor):
+                self._review_trace("gate", reason="intent_or_handoff")
+                return
+            plan = self.project.load_plan()
+            active = set(running) | reviews.keys()
+            choices = self._independent_reviews(plan, active, seen, idle=idle)
+            selected = []
+            for scope, reason, research in choices:
+                if scope.conflicts(plan, active):
+                    continue
+                selected.append((scope, reason, research))
+                active.add(scope.key)
+                if len(selected) >= seats:
+                    break
+        if idle and len(selected) < 2:
+            return
+        for scope, reason, research in selected:
+            seen.add(scope.version)
+            self._review_trace("dispatch", paired=bool(scope.reports), receipt=scope.receipt, spare=True)
+            if scope.reports:
+                future = pool.submit(self._paired_advice, scope, spare=True)
+            else:
+                future = pool.submit(
+                    self._diagnose, scope.key, reason, forced=True, blocked=True, research=research, guard=scope,
+                    spare=True,
+                )
+            reviews[scope.key] = future, scope, research, cursor
+
+    def _finish_review(self, entry, running):
+        """Only the scheduler publishes. Revalidate authority as well as the read set."""
+        from .blocked import _boundary, reviewable
+        from .idle_retry import protected_scopes, researchable, review_scope
+
+        future, scope, research, cursor = entry
+        try:
+            decision = future.result()
+        except SessionDeferred:
+            return
+        except CodexError:
+            if self.agents.outage:
+                raise
+            return
+        if scope.reports:
+            self._finish_pair(scope, decision, cursor, running, spare=True)
+            return
+        if not decision:
+            return
+        key = scope.key
+        with self.queue.commit():
+            self.control.checkpoint(boundary=True)
+            if self._review_interrupted(cursor):
+                return
+            plan = self.project.load_plan()
+            active = set(running) | {j["goal"] for j in self.db.pending()}
+            protected = protected_scopes(self.db, self.project, self.fixed, set(self.given) | set(self._watches))
+            if (
+                key in protected or _boundary(self.db) != scope.boundary
+                or review_scope(self.project, plan, key, scope.receipt, scope.boundary) != scope
+                or scope.conflicts(plan, active)
+                or self._diagnosis_version(key, plan, blocked=True, receipt=scope.receipt) != decision[2]
+                or self._reviewed(key, decision[3], scope.boundary)
+            ):
+                return
+            evidence, receipts = {}, {}
+            current = any(
+                k == key and not parents and not evidence.get(k) and receipts[k]["event"] == scope.receipt
+                for k, parents, _ in reviewable(
+                    self.db, self.project, plan, self.fixed, changed_only=True, evidence=evidence,
+                    frozen=self.given, receipts=receipts,
+                )
+            )
+            if not current or research and not researchable(
+                self.db, self.project, plan, key, [], receipts[key], protected
+            ):
+                return
+            if self._review_interrupted(cursor):
+                return
+            changed = self._publish_review(plan, key, [], (), research, decision, spare=True)
+        if not changed:
+            self._notify_doctor(key)
+
     def _continue_idle(self):
         """Prefer an actionable correction over another round of caller reviews."""
         if not self.layered or self.policy.serial:
@@ -5734,7 +6074,10 @@ class Supervisor:
             stats = assess(self.db, self.project)
             retry = None
             if report["blocked"] and not report["ready"] and not stats["prolonged"] and not stats.get("unavailable"):
-                retry = next_retry(self.db, self.project, plan, self.fixed, set(self.given) | set(self._watches))
+                retry = next_retry(
+                    self.db, self.project, plan, self.fixed, set(self.given) | set(self._watches),
+                    version=None if self._check_wait else self._diagnosis_version,
+                )
             if retry:
                 key, parents, ticket, reason = retry
                 with self.db.connect() as db:
@@ -5745,8 +6088,15 @@ class Supervisor:
                 if self.db.has_messages(self.control) or self._superseded(self._brief_cursor):
                     return True
                 ticket.update(work_ms=stats["work_ms"], since_event=stats["since_event"])
+                if ticket["category"] == "closed_premises":
+                    if self._review_interrupted(self._brief_cursor):
+                        return False
+                    detail = reason
+                    self._review_trace("capability", receipt=ticket["receipt"], diagnosis=ticket["diagnosis"])
+                else:
+                    detail = "上次复查后的新失败，请核对本层实际接口和执行结果。最近反馈：" + reason
                 self._reopen(
-                    {key: "上次复查后的新失败，请核对本层实际接口和执行结果。最近反馈：" + reason,
+                    {key: detail,
                      **dict.fromkeys(parents, "")},
                     "retry_evidence", recovery=ticket,
                 )
@@ -5756,7 +6106,92 @@ class Supervisor:
             return True
         if stats["prolonged"] or stats.get("unavailable") or not report["blocked"] or report["ready"]:
             return False
-        return self._review_idle(research=True)
+        if self._review_idle(research=True):
+            return True
+        from .blocked import _boundary
+
+        with self.queue.read():
+            cursor = self._brief_cursor
+            if self._review_interrupted(cursor) or self.db.pending():
+                return False
+            plan = self.project.load_plan()
+            excluded = []
+            pairs = list(self._pair_scopes(plan, set(), set(), _boundary(self.db), excluded.append))
+        self._review_trace("drain", pairs=len(pairs), excluded=sorted(set(excluded)))
+        for scope in pairs:
+            if self._review_interrupted(cursor) or self.db.pending():
+                return False
+            decision = self._paired_advice(scope, spare=False)
+            if self._finish_pair(scope, decision, cursor, (), spare=False):
+                return True
+            if self._review_interrupted(cursor):
+                return True
+        return False
+
+    def _return_idle_wait(self):
+        """Last check after the worker pool, verification and normal recovery drained."""
+        from .budget import snapshot
+        from .idle_retry import current_stop, stopped_waits
+        from .stagnation import assess
+
+        if not self.layered or self.policy.serial or self._check_wait:
+            return False
+        with self.queue.commit():
+            self.control.checkpoint(boundary=True)
+            cursor = self._brief_cursor
+            if self._review_interrupted(cursor) or self.db.pending():
+                return False
+            plan, report = self.project.frontier()
+            if report["ready"] or not report["blocked"]:
+                return False
+            # No model work inside this gate. A concurrent user or job event
+            # invalidates the read, including a message already answered.
+            head = self.db.rows("SELECT max(id) AS n FROM events")[0]["n"]
+            excluded = []
+            for key, reports, interface, boundary in stopped_waits(
+                self.db, self.project, plan, self.fixed, set(self.given) | set(self._watches),
+                note=excluded.append,
+            ):
+                version = self._diagnosis_version(key, plan, reports=reports)
+                fingerprint = (self._pair_fingerprint(plan, key, reports)
+                               if reports[0].public.get("pending_check") else interface)
+                stop = current_stop(self.db, key, boundary, fingerprint, version)
+                if not stop:
+                    excluded.append("stale_stop")
+                    continue
+                stats = assess(self.db, self.project)
+                if stats["prolonged"] or stats.get("unavailable"):
+                    return False
+                self.control.checkpoint(boundary=True)
+                if self._review_interrupted(cursor) or self.db.pending():
+                    return False
+                with self.db.connect(write=True) as db:
+                    if not db.execute(
+                        """SELECT 1 FROM run WHERE request='run' AND (SELECT max(id) FROM events)=?
+                           AND NOT EXISTS (SELECT 1 FROM messages WHERE reply IS NULL)
+                           AND NOT EXISTS (SELECT 1 FROM decisions WHERE state='pending')
+                           AND NOT EXISTS (SELECT 1 FROM jobs WHERE state IN ('assigned','delivered','applying'))""",
+                        (head,),
+                    ).fetchone():
+                        self._review_trace("wait", result="expired")
+                        return False
+                    budget = snapshot(db, home=self.db.home)
+                    if budget["reason"]:
+                        raise BudgetExhausted(budget["reason"])
+                    for item in reports:
+                        record(
+                            db, "issue_opened", "system:scheduler", goal=key,
+                            source=item.public["source"], reopened=True, wait_interface=interface,
+                            detail="当前未完成的直接前提均已挂起，没有在途或排队的任务会产生所等结果。"
+                            "请在本层权限内核查可执行的下一步，有可核验的操作就执行。"
+                            "若仍需等待，请明确缺少的条件、谁能提供它，以及本层为何无法继续。"
+                            "不得自行解除冻结、改动委托或把未决检查当成证明或反证。",
+                        )
+                self._review_trace("wait", result="returned", receipt=stop, sources=len(reports))
+                return True
+            if excluded:
+                self._review_trace("wait", result="held", excluded=sorted(set(excluded)))
+            return False
 
     def _review_idle(self, *, research=False):
         """One metered review per distinct stalled interface. Only a Manager can change it."""
@@ -5788,10 +6223,13 @@ class Supervisor:
             reports = evidence.get(key, ())
             if reports and not self._current_idle_reports(cursor, plan, key, parents, reports):
                 return True
-            decision = self._diagnose(key, reason, forced=True, blocked=True, reports=reports, research=research)
+            receipt = receipts[key]["event"]
+            decision = self._diagnose(
+                key, reason, forced=True, blocked=True, reports=reports, research=research, receipt=receipt
+            )
             if not decision:
                 continue
-            action, text, version, fingerprint = decision
+            version = decision[2]
             with self.queue.commit():
                 self.control.checkpoint(boundary=True)
                 current = self.project.load_plan()
@@ -5800,38 +6238,45 @@ class Supervisor:
                     or any(d["state"] == "pending" for d in self.db.decisions())
                     or plan.data != current.data
                     or not self._current_idle_reports(cursor, current, key, parents, reports)
-                    or self._diagnosis_version(key, current, blocked=True, reports=reports) != version
+                    or self._diagnosis_version(key, current, blocked=True, reports=reports, receipt=receipt) != version
                 ):
                     return True
-                review = {}
-                if research:
-                    from .blocked import review_fingerprint
-
-                    review = dict(review_action=action, interface=review_fingerprint(self.project, plan, key))
-                    if action in ("audit_interface", "review_source", "consider_refutation"):
-                        action = "replan"
-                if action == "replan":
-                    self._reopen(
-                        {key: "Doctor 建议复核原路线。" + text, **dict.fromkeys(parents, "")}, "doctor"
-                    )
-                elif action == "defer":
-                    self._reopen(dict.fromkeys([key, *parents], ""), "doctor")
-                    self._defer_composition(key, "先核验仍可推进的前提。")
-                self.db.event(
-                    "doctor_applied",
-                    "doctor:" + key,
-                    goal=key,
-                    fingerprint=fingerprint,
-                    decision=action,
-                    idle=True,
-                    detail=text,
-                    **review,
-                    **({"dependency_review": True} if reports else {}),
-                )
-            if action in ("replan", "defer"):
+                changed = self._publish_review(current, key, parents, reports, research, decision)
+            if changed:
                 return True
             self._notify_doctor(key)
         return not research and self._review_waits(plan, callers)
+
+    def _publish_review(self, current, key, parents, reports, research, decision, *, spare=False):
+        """Writer only. A review can return planning authority, never publish a proof."""
+        action, text, _, fingerprint = decision
+        review = {}
+        if research:
+            from .blocked import review_fingerprint
+
+            review = dict(review_action=action, interface=review_fingerprint(self.project, current, key))
+            if action in ("audit_interface", "review_source", "consider_refutation"):
+                action = "replan"
+        if action == "replan":
+            self._reopen(
+                {key: "Doctor 建议复核原路线。" + text, **dict.fromkeys(parents, "")}, "doctor"
+            )
+        elif action == "defer":
+            self._reopen(dict.fromkeys([key, *parents], ""), "doctor")
+            self._defer_composition(key, "先核验仍可推进的前提。")
+        self.db.event(
+            "doctor_applied",
+            "doctor:" + key,
+            goal=key,
+            fingerprint=fingerprint,
+            decision=action,
+            idle=True,
+            **({"spare_review": True} if spare else {}),
+            detail=text,
+            **review,
+            **({"dependency_review": True} if reports else {}),
+        )
+        return action in ("replan", "defer")
 
     def _review_waits(self, plan, callers):
         """Offer a failed retry to its waiting caller. Leave every hold in place."""
@@ -5858,7 +6303,7 @@ class Supervisor:
             )
             if not decision:
                 continue
-            action, text, version, fingerprint = decision
+            action, _, version, _ = decision
             with self.queue.commit():
                 self.control.checkpoint(boundary=True)
                 current = self.project.load_plan()
@@ -5871,25 +6316,30 @@ class Supervisor:
                 ))
                 if fresh.get(key) != reports or self._diagnosis_version(key, current, reports=reports) != version:
                     return True
-                # Publish and consume this interface in one transaction. On
-                # restart layered_frontier reconstructs the normal Manager turn.
-                with self.db.connect(write=True) as db:
-                    if action == "replan":
-                        for report in reports:
-                            record(
-                                db, "issue_opened", "system:scheduler", goal=key,
-                                source=report.public["source"], reopened=True,
-                                detail="Doctor 建议复核调用方。" + text + "\n前提回报：" + report.public["detail"],
-                                **({"inherited": True} if report.reason is None else {}),
-                            )
-                    record(
-                        db, "doctor_applied", "doctor:" + key, goal=key, fingerprint=fingerprint,
-                        decision=action, idle=True, caller_review=True, dependency_review=True, detail=text,
-                    )
+                self._publish_caller(key, reports, decision)
             if action == "replan":
                 return True
             self._notify_doctor(key)
         return False
+
+    def _publish_caller(self, key, reports, decision, *, spare=False):
+        action, text, _, fingerprint = decision
+        # Publish and consume this interface in one transaction. On
+        # restart layered_frontier reconstructs the normal Manager turn.
+        with self.db.connect(write=True) as db:
+            if action == "replan":
+                for report in reports:
+                    record(
+                        db, "issue_opened", "system:scheduler", goal=key,
+                        source=report.public["source"], reopened=True,
+                        detail="Doctor 建议复核调用方。" + text + "\n前提回报：" + report.public["detail"],
+                        **({"inherited": True} if report.reason is None else {}),
+                    )
+            record(
+                db, "doctor_applied", "doctor:" + key, goal=key, fingerprint=fingerprint,
+                decision=action, idle=True, caller_review=True, dependency_review=True, detail=text,
+                **({"spare_review": True} if spare else {}),
+            )
 
     def _direct(self, report, ready, branch=None, priority=3):
         name = self.agents.manager + (":" + branch if branch else "")
@@ -6511,28 +6961,62 @@ class Supervisor:
         def identity():
             return self._signature([self.project.partial_identity(), self.scope, document(self.db)])
 
-        last = self.db.rows("""SELECT kind,data FROM events WHERE kind IN
-                        ('partial_started','partial_verified','acceptance_started')
-                        ORDER BY id DESC LIMIT 1""")
-        if not force and last and last[0]["kind"] == "partial_verified":
-            previous = json.loads(last[0]["data"]).get("inputs")
-            if previous and previous == identity():
-                self._skip_delivery = True
-                detail = "已有成果未变化，暂无可派发任务"
-                self.db.event("partial_unchanged", "system:verifier", detail=detail)
-                raise IdleHalt("blocked", detail)
+        from . import partial_schedule
+
+        before = start_id = None
+        if not force:
+            rows = self.db.rows("""SELECT id,kind,agent,data FROM events WHERE kind IN
+                            ('partial_started','partial_verified','acceptance_started')
+                            ORDER BY id DESC LIMIT 1""")
+            last = rows[0] if rows else None
+            before, reason = partial_schedule.prepare(self, last)
+            # Preserve deduplication of an unchanged, entirely unbound scope.
+            if (
+                not before
+                and last
+                and last["kind"] == "partial_verified"
+                and not json.loads(last["data"]).get("manual")
+                and not any(g.get("proof") for g in self.project._scope().values())
+                and json.loads(last["data"]).get("inputs") == identity()
+            ):
+                reason = "identical"
+            if reason:
+                current = self.project.check()
+                if not current["ready"] and current["blocked"] and self.db.requested() == "run":
+                    self.db.frontier(current)
+                    self._skip_delivery = reason == "identical"
+                    detail = (
+                        "已有成果未变化，暂无可派发任务"
+                        if self._skip_delivery
+                        else "仅未证叶项挂起信息变化，已更新进度，未重复核验"
+                    )
+                    self.db.event(
+                        "partial_unchanged",
+                        "system:verifier",
+                        detail=detail,
+                        source=last["id"],
+                        reason=reason,
+                        inputs=before.exact if before else identity(),
+                    )
+                    raise IdleHalt("blocked", detail)
         self.db.event("partial_started", "system:verifier", manual=force)
+        if before:
+            start_id = self.db.rows("SELECT max(id) AS id FROM events WHERE kind='partial_started'")[0]["id"]
         with self._session("system:verifier") as verifier:
             final = verifier.call("verify.run", partial=True)
         self.db.frontier(final)
+        inputs, stamp = (
+            partial_schedule.finish(self, before, start_id) if not final.get("ready") else (None, None)
+        )
         self.db.event(
             "partial_verified",
             "system:verifier",
             actor="system:verifier",
             actor_type="system",
             role="verifier",
-            inputs=identity(),
+            inputs=inputs or identity(),
             manual=force,
+            **({"schedule": stamp} if stamp else {}),
         )
         self._partial_reviewed = not final.get("ready")
         if final.get("ready") and not force and self._next()["ready"]:
@@ -6737,7 +7221,7 @@ class Supervisor:
                     task = report["ready"][0]
                     detail = f"需检查已有声明 {task['id']} {task['action']} {task.get('reason', '')}"
                 if not report["ready"] and report["blocked"]:
-                    if self._continue_idle():
+                    if self._continue_idle() or self._return_idle_wait():
                         continue
                     if self.scope and self._partial():
                         continue
@@ -6825,6 +7309,8 @@ class Supervisor:
             eligible = False
         stalled = bool(eligible and stats["prolonged"])
         reason = "prolonged" if stalled else "no_action" if eligible else "waiting"
+        self._review_trace("idle", reason=reason, work_ms=stats["work_ms"], attempts=stats["attempts"],
+                           protected=stats.get("protected_holds", 0), direct=stats.get("direct_holds", 0))
         self.db.event("stall_assessed", "system:scheduler", eligible=bool(eligible), reason=reason, **stats)
         if not eligible:
             if stats.get("hidden_tasks"):

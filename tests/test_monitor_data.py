@@ -16,6 +16,25 @@ from tenon_runtime.state import Journal, RunError, SCHEMA
 
 
 class MonitorDataTests(unittest.TestCase):
+    def test_public_failure_codes_and_project_list(self):
+        from tenon_runtime.monitor_data import _summary, _event
+
+        for detail, expected in (
+            ("模型任务暂挂 internal. 可用 resume 续跑。Codex turn timed out", "timeout"),
+            ("Lean 核验超时", "check-timeout"),
+            ("请在设置中登录 Codex", "credentials"),
+            ("核验未通过", "verification"),
+            ("SQLite 读写磁盘失败。", "io"),
+            ("Unexpected failed worker no. 3", "unknown"),
+        ):
+            row = dict(state="failed", detail=detail, config="{}")
+            self.assertEqual(_summary(row)["failure_code"], expected)
+            self.assertNotIn("detail", _summary(row))
+            event = _event(dict(kind="state", data=json.dumps(row)))
+            self.assertEqual(event["data"]["failure_code"], expected)
+            self.assertEqual(row["detail"], detail)
+        self.assertNotIn("failure_code", _summary(dict(state="paused", detail="人工暂停", config="{}")))
+
     def test_same_declaration_new_text_rechecks_visibility(self):
         from tenon_runtime.monitor_data import _signature, _statement
 

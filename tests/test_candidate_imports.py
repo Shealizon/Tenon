@@ -80,3 +80,49 @@ class CandidateImports(unittest.TestCase):
         self.assertEqual(list(rows), ["ProofProject.base"])
         self.assertEqual(rows["ProofProject.base"]["calls"], 1)
         self.assertNotIn("private", str(rows))
+
+    def test_one_read_per_snapshot_never_crosses_publish_or_workspace(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            p = proof.ProofProject(root, "plan.json", "u")
+            p.workspaces = ["here", "other"]
+            for ws in p.workspaces:
+                (root / ws).mkdir()
+                (root / ws / "lean-toolchain").write_text("1")
+                (root / ws / "D.lean").write_text("import E\n")
+                (root / ws / "E.lean").write_text(f"-- {ws}\n")
+            for key in "uvx":
+                p.targets[key] = dict(workspace="here", file=key+".lean", decl=key,
+                                      header="import D\ntheorem " + key + " : True := by")
+            state = dict(goals={"u": {}, "v": {"children": ["q"]}, "x": {}, "q": {"proof": "other#q"}})
+            p.plan.write_text(json.dumps(state))
+            originals = {k: p.base(k) for k in p.targets}
+            reads = Counter()
+            read = Path.read_bytes
+
+            def count(path):
+                reads[path.relative_to(root).as_posix()] += 1
+                return read(path)
+            with patch.object(Path, "read_bytes", count):
+                self.assertEqual(p.batch_bases(p.targets), originals)
+            self.assertTrue(all(reads[f"{ws}/{file}"] == 1
+                                for ws in p.workspaces for file in ("D.lean", "E.lean", "lean-toolchain")))
+            (root / "other/E.lean").write_text("-- new\n")
+            changed = p.batch_bases(p.targets)
+            self.assertEqual([k for k in changed if changed[k] != originals[k]], ["v"])
+            (root / "here/E.lean").write_text("-- after detached build\n")
+            later = p.batch_bases(p.targets)
+            self.assertTrue(all(later[k] != changed[k] for k in later))
+            state["goals"]["u"]["statement"] = "revised"
+            p.plan.write_text(json.dumps(state))
+            self.assertNotEqual(later["u"], p.batch_bases(["u"])["u"])
+            targets = {k: dict(t, header=t["header"].replace("import D", "import Missing"))
+                       for k, t in p.targets.items()}
+            self.assertEqual(p.batch_bases(targets, targets=targets), {k:p.base(k,t) for k,t in targets.items()})
+            self.assertEqual(p.batch_bases([]), {})
+            with self.assertRaises(proof.ProofError):
+                p.batch_bases(["u", "absent"])

@@ -87,23 +87,50 @@ def _workspace(root, undo, manifest):
         return library._json(raw)
 
 
-def _receipts(roots, run, checked, before):
+@lru_cache(maxsize=4096)
+def _terminated(path, stamp):
+    # Cache only a delimiter check, never a node or verdict. The shared
+    # proof_calls reader parses and verifies the records in a single pass.
+    with library._checked_file(path, stamp) as stream:
+        stream.seek(stamp[2] - 1)
+        return stream.read(1) == b"\n"
+
+
+def _receipts(roots, run, checked, before, required=frozenset()):
     """One revision and call graph for current goals and the historical overlay."""
     from .delivery_tools import proof_calls
 
-    manifests, operations = {}, {}
+    manifests, operations, gaps, stamps = {}, {}, {}, {}
+
+    def stamps_for(state):
+        files = (*LOGS, "nodes.json", "workspace.json")
+        return tuple(library._stamp(state / name, limit=None) for name in files)
+
     for space, root in roots.items():
         state = root / ".tenon"
-        stamp = library._stamp(state / "verifications.jsonl", limit=None)
+        stamps[space] = stamps_for(state)
+        stamp = stamps[space][LOGS.index("verifications.jsonl")]
         if not stamp or not stamp[2]:
+            # A fresh, unbound workspace legitimately has no checks yet.
+            if space in required or (state / "verifications.jsonl").is_symlink():
+                gaps[space] = "receipts"
             continue
         undo = before.get(space)
+        reason = "operations"
         try:
-            manifests[space] = checked.get(space) or _manifest(root, undo)
-            end = undo["sizes"]["operations.jsonl"] if undo else None
+            op = stamps[space][LOGS.index("operations.jsonl")]
+            if not op or not op[2]:
+                raise RunError("操作记录不可用")
+            end = undo["sizes"]["operations.jsonl"] if undo else op[2]
             operations[space], _ = library._ledger(state / "operations.jsonl", end=end)
+            reason = "receipts"
+            # A staged verification uses its own committed cuts in _manifest.
+            if not undo and not _terminated(state / "verifications.jsonl", stamp):
+                raise RunError("核验记录不完整")
+            reason = "source"
+            manifests[space] = checked.get(space) or _manifest(root, undo)
         except (RunError, OSError, ValueError):
-            manifests.pop(space, None)
+            gaps[space] = reason
     rows = proof_calls(
         {s: roots[s] for s in manifests}, run, checked=manifests, prior=before, verified_only=False
     )
@@ -117,6 +144,7 @@ def _receipts(roots, run, checked, before):
         undo = before.get(space)
         workspace = _workspace(roots[space], undo, manifest)
         if not workspace:
+            gaps[space] = "workspace"
             continue
         source = workspace.get("source")
         bound = {key: row["binding"] for key, row in entries.items()}
@@ -151,7 +179,11 @@ def _receipts(roots, run, checked, before):
                 continue
             row["source"] = bound[key].get("source") or source
             valid[ref] = row
-    return valid, scoped, manifests
+    # Reading valid rows from one ledger and a different revision of the
+    # other can silently shrink the overlay. Never combine those generations.
+    if any(stamps_for(roots[s] / ".tenon") != stamp for s, stamp in stamps.items()):
+        return {}, set(), {}, {"": "ledger_changed"}
+    return valid, scoped, manifests, gaps
 
 
 def _covers(rows, ref, required):

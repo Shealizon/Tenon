@@ -182,7 +182,15 @@ class SessionTests(unittest.TestCase):
         edited = prover.call("proof.edit", proof=changed, revision=1, base=saved["base"])
         self.assertEqual((edited["revision"], edited["proof"]), (2, body.replace("skip", "rfl")))
         braced = "{ skip }\n-- " + json.dumps(patch_data)
-        self.assertEqual(prover.call("proof.edit", proof=braced, revision=2)["proof"], braced)
+        from tenon_runtime.draft_intent import ReplacementRequired
+
+        # Syntax is valid, but this edit also replaces almost the entire draft.
+        previous = prover._saved("left")
+        with self.assertRaises(ReplacementRequired) as required:
+            prover.call("proof.edit", proof=braced, revision=2)
+        self.assertEqual(prover._saved("left"), previous)
+        replaced = prover.call("proof.edit", proof=braced, **required.exception.review)
+        self.assertEqual((replaced["proof"], replaced["revision"]), (braced, 3))
 
     def test_assignment_handoff_preserves_draft_and_does_not_spawn_external_worker(self):
         self.grant("director")

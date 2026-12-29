@@ -25,7 +25,7 @@ from tenon.hot import Server
 from tenon.portable import open_local
 from .declarations import _DECL, _masked, module_imports, module_name
 from .lean_index import parse_module, resolve_refs
-from .proof import LAKE_FILES, MODULE, ProofError, inside, lake_root, reject_commands
+from .proof import LAKE_FILES, MODULE, ProofError, inside, lake_root, reject_commands, simple_imports
 
 
 # Different workspaces in a run can import the same local Lake package.
@@ -168,17 +168,31 @@ def _declaration(block, file, library):
     )
 
 
-def _fingerprint(root, target):
-    # No .tenon registration is required. Reopen when an import or Lake
-    # input changes; the target itself lives in the editor overlay.
-    # Creation time on Windows and coarse filesystem clocks cannot distinguish
-    # equal-size rewrites. Only the fallback needs a content pass over this tree.
-    def stamp(path):
+def _tracked(path, *, source=False):
+    """Hash through an ordinary file descriptor, checking attributes around the read."""
+    def stamp():
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise LeanError("Cannot track a non-regular project input")
         return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
+    before = stamp()
+    digest = hashlib.sha256()
+    data = bytearray()
+    with os.fdopen(open_local(path, os.O_RDONLY), "rb") as stream:
+        for chunk in iter(lambda: stream.read(131072), b""):
+            digest.update(chunk)
+            if source:
+                if len(data) + len(chunk) > _PARSE_LIMIT:
+                    raise ValueError("large editor input")
+                data.extend(chunk)
+    if before != stamp():
+        raise LeanInputsChanged("Lean input changed while being read.")
+    return (before, digest.digest()), data
+
+
+def _fingerprint(root, target):
+    """Conservative fallback for an unknown source layout or header."""
     files = [p for p in _files(root, "project", strict=True) if p != target]
     for name in LAKE_FILES:
         path = root / name
@@ -187,18 +201,60 @@ def _fingerprint(root, target):
         except FileNotFoundError:
             continue
         files.append(path)
+    # Root configuration names are fixed. _tracked rejects non-regular
+    # inputs and open_local never follows a final symlink.
+    return {path: _tracked(path if path.parent == root else inside(root, path.relative_to(root)))[0]
+            for path in files}
+
+
+def _editor_inputs(root, target, text):
+    """Follow a complete import graph or fall back to the whole directory."""
+    from .protocol import BASIC_LAKEFILE
+
     inputs = {}
-    for path in files:
-        inside(root, path.relative_to(root))
-        before = stamp(path)
-        digest = hashlib.sha256()
-        with os.fdopen(open_local(path, os.O_RDONLY), "rb") as source:
-            for chunk in iter(lambda: source.read(131072), b""):
-                digest.update(chunk)
-        if before != stamp(path):
-            raise LeanInputsChanged("Lean input changed while being read.")
-        inputs[path] = before, digest.digest()
-    return inputs
+    try:
+        todo = simple_imports(text)
+        # No arbitrary Lake code, dependencies, alternate source roots or
+        # local overrides of the implicit standard library.
+        if any((root / name).exists() or (root / name).is_symlink()
+               for name in ("lakefile.lean", "Init.lean", "Init", "Mathlib.lean", "Mathlib")):
+            raise ValueError("non-basic layout")
+        for name in ("lakefile.toml", "lean-toolchain", "lake-manifest.json"):
+            path = inside(root, name)
+            if name != "lakefile.toml" and not path.exists():
+                continue
+            inputs[path], data = _tracked(path, source=True)
+            if name == "lakefile.toml":
+                config = data.decode().replace("\r\n", "\n")
+                if config != BASIC_LAKEFILE and not re.fullmatch(
+                    r'\s*name\s*=\s*"Main"\s+\[\[lean_lib\]\]\s+name\s*=\s*"Main"\s*', config
+                ):
+                    raise ValueError("unknown Lake configuration")
+            if name == "lake-manifest.json":
+                cfg = json.loads(data)
+                if not isinstance(cfg, dict) or cfg.get("packages") != []:
+                    raise ValueError("unknown packages")
+
+        # Preserve the mode even if there are currently no unrelated files.
+        inputs[None] = tuple(sorted(todo))
+        seen = {"Init"}
+        while todo:
+            name = todo.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            path = _source(root, name.replace(".", "/") + ".lean", "project")
+            if path == target:
+                raise ValueError("recursive import")
+            inputs[path], data = _tracked(path, source=True)
+            code = data.decode()
+            reject_commands(code)
+            todo.update(simple_imports(code) - seen)
+        return inputs
+    except (ValueError, FileNotFoundError, ProofError) as exc:
+        if isinstance(exc, LeanInputsChanged):
+            raise
+        return _fingerprint(root, target)
 
 
 def _position(lines, line, column):
@@ -310,6 +366,22 @@ def _batch_document(drafts):
     return "\n".join(lines) + "\n", locations
 
 
+def _file_worker(root):
+    """Only the known worker protocol with ordinary Lake server arguments."""
+    try:
+        import tomllib
+        # A worker does not acknowledge initialization until a file is
+        # opened. Let ordinary Lake setup create the first manifest.
+        if (not (root / "lake-manifest.json").is_file() or (root / "lakefile.lean").exists()
+                or inside(root, "lean-toolchain").read_text().strip() != "leanprover/lean4:v4.35.0"):
+            return False
+        config = tomllib.loads(inside(root, "lakefile.toml").read_text(encoding="utf-8"))
+        return (config.get("name") == "Main" and not config.get("moreGlobalServerArgs")
+                and not config.get("moreServerArgs"))
+    except (ImportError, ValueError, OSError, ProofError):
+        return False
+
+
 class LeanTools:
     """Keep at most one draft and one type-lookup document per workspace."""
 
@@ -366,8 +438,8 @@ class LeanTools:
         with self._lock:
             old = self._servers.get(key)
             # Runtime sessions already computed the target's transitive inputs.
-            # Standalone editor clients have no plan, so track the whole folder.
-            current = revision[1] if revision else lambda: _fingerprint(root, path)
+            # Standalone clients can use a closed, package-free import graph.
+            current = revision[1] if revision else lambda: _editor_inputs(root, path, text)
             try:
                 inputs = revision[0] if revision else current()
             except (OSError, ValueError, ProofError):
@@ -392,6 +464,7 @@ class LeanTools:
             server = old["server"] if old else Server(path, self._remaining(start), cancel=self.cancel)
             try:
                 if not old:
+                    server.worker = not probe and _file_worker(root)
                     server.start(root, env=_env(), stderr=subprocess.DEVNULL)
                     if not revision:
                         # Lake may create its manifest, but must not silently
@@ -408,7 +481,21 @@ class LeanTools:
                         if inputs != opened:
                             raise LeanInputsChanged("Lean sources changed during editor startup.")
                 server.timeout = self._remaining(start)
-                raw = old["raw"] if old and old["text"] == text else server.check(text, build_mode="never")
+                try:
+                    raw = old["raw"] if old and old["text"] == text else server.check(text, build_mode="never")
+                except OSError as exc:
+                    if server.worker is not True or isinstance(exc, (InterruptedError, TimeoutError)):
+                        raise
+                    # A change of imports can ask the watchdog for a restart.
+                    # Discard the entire failed channel; use the ordinary server
+                    # for this document, within the original deadline.
+                    server.close(force=True)
+                    old = None
+                    reason = "worker_reopened"
+                    server = Server(path, self._remaining(start), cancel=self.cancel)
+                    server.start(root, env=_env(), stderr=subprocess.DEVNULL)
+                    server.timeout = self._remaining(start)
+                    raw = server.check(text, build_mode="never")
                 # Lake's no-build path reports a missing/outdated import as a
                 # header diagnostic. Reopen once with a serialized setup-file.
                 if any(
@@ -454,6 +541,8 @@ class LeanTools:
                 ok=ok,
                 version=server.version,
                 reused=bool(old),
+                input_scope="revision" if revision else ("imports" if None in inputs else "directory"),
+                backend="file" if server.worker is True else "workspace",
                 diagnostics=diagnostics,
                 duration_ms=_elapsed(start),
             )

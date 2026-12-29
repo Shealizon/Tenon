@@ -198,7 +198,7 @@ class ReplayTests(unittest.TestCase):
                 self.assertEqual(groups([*rows, dict(rows[1], **field)]), [["a"], ["b"], ["c", "d"]])
         self.assertEqual(groups([dict(row, caller_batch="joined") for row in rows]), [[k] for k in "abcd"])
 
-    def test_mismatch_retries_isolated_and_stops_queued_batches(self):
+    def test_mismatch_retries_only_affected_batch_in_isolation(self):
         self.check()
 
         def change(argv, source):
@@ -210,10 +210,17 @@ class ReplayTests(unittest.TestCase):
         with patch.object(cli, "_CALLER_BATCH_SIZE", 2):
             rows = self.check(change)
         self.assertEqual([r["action_kind"] for r in rows], ["downstream_batch"] + ["downstream"] * 4)
-        self.assertEqual(len(self.calls), 5)
-        self.assertCountEqual(self.calls[1:], self.checks.values())
-        self.assertFalse(any("caller_batch" in row for row in rows))
-        self.assertTrue(all("caller_key" in row for row in rows[-2:]))
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(sum("section" in text for text in self.calls), 2)
+        self.assertCountEqual([text for text in self.calls if "section" not in text],
+                              [self.checks["a"], self.checks["b"]])
+        self.assertFalse(any("caller_batch" in row for row in rows[:3]))
+        self.assertTrue(all("caller_batch" in row for row in rows[-2:]))
+        trace = rows[0]["caller_fallback"]
+        self.assertEqual((trace["reason"], trace["nodes"], trace["first_node"]), ("changed", ["a", "b"], "a"))
+        self.assertNotEqual(trace["expected"]["sha256"], trace["observed"]["sha256"])
+        self.assertNotIn("warning", str(trace))
+        self.assertFalse(any("caller_fallback" in row for row in rows[1:]))
 
     def test_disappearing_new_unmapped_and_unknown_warnings_force_isolation(self):
         for error in (

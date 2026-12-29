@@ -371,6 +371,102 @@ class LiveGraphTests(unittest.TestCase):
         extra.unlink()
         self.expect(True)
 
+    def overlay_config(self):
+        with closing(sqlite3.connect(self.folder / "runtime.sqlite3")) as db:
+            config = dict(plan="plan.json", prior_proofs={"main#middle": "Example.middle"})
+            db.execute("UPDATE run SET config=?", (json.dumps(config),))
+            db.commit()
+
+    def test_transient_manifest_loss_rebuilds_both_graph_and_counts(self):
+        from tenon_runtime import graph_evidence as evidence
+
+        self.overlay_config()
+        normal = self.expect(True)
+        with patch.object(
+            evidence,
+            "_manifest",
+            side_effect=[OSError("busy"), unittest.mock.DEFAULT],
+            wraps=evidence._manifest,
+        ) as read:
+            result = self.expect(True, after=1)
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(result["reference_scope"], "snapshot")
+        self.assertEqual(result["reference_retry"], "source")
+        self.assertNotIn("reference_missing", result)
+        self.assertEqual(result["proof_dependencies"], normal["proof_dependencies"])
+
+    def test_unreadable_source_is_never_a_complete_deletion(self):
+        from tenon_runtime import graph_evidence as evidence
+
+        self.overlay_config()
+        normal = self.expect(True)
+        for method, code, value in (
+            ("_manifest", "source", OSError("private")),
+            ("_workspace", "workspace", None),
+        ):
+            with self.subTest(method=method), patch.object(evidence, method, side_effect=[value, value]) as p:
+                view = self.expect(False)
+                self.assertEqual(p.call_count, 2)
+                self.assertEqual(
+                    (view["reference_scope"], view["reference_reason"], view["reference_missing"]),
+                    ("limited", code, 1),
+                )
+                self.assertNotIn("proof_dependencies", view)
+                self.assertNotIn("private", json.dumps(view))
+        self.assertEqual(self.expect(True)["proof_dependencies"], normal["proof_dependencies"])
+
+    def test_bound_missing_log_and_failed_check_are_distinct(self):
+        self.overlay_config()
+        self.expect(True)
+        for log, code in ((self.audit, "receipts"), (self.operations, "operations")):
+            original = log.read_bytes()
+            log.unlink()
+            view = self.expect(False)
+            self.assertEqual(view["reference_scope"], "limited")
+            self.assertEqual(view["reference_reason"], code)
+            log.write_bytes(original)
+            self.expect(True)
+        self.receipt("failed", False)
+        view = self.expect(False)
+        self.assertEqual(view["reference_scope"], "snapshot")
+        self.assertNotIn("reference_reason", view)
+        self.assertNotIn("proof_dependencies", view)
+
+    def test_unfinished_record_does_not_commit_a_smaller_graph(self):
+        self.overlay_config()
+        complete = self.expect(True)
+        for log, reason in ((self.operations, "operations"), (self.audit, "receipts")):
+            original = log.read_bytes()
+            self.assertTrue(original.endswith(b"\n"))
+            # A whole JSON object without its delimiter and a partial one.
+            for tail in (original[:-1], original + b'{"unfinished":'):
+                log.write_bytes(tail)
+                view = self.expect(False)
+                self.assertEqual(view["reference_scope"], "limited")
+                self.assertEqual(view["reference_reason"], reason)
+                self.assertNotIn("proof_dependencies", view)
+            log.write_bytes(original)
+            self.assertEqual(self.expect(True)["proof_dependencies"], complete["proof_dependencies"])
+
+    def test_moving_ledger_cannot_yield_a_mixed_overlay(self):
+        from tenon_runtime import delivery_tools
+
+        self.overlay_config()
+        original = delivery_tools.proof_calls
+
+        def changed(*args, **kwargs):
+            rows = original(*args, **kwargs)
+            self.audit.write_bytes(self.audit.read_bytes())
+            return rows
+
+        with patch.object(delivery_tools, "proof_calls", side_effect=changed) as calls:
+            view = self.expect(False)
+        self.assertEqual(calls.call_count, 2)
+        self.assertEqual(view["reference_scope"], "refresh")
+        self.assertEqual(view["reference_reason"], "ledger_changed")
+        self.assertNotIn("proof_dependencies", view)
+        self.assertIn("proof_dependencies", self.expect(True))
+
     def test_overlay_and_current_graph_share_the_same_receipts(self):
         from tenon_runtime import delivery_tools
 

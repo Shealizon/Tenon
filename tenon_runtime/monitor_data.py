@@ -324,8 +324,55 @@ def _stop_kind(data):
     return "project_blocks" if data.get("state") == "blocked" else None
 
 
+# A list row must not carry the error text. Only publish a closed set of
+# display codes. Preserve the raw event and original run detail for audit.
+_FAILURE = (
+    ("protocol", re.compile(r"\(unsupported_protocol\)", re.I)),
+    (
+        "credentials",
+        re.compile(
+            r"登录(?:状态)?(?:已)?(?:过期|失效)|请.{0,8}登录|身份验证失败|鉴权失败|authentication failed|unauthorized|not logged in|invalid_api_key",
+            re.I,
+        ),
+    ),
+    ("quota", re.compile(r"模型服务额度受限|usage_limit|insufficient_quota|额度已用完", re.I)),
+    ("storage", re.compile(r"磁盘空间不足|no space left on device|ENOSPC", re.I)),
+    ("io", re.compile(r"disk i/o error|磁盘读写|读写磁盘失败|无法写入运行记录|磁盘读写错误", re.I)),
+    ("check-timeout", re.compile(r"(?:Lean|核验|验证|编译).{0,10}(?:超时|timed out)", re.I)),
+    (
+        "timeout",
+        re.compile(
+            r"Codex turn timed out|(?:模型|model|codex)(?:响应|请求|连续两次请求| (?:request|response))?\s*(?:超时|timed out|timeout)",
+            re.I,
+        ),
+    ),
+    ("response", re.compile(r"模型回复格式异常|invalid model response", re.I)),
+    (
+        "connection",
+        re.compile(
+            r"连接模型服务失败|无法连接.*模型|(?:模型|model service).{0,40}connection (?:refused|reset)|网络连接中断",
+            re.I,
+        ),
+    ),
+    ("verification", re.compile(r"核验未通过|核验失败|验证未通过|verification failed", re.I)),
+)
+
+
+def _failure_code(row):
+    if row.get("state") not in ("failed", "setup_failed", "interrupted"):
+        return None
+    text = row.get("detail")
+    if isinstance(text, str):
+        for code, pattern in _FAILURE:
+            if pattern.search(text[:8192]):
+                return code
+    return {"setup_failed": "setup", "interrupted": "interrupted"}.get(row["state"], "unknown")
+
+
 def _summary(row):
     fields = _fields(row, ("id", "goal", "statement", "created", "updated", "state"))
+    if code := _failure_code(row):
+        fields["failure_code"] = code
     if _stop_kind(row) == "budget_stops":
         fields["budget_paused"] = True
     config = _json(row.get("config"))
@@ -525,6 +572,8 @@ def _route(data):
 def _event(row):
     data = _json(row["data"])
     result = _fields(data, _EVENT_FIELDS)
+    if row["kind"] == "state" and (failure := _failure_code(data)):
+        result["failure_code"] = failure
     if row["kind"] == "state" and (stop := _stop_kind(data)):
         result["stop"] = stop
     if row["kind"] == "stall_assessed":
@@ -1910,7 +1959,8 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
     current = add_reuse(folder, config, meta, view, checked, originals)
     if binding != _binding_stamp(folder / "project", config.get("plan")):
         current = set()
-        view["reference_scope"] = "refresh"
+        view.update(reference_scope="refresh", reference_reason="binding")
+        view.pop("reference_partial", None)
         view.pop("proof_dependencies", None)
         view.pop("evidence_scope", None)
     project(view, meta.get("targets", {}), held, current=current, numbered=not recent)

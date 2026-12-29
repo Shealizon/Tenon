@@ -91,3 +91,36 @@ class PackageSteps(unittest.TestCase):
             self.export()
         self.assertFalse(self.out.exists())
         self.assertFalse(list(external.iterdir()))
+
+    def test_multiple_pins_are_checked_before_one_atomic_publish(self):
+        for name in ("other", "third"):
+            shutil.copytree(self.src, self.root / name)
+        pins = {name: (self.rev, "https://example.invalid/repo") for name in ("Sample", "other", "third")}
+        with self.assertRaisesRegex(ValueError, "大小写"):
+            packages.export_packages(self.root, self.out, dict(pins, sample=pins["Sample"]))
+        dirty = self.root / "third/untracked"
+        dirty.write_text("pending")
+        with self.assertRaisesRegex(ValueError, "未提交"):
+            packages.export_packages(self.root, self.out, pins)
+        self.assertFalse(self.out.exists())
+        dirty.unlink()
+        measurements = {}
+        packages.export_packages(self.root, self.out, pins, metrics=measurements)
+        self.assertEqual(measurements["package_workers"], 2)
+        self.assertEqual(measurements["checked_packages"], 3)
+        self.assertEqual([r["index"] for r in measurements["package_steps"]], [1, 2, 3])
+        self.assertGreater(measurements["package_wall_ns"], 0)
+        for name in pins:
+            packages.check_package(self.out / name, self.rev)
+            self.assertFalse((self.out / name / self.folder / "A.olean").samefile(self.build / "A.olean"))
+
+    def test_wrong_pin_and_staged_dirty_and_untracked_are_detected_in_one_read(self):
+        with patch.object(packages, "git", wraps=packages.git) as cmd:
+            packages.check_package(self.src,self.rev)
+            self.assertEqual(cmd.call_count,1)
+        (self.src / "new file").write_text("new")
+        for staged in False, True:
+            if staged:
+                packages.git(self.src, "add", ".")
+            with self.assertRaisesRegex(ValueError,"未提交"):
+                packages.check_package(self.src,self.rev)

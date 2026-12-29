@@ -246,6 +246,31 @@ class CodexTests(unittest.TestCase):
             [("doctor:x", "doctor", "diagnose:x")] * 2,
         )
 
+    def test_doctor_retries_only_an_unanswered_cross_sleep_call(self):
+        agents = self.agents("gpt-6.3-astra")
+        answer = dict(decision="stop", message="inspect")
+        with (
+            patch.object(agents, "_turn", side_effect=[CodexTimeout("timeout"), answer]) as turn,
+            patch("tenon_runtime.runtime._suspend_total", side_effect=[0, 4, 4]),
+            patch.object(agents, "_backoff") as delay,
+        ):
+            self.assertEqual(agents.diagnose("x", {}), answer)
+            self.assertEqual(turn.call_count, 2)
+            delay.assert_called_once_with(3, False)
+        self.assertEqual(agents.db.info()["config"]["charged_turns"], 2)
+
+    def test_doctor_wake_retry_is_bounded_and_plain_timeout_is_not_retried(self):
+        agents = self.agents("gpt-6.3-astra")
+        for samples, count in (([0, 0], 1), ([0, 2, 2, 4], 2)):
+            with (
+                patch.object(agents, "_turn", side_effect=CodexTimeout("timeout")) as turn,
+                patch("tenon_runtime.runtime._suspend_total", side_effect=samples),
+                patch.object(agents, "_backoff"),
+                self.assertRaises(CodexTimeout),
+            ):
+                agents.diagnose("x", {})
+            self.assertEqual(turn.call_count, count)
+
     def test_doctor_invalid_advice_cannot_trigger_an_automatic_model_retry(self):
         agents = self.agents("gpt-6.3-astra")
         with self.assertRaises(CodexError):

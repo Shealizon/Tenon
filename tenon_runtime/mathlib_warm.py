@@ -247,6 +247,7 @@ class Startup:
                 # A local reuse receipt is optional and never a proof receipt.
                 self.seal = None
         self.step("ready")
+        self.metrics["environment_ready_ms"] = self.metrics["elapsed_ms"]
         return self.metrics
 
 

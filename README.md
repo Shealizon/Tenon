@@ -167,6 +167,7 @@ In [Tenon Panel 0.23.0](https://github.com/Shealizon/Tenon-Panel#check-the-resul
 | Start from the bundled TeX paper | `tenon start --paper cases/logic.tex --system-env basic --paused` |
 | Inspect the requested conclusions | `tenon scope show --run "$id"` |
 | Review time, model usage and handoffs | `tenon review --run "$id"` |
+| Inspect request usage, tool receipts and input revisions | `tenon review --responses --run "$id" --json` |
 | Pause after the current step | `tenon pause --run "$id" --after-step --wait` |
 | Save a checkpoint | `tenon checkpoint --run "$id"` |
 | Restore a checkpoint as a new run | `tenon restore --run "$id"` |

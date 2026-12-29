@@ -626,7 +626,11 @@ def _inspect(home, run_id, *, evidence_only=False, document=False, citations=Non
         reason = {"paused": "项目已暂停", "blocked": "仍有未完成的证明或委托要求", "failed": "运行中断"}[
             state
         ]
-        if type(cap) is int and cap > 0 and type(used) is int and used >= cap and state in ("blocked", "paused"):
+        # Meter totals alone cannot explain a manual pause or an unrelated failure.
+        # Old blocked reports may lack a stop detail. Preserve their original fallback.
+        detail = str(row.get("detail") or "")
+        turn_stop = detail.startswith("本轮已用完 ") or (state == "blocked" and not detail)
+        if turn_stop and type(cap) is int and cap > 0 and type(used) is int and used >= cap:
             reason = f"已用完请求预算 {used}/{cap}"
         elif result.get("budget_paused"):
             reason = "预算或订阅额度限制"

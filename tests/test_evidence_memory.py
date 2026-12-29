@@ -35,6 +35,7 @@ class Evidence(unittest.TestCase):
         self.project = Box(goal="r",targets=self.targets,reopened_scopes=set(),_workspace=lambda name: Path("/__absent__/w"))
         for method in ("refutations","_negative","scheduling_roots","_early"):
             setattr(self.project, method, getattr(ProofProject,method).__get__(self.project))
+        self.project.root = Path("/__absent__")
         self.project.premises = lambda *a:[]
         def resolve(plan,ref):
             return self.ws, self.nodes[ref.split("#")[1]]
@@ -43,7 +44,8 @@ class Evidence(unittest.TestCase):
                 return parent
             return Box(read_text=lambda **kw:self.doc)
         for item in (patch.object(Plan,"_resolve",resolve),patch.object(scope,"inside",source),
-                     patch.object(proof,"inside",source)):
+                     patch.object(proof,"inside",source),
+                     patch.object(proof,"read",return_value=dict(targets=self.targets))):
             item.start()
             self.addCleanup(item.stop)
 
@@ -162,14 +164,16 @@ class Evidence(unittest.TestCase):
                 ProofProject.refute(p,key,"m")
         p._change.assert_not_called()
 
-    def test_open_requires_leaf_with_parent_and_no_pair(self):
+    def test_open_requires_host_and_closed_premises(self):
         p=self.project
         p._transaction=lambda *a:nullcontext()
         p._new_claim=ProofProject._new_claim.__get__(p)
         p._change=Mock()
         del self.targets[N]
         for other,claim in (({},{}),({"r":dict(children=[A])},dict(children=[H]))):
-            p._scope=lambda:dict(other,a=dict(claim,state="compose"))
+            view = dict(other, a=dict(claim, state="compose"))
+            p.load_plan = lambda: Box(view=lambda root: dict(goals=view), items=view,
+                                      states={A: "compose", H: "waiting"}, premises=lambda _: [H])
             with self.assertRaises(ProofError):
                 ProofProject.refute(p,A,"m")
         p._change.assert_not_called()
@@ -240,7 +244,7 @@ class Evidence(unittest.TestCase):
         p._new_claim=ProofProject._new_claim.__get__(p)
         p._change=Mock()
         p.plan=None
-        p.load_plan=Mock()
+        p.load_plan = lambda: Box(view=lambda root: dict(goals=view), items=view)
         p._route_imports=p._validate=p._save=Mock()
         p.next=lambda:{}
         with patch.object(Plan,"load",return_value=self.plan()):

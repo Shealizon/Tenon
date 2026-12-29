@@ -167,6 +167,7 @@ tenon delivery show --run "$id" --json
 | 用仓库里的 TeX 论文创建项目 | `tenon start --paper cases/logic.tex --system-env basic --paused` |
 | 核对需要交付的结论 | `tenon scope show --run "$id"` |
 | 查看耗时、用量和任务交接 | `tenon review --run "$id"` |
+| 核对各次请求用量、工具回执和输入稿号 | `tenon review --responses --run "$id" --json` |
 | 在当前步骤完成后暂停 | `tenon pause --run "$id" --after-step --wait` |
 | 保存检查点 | `tenon checkpoint --run "$id"` |
 | 从检查点恢复为新项目 | `tenon restore --run "$id"` |

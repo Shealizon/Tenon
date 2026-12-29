@@ -255,6 +255,11 @@ def start(args, *, title="", uploads=(), journal=None, intake=None, progress=Non
             config.update(intake)
         if progress:
             progress("project")
+        if startup is not None:
+            # Mark the publication boundary separately from the environment
+            # check. The prepared event is committed with the run record.
+            startup.step("publish", notify=False)
+            startup.metrics["before_publish_ms"] = startup.metrics["elapsed_ms"]
         journal.init(project, origin.resolve(), config)
         journal.frontier(project.next())
         if args.paused:

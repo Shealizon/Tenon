@@ -479,10 +479,17 @@ class ParallelTests(unittest.TestCase):
                 worker._read_bundle()
             self.assertEqual(len(self.db.rows("SELECT * FROM draft_handoff_history")), 1)
 
+    def _replace_bundle_body(self, worker, proof):
+        from tenon_runtime.draft_intent import ReplacementRequired
+
+        with self.assertRaises(ReplacementRequired) as request:
+            worker.call("proof.edit", proof=proof)
+        worker.call("proof.edit", proof=proof, **request.exception.review)
+
     def test_bundle_handoff_rejects_superseded_worker_and_read(self):
         worker, job = self._foreign_bundle_job()
         stale = self._confirm(worker)
-        worker.call("proof.edit", proof="exact True.intro")
+        self._replace_bundle_body(worker, "exact True.intro")
         fresh = worker._saved("lhs")
         with patch.object(worker._lean, "check") as check, self.assertRaises(RunError):
             worker._keep_bundle(stale)
@@ -547,7 +554,7 @@ class ParallelTests(unittest.TestCase):
 
     def test_bundle_handoff_fails_closed_if_the_read_is_truncated(self):
         worker, job = self._foreign_bundle_job()
-        worker.call("proof.edit", proof="--" + "x" * 25000 + "\nexact Main.useUnit")
+        self._replace_bundle_body(worker, "--" + "x" * 25000 + "\nexact Main.useUnit")
         self.db.job(job, "rejected", "next")
         (third,) = self.db.assign([self.jobs[0]])
         with self.supervisor._session(third["agent"], third) as next_worker:
@@ -582,7 +589,7 @@ class ParallelTests(unittest.TestCase):
 
         def replace(name, **args):
             with self.supervisor._session(job["agent"], job) as concurrent:
-                concurrent.call("proof.edit", proof="exact True.intro")
+                self._replace_bundle_body(concurrent, "exact True.intro")
             return call(name, **args)
 
         with patch.object(worker._lean, "check", return_value=dict(ok=True, diagnostics=[])):

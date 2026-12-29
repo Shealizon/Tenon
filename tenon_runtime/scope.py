@@ -7,9 +7,9 @@ import re
 
 from tenon.plan import ID, Plan, WorkspaceEvidence
 
-from .declarations import _DECL, _masked, _signature_parts, outputs, source_header
+from .declarations import outputs, source_header
 from .proof import META, ProofError, inside, negative_check, read
-from .preset_hints import candidates as preset_candidates
+from .preset_hints import candidates as preset_candidates, local_rank, local_signature
 from .state import RunError, record
 
 
@@ -729,22 +729,7 @@ def management_log(db, *, verified=None):
     return scopes, list(issues.values())
 
 
-def _statement_shape(header, name):
-    """A conservative textual search key. Lean still resolves notation and types."""
-    command = _DECL.match(header)
-    if not command or command["name"] != name or not header.startswith(("theorem ", "lemma ")):
-        return None
-    tail = header[command.end() :].strip()
-    if "«" in tail or _masked(tail) != tail or re.search(r"\blet\b", tail):
-        return None
-    try:
-        _signature_parts(tail)
-    except ProofError:
-        return None
-    return tuple(tail.split())
-
-
-def matching_statements(project, key, cfg, plan):
+def matching_statements(project, key, cfg, plan, *, interfaces=None):
     """Suggest local interfaces, without binding a goal or importing proof bodies."""
     target = project.targets.get(key)
     if (
@@ -755,8 +740,7 @@ def matching_statements(project, key, cfg, plan):
     ):
         return {}
     name = target["decl"]
-    header = source_header(target["header"], name)
-    shape = header and _statement_shape(header, name)
+    shape = local_signature(target["header"], name)
     if not shape:
         return {}
     workspace = target["workspace"]
@@ -777,7 +761,8 @@ def matching_statements(project, key, cfg, plan):
             ws = WorkspaceEvidence(root)
     except (ValueError, OSError, KeyError, TypeError, ProofError):
         return {}
-    matches = {}
+    matches = []
+    exact = 0
     for k, node in ws.nodes.items():
         ref, decl = f"{workspace}#{k}", node.lean_decl_name
         if (
@@ -807,28 +792,34 @@ def matching_statements(project, key, cfg, plan):
         # Avoid repeatedly opening every historical module or traversing
         # its closure. A cached shape can only discard a non-match.
         stamp = (workspace, node.lean_file, decl, node.header_hash)
-        if node.header_hash and project.statement_shapes.get(stamp, shape) != shape:
+        if node.header_hash and local_rank(shape, project.statement_shapes.get(stamp, shape)) is None:
             continue
         try:
             with inside(root, node.lean_file).open(encoding="utf-8") as source:
-                header = source_header(source.read(65536), decl)
+                preview = {} if interfaces is not None else None
+                found = local_signature(source.read(262144), decl, preview=preview)
         except (OSError, ValueError, ProofError):
             continue
-        found = header and _statement_shape(header, decl)
+        rank = local_rank(shape, found)
         if node.header_hash:
             project.statement_shapes[stamp] = found
         if (
-            found != shape
+            rank is None
             or ws.readiness(k, reviewed=plan.validation == "reviewed")[0] != "done"
             or (excluded and any(f"{workspace}#{dep}" in excluded for dep in ws.closure(k)))
         ):
             continue
         # Only main goals use their task ID. Support lemmas have their own
         # reference and must never select the owner's (different) theorem.
-        matches[k if k in project.targets else ref] = decl
-        if len(matches) == 3:
+        matches.append((rank, k if k in project.targets else ref, decl, preview))
+        exact += rank == 0
+        if exact == 3:
             break
-    return matches
+    selected = sorted(matches, key=lambda row: row[0])[:3]
+    if interfaces is not None:
+        labels = ("签名文本相同", "参数改名候选", "符号写法相近")
+        interfaces.extend(dict(**view, match=labels[rank]) for rank, _, _, view in selected)
+    return {key: name for _, key, name, _ in selected}
 
 
 def prior_dependencies(project, key, cfg, text):
@@ -876,11 +867,13 @@ def manager_context(db, project, key, *, reusable=False, plan=None):
     active = [i for i in issues if i["goal"] == key]
     if reusable:
         scope.update(preset_candidates(project, key, cfg, plan))
-        matches = matching_statements(project, key, cfg, plan)
+        interfaces = []
+        matches = matching_statements(project, key, cfg, plan, interfaces=interfaces)
         if matches:
             scope["matching_statements"] = matches
+            scope["matching_interfaces"] = interfaces
             scope["reuse_hint"] = (
-                "已有声明的参数和结论文本相同。先核对导入和类型，可让 Prover 用 leanblock.use "
+                "存在签名相同或参数、符号写法相近的候选。先核对实际类型和前提，可让 Prover 用 leanblock.use "
                 "按全名调用。若选为直接依赖，route.reuse 填对应键，仍须实际调用所有直接依赖。"
             )
         contract = (cfg.get("revision_contract") or {}).get("sources", ())

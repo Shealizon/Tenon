@@ -140,3 +140,49 @@ class FallbackTests(unittest.TestCase):
         with self.assertRaises(LeanError):
             self.check()
         self.server.start.assert_not_called()
+
+    def basic(self):
+        from tenon_runtime.protocol import BASIC_LAKEFILE
+
+        (self.ws / "lakefile.toml").write_text(BASIC_LAKEFILE)
+        self.direct.write_text("import Main.B\n")
+
+    def test_standalone_import_scope_and_relevant_edit(self):
+        self.basic()
+        extra = self.ws / "Main/Extra.lean"
+        extra.write_text("-- unrelated")
+        with patch("tenon_runtime.lean._fingerprint", side_effect=AssertionError("unexpected scan")):
+            self.assertEqual(self.check()["input_scope"], "imports")
+            extra.write_text("-- changed")
+            self.assertTrue(self.check("-- next")["reused"])
+            self.dep.write_text("def b : Int := 0\n")
+            self.assertEqual(self.check()["cold_reason"], "inputs_changed")
+            self.direct.write_text("import Init\n")
+            self.assertEqual(self.check()["cold_reason"], "inputs_changed")
+            self.dep.unlink()
+            self.assertTrue(self.check()["reused"])
+
+    def test_uncertain_standalone_inputs_stay_conservative(self):
+        self.basic()
+        for source in ["import Unknown", "import Main.Absent", "import Main.B Main.C",
+                       "import Main.B\n Main.C", "import «Main.B»", "import Main.B\n#eval 42"]:
+            with self.subTest(source=source):
+                self.direct.write_text(source + "\n")
+                self.assertEqual(self.check()["input_scope"], "directory")
+                (self.ws / "Main/Extra.lean").write_text("-- " + source)
+                self.assertEqual(self.check()["cold_reason"], "inputs_changed")
+        self.direct.write_text("import Main.B\n")
+        (self.ws / "lake-manifest.json").write_text('{"packages":[{}]}')
+        self.assertEqual(self.check()["input_scope"], "directory")
+
+    def test_changed_import_during_standalone_query_discards_answer(self):
+        self.basic()
+        self.check()
+        def change(*args, **kwargs):
+            self.dep.write_text("def b : Nat := 1\n")
+            return []
+        self.server.check.side_effect = change
+        with self.assertRaises(LeanInputsChanged):
+            self.check("-- new input")
+        self.assertFalse(self.tools._servers)
+        self.server.close.assert_called_with(force=True)

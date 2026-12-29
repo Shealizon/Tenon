@@ -223,7 +223,9 @@ def parser():
     logs = add("logs", "按序读取运行事件")
     logs.add_argument("--follow", "-f", action="store_true")
     logs.add_argument("--after", type=int, default=0, help="只查看给定序号之后的事件")
-    add("review", "生成这一轮的复盘")
+    add("review", "生成这一轮的复盘").add_argument(
+        "--responses", action="store_true", help="只读列出模型请求、用量、工具回执和稿件版本，缺少关联时单列"
+    )
     feedback.add_commands(add("feedback", "登记和管理本机反馈，按 P0 至 P5 分级"), base)
     pause = add("pause", "暂停并保留未交接的工作", wait=True)
     pause.add_argument("--after-step", action="store_true", help="等待在途任务交接后暂停，保留队列")
@@ -485,6 +487,13 @@ def command(args):
             except (OSError, RunError, sqlite3.Error, KeyError, TypeError, ValueError):
                 rows.append(dict(id=item, state="damaged", goal="记录异常，请运行 doctor --run " + item))
         output(rows, "\n".join(f"{r['id']}  {r['state']}  {r['goal']}" for r in rows))
+        return 0
+    if cmd == "review" and getattr(args, "responses", False):
+        from .response_usage import response_usage
+
+        db = Journal.select(home, args.run, recover=False)
+        with db.connect(read_only=True) as conn:
+            output(response_usage(conn))
         return 0
     db = start(args) if cmd == "start" else Journal.select(home, args.run)
     if cmd == "concurrency":

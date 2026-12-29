@@ -13,7 +13,7 @@ import tempfile
 
 from tenon.kernel_gate import HEARTBEAT_FLAG, HEARTBEAT_RETRY, heartbeat_timeout
 from tenon.store import digest
-from .declarations import MODULE, ProofError, _DECL, _signature_parts, conditional_source, module_name, render
+from .declarations import MODULE, ProofError, _DECL, _signature_parts, conditional_source, module_imports, module_name, render
 from .packages import _ARTIFACTS
 
 
@@ -117,9 +117,19 @@ def _bundle(core, root):
     return digest(json.dumps(signature).encode()), contents
 
 
+def _trace_input(timing, source, mode):
+    """Private diagnostics only. Same input never authorizes reuse of evidence."""
+    if timing is not None:
+        imports = sorted(module_imports(source))
+        timing["conditional_input"] = dict(
+            mode=mode, source=digest(source.encode()), imports=digest(json.dumps(imports).encode())
+        )
+
+
 def check_stdin(folder, source, run, *, timing=None, failed_build=None, file="<stdin>"):
     """Check an uncached input, or retry the exact source of a failed private build."""
     if failed_build is None:
+        _trace_input(timing, source, "stdin")
         try:
             result = run("lake", "env", "lean", "--stdin", data=source, cwd=folder)
         except ProofError as exc:
@@ -154,6 +164,7 @@ def build(folder, core, run, *, cache_folder, timing=None):
     if path.exists() or any(inside(folder, rel).exists() for rel in _artifacts(file)):
         return None
     write(path, core.source)
+    _trace_input(timing, core.source, "build")
     try:
         result = run("lake", "build", "+" + module_name(file), cwd=folder)
     except ProofError as exc:

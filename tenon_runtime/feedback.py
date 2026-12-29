@@ -237,9 +237,55 @@ def _terms(items, *, links=False):
     return result
 
 
-def _timeline(db, number):
+# A drive-letter matcher sees the "s:/" inside https://. Partition links before
+# path redaction, keeping punctuation and prose outside each destination.
+_ADDRESS = re.compile(r"(?:(?:[a-z][a-z0-9+.-]{0,24}:)?//|(?:file|mailto):)", re.I | re.ASCII)
+_EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}@[\w.-]{1,254}", re.ASCII)
+_END = frozenset("<>\"'«»「」《》、，。；！？：（）【】\x60")
+_PUBLIC_DOC = re.compile(
+    r"https://(?:www\.w3\.org/TR/|developer\.mozilla\.org/[a-z-]{2,12}/docs/"
+    r"|docs\.python\.org/[0-9.]+/|lean-lang\.org/doc/)"
+    r"(?:[a-z0-9_-][a-z0-9_.-]*/)*(?:[a-z0-9_-][a-z0-9_.-]*)?(?:#[a-z0-9_-]+)?",
+    re.I | re.ASCII,
+)
+
+
+def _feedback_text(value, limit=32768):
     from .monitor_data import _visible
 
+    if not isinstance(value, str):
+        return _visible(value, limit, boundary=None)
+    def plain(text):
+        return _EMAIL.sub("…", _visible(text, limit, boundary=None))
+
+    parts = []
+    start = 0
+    while (match := _ADDRESS.search(value, start)) and match.start() < limit:
+        parts.append(plain(value[start : match.start()]))
+        end = match.end()
+        depth = {"(": 0, "[": 0, "{": 0}
+        closing = {")": "(", "]": "[", "}": "{"}
+        while end < len(value):
+            char = value[end]
+            if char.isspace() or char in _END:
+                break
+            if char in depth:
+                depth[char] += 1
+            elif char in closing:
+                if not depth[closing[char]]:
+                    break
+                depth[closing[char]] -= 1
+            end += 1
+        url = value[match.start() : end].rstrip(".,;!")
+        visible = match.start() + len(url) <= limit and _PUBLIC_DOC.fullmatch(url)
+        parts.append(url if visible else "链接已隐藏")
+        start = match.start() + len(url)
+    parts.append(plain(value[start:]))
+    result = "".join(parts)
+    return result[: limit - 1] + "…" if len(result) > limit else result
+
+
+def _timeline(db, number):
     if not hasattr(db, "has_events"):
         db.has_events = bool(
             db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone()
@@ -272,7 +318,7 @@ def _timeline(db, number):
                 previous_status=e["previous_status"],
                 priority=e["priority"],
                 previous_priority=e["previous_priority"],
-                note=_visible(entry.get("message", e["note"][5:] if public else ""), 8192, boundary=None),
+                note=_feedback_text(entry.get("message", e["note"][5:] if public else ""), 8192),
                 quote=entry.get("quote"),
                 changes=entry.get("changes", {}),
             )
@@ -280,12 +326,24 @@ def _timeline(db, number):
     return dict(revision=revision, tags=tags, links=links, updates=updates[::-1])
 
 
-def collaborate(home, data, *, channel, verified_actor=None):
+class PanelImage:
+    """Bytes verified at the local HTTP boundary, never a path or a chat reference."""
+
+    __slots__ = ("png", "digest")
+
+    def __init__(self, encoded):
+        self.png = pilot_images._png(encoded)
+        self.digest = sha256(self.png).hexdigest()
+
+
+def collaborate(home, data, *, channel, verified_actor=None, attachment=None):
     """Public workspace issue API. Only the trusted host can attest an identity."""
     if channel not in ("panel", "cli", "workspace", "model") or not isinstance(data, dict):
         raise RunError("未知反馈渠道")
     allowed = {"author", "tags", "links", "title", "detail", "evidence", "priority"}
     creating = "id" not in data
+    if attachment is not None and (not creating or channel != "panel" or not isinstance(attachment, PanelImage)):
+        raise RunError("请在新建反馈中确认截图")
     if (
         data.keys()
         - allowed
@@ -309,7 +367,10 @@ def collaborate(home, data, *, channel, verified_actor=None):
         # A retry of the same form is idempotent. Independent reports may have identical text.
         nonce = _text(data.get("request_id", secrets.token_hex(16)), "请求标识", 128)
         try:
-            payload = json.dumps([entry, nonce, data], sort_keys=True, allow_nan=False)
+            fields = [entry, nonce, data]
+            if attachment:
+                fields.append(attachment.digest)
+            payload = json.dumps(fields, sort_keys=True, allow_nan=False)
         except (TypeError, ValueError) as exc:
             raise RunError("反馈数据无效") from exc
         return submit(
@@ -323,6 +384,7 @@ def collaborate(home, data, *, channel, verified_actor=None):
             evidence=data.get("evidence") or data.get("detail"),
             priority=data.get("priority", "P3"),
             discussion=entry,
+            attachment=attachment,
         )
     with _store(home, write=True) as db:
         number = data["id"]
@@ -374,8 +436,6 @@ def collaborate(home, data, *, channel, verified_actor=None):
 
 def inbox(home, number=None, *, image=None, query=""):
     """Public settings view. The workspace, never the request, selects the owner."""
-    from .monitor_data import _visible
-
     def label(value):
         return "unread" if value in UNREAD else _status(value)
 
@@ -411,7 +471,7 @@ def inbox(home, number=None, *, image=None, query=""):
                     for event in info["updates"]:
                         words.extend((event["author"], event["channel"], event["note"]))
                     words.extend([str(key), report["run"].rpartition(":")[2]])
-                    haystack = norm(" ".join(_visible(word, 32768, boundary=None) for word in words))
+                    haystack = norm(" ".join(_feedback_text(word) for word in words))
                     if all(word in haystack for word in term.split()):
                         matches[key] = 0 if term == str(key) else 1 if term in haystack else 2
             rows = [
@@ -419,7 +479,7 @@ def inbox(home, number=None, *, image=None, query=""):
                     id=r["id"],
                     run=r["run"].rpartition(":")[2],
                     source=r["source"],
-                    title=_visible(r["title"], 256, boundary=None),
+                    title=_feedback_text(r["title"], 256),
                     status=label(r["status"]),
                     created=r["created"],
                     updated=r["updated"],
@@ -456,14 +516,14 @@ def inbox(home, number=None, *, image=None, query=""):
                 return {k: public(v) for k, v in value.items()}
             if isinstance(value, list):
                 return [public(v) for v in value]
-            return _visible(value, 32768, boundary=None) if isinstance(value, str) else value
+            return _feedback_text(value) if isinstance(value, str) else value
 
         return dict(
-            **{k: _visible(row[k], 32768, boundary=None) for k in ("detail", "evidence", "suggestion")},
+            **{k: _feedback_text(row[k]) for k in ("detail", "evidence", "suggestion")},
             status=label(row["status"]),
             **public(_timeline(db, number)),
             id=row["id"],
-            title=_visible(row["title"], 256, boundary=None),
+            title=_feedback_text(row["title"], 256),
             priority=row["priority"],
             images=len(images),
         )
@@ -506,24 +566,27 @@ def _event(db, row, actor, before=None, note="", *, discussion=None):
     )
 
 
-def _save_images(db, home, number, images, *, files=(), section="pilot"):
-    if not images and not files:
+def _save_images(db, home, number, images, *, files=(), section="pilot", attachment=None):
+    if not images and not files and not attachment:
         return
     root = _root(home)
     local = home_path(home)
     manual = {}
-    if files:
+    if attachment:
+        manual[attachment.digest] = attachment.png
+        images = list(manual)
+    elif files:
         # Manual reports can only attach explicitly selected files. They never
         # resolve an image reference into the workspace's private chat store.
         for path in files:
             data = pilot_images.read_png_file(path)
             manual[sha256(data).hexdigest()] = data
         images = list(manual)
-    if files or root != local:
+    if manual or root != local:
         # Publish only the images approved with this report. Never open the
         # primary workspace's Pilot store or retain links into another workspace.
         for key in images:
-            data = manual[key] if files else pilot_images.read_bytes(local, key, section=section)
+            data = manual[key] if manual else pilot_images.read_bytes(local, key, section=section)
             path = pilot_images.image_path(root, key, section="feedback", create=True)
             if path.exists() or path.is_symlink():
                 pilot_images.read_bytes(root, key, section="feedback")
@@ -548,6 +611,7 @@ def submit(
     images=(),
     image_files=(),
     discussion=None,
+    attachment=None,
 ):
     """Return the original report on a retry, preserving operator decisions."""
     run = _key(home, run)
@@ -561,6 +625,10 @@ def submit(
     fingerprint = _text(fingerprint, "去重标识", 512, optional=True)
     if source == "pilot" and not fingerprint.startswith("pilot:"):
         raise RunError("缺少已确认的反馈草案")
+    if attachment is not None and (
+        source != "manual" or image_files or images or not isinstance(attachment, PanelImage)
+    ):
+        raise RunError("无效的面板截图")
     if image_files and (source != "manual" or len(image_files) > 4):
         raise RunError("仅手工反馈可指定截图文件，每条最多 4 张")
     if images and (
@@ -602,7 +670,7 @@ def submit(
                 ).fetchone(),
             )
         row = _get(db, result.lastrowid)
-        _save_images(db, home, row["id"], images, files=image_files)
+        _save_images(db, home, row["id"], images, files=image_files, attachment=attachment)
         if discussion:
             _check_links(db, discussion.get("links", []))
         _event(db, row, source, discussion=discussion)

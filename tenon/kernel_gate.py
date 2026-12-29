@@ -379,6 +379,17 @@ def assess(nodes, rows):
     return changes
 
 
+def axiom_diagnostics(axioms):
+    """Separate informational dependencies from actual audit failures."""
+    known = set(axioms)
+    if known & STANDARD:
+        yield "允许的标准公理（仅供核对）", sorted(known & STANDARD)
+    if "sorryAx" in known:
+        yield "证明未完成", ["sorryAx"]
+    if disallowed := known - STANDARD - {"sorryAx"}:
+        yield "未允许的公理", sorted(disallowed)
+
+
 def verify(store, *, add_refs=False, external=(), after_build=None, incremental=False):
     started = monotonic()
     ws, nodes = store.load()
@@ -423,6 +434,8 @@ def verify(store, *, add_refs=False, external=(), after_build=None, incremental=
             refs = direct[n.id]
             if set(n.depends_on) != refs:
                 differences.append(f"{n.id} 计划 {sorted(n.depends_on)}，直接引用 {sorted(refs)}")
+            if disallowed := set(row["axioms"]) - STANDARD - {"sorryAx"}:
+                causes.append(f"{n.id} 未允许的公理 " + "、".join(sorted(disallowed)))
             if row["invalid"]:
                 causes.append(f"{n.id} {row['invalid']}")
             unknown = set(n.depends_on) - result.keys()

@@ -291,6 +291,9 @@ Codex 和 [OpenCode Go](https://opencode.ai/docs/console/go#usage) 支持订阅�
 | `tenon wait --json` | 单独等待已启动的后台进程退出 |
 | `tenon stop --wait` | 结束本轮并保留记录。`stopped` 和 `completed` 都不能直接续跑 |
 | `tenon review --json` | 汇总策略、预算、交接、条件核验、工具耗时、问题与交付结果。并行计时之和可能大于实际经过时间 |
+| `tenon review --responses --run "$id" --json` | 只读核对模型请求、各次用量增量、工具回执和输入稿号。可按任务、稿号及请求触发原因汇总 |
+
+响应明细只按明确标识关联。一次模型请求可以包含多次用量更新，`samples` 列出累计计数的增量。`uncached_tokens` 为输入扣除缓存后再加输出。多个输入稿号共用一次响应时，汇总行的稿号为空，明细保留各次工具操作。旧记录、跨缺口的增量和无法消歧的回执见 `unmatched` 和 `flags`。`accounted` 仅表示已观测的总量可对账，`complete` 还要求没有已知计量或关联缺口。缺少记录的部分无法估算。
 
 项目启动以后，用户若希望看图，可在核心的同一 Python 环境中按需[安装面板](https://github.com/Shealizon/Tenon-Panel/blob/main/README.zh-CN.md#手动安装)。`tenon monitor --run "$id" --detach --json` 返回 `url` 和 `pid`，默认只读。`--open` 打开浏览器，`--edit-budget` 允许调整预算，`--interactive` 开启项目管理与交互。已有项目无需重建。
 
@@ -365,3 +368,14 @@ tenon plan next "$plan" --all --json
 `plan init` 默认要求原文复核，`--lean-only` 采用 Lean 核验与实际引用。每次变更后从根重新取 `plan next`。同一工程内也可用 `plan batch` 接收目标 ID 到声明全名的 JSON 映射，为同一文件批量准备父子节点，再通过 `tree --add -` 登记。多人分工时由一人维护计划，每个工作区同一时间由一人写入。分工表形如 `{"alice":{"workspace":"Demo","goals":["swap"]}}`，用 `plan next "$plan" --team team.json --worker alice --all --json` 按范围筛选。
 
 连续试改可用 `tenon hot 工程 文件` 复用 Lean 会话。`tenon review 工程 --json` 查看工程操作，`tenon replay 工程 操作序号 新目录` 还原该次操作后的文件，`tenon replay 工程 操作序号 --input` 取回该次输入。
+
+### Reading prior drafts
+
+The local owner can use `proof previous` to inspect the latest retained long draft.
+Use `--revision N` for a specific archived multi-file source. This read never edits a draft.
+Check `current_revision`, `requested_revision` (if supplied), `previous.revision` and
+`immediate`. The default long draft may be several versions older. Only `history=bundle`
+includes the complete archived source and `source_hash`. A legacy `body_only` result
+is never substituted for an explicit revision. A missing source returns `previous=null`
+with `not_archived`, `no_long_draft` or `unavailable`. A damaged archive is an error.
+Neither an archive nor a digest implies successful verification.

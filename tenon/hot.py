@@ -44,6 +44,7 @@ class Server:
         self.version = 0
         self.proc = None
         self._query_id = -1
+        self.worker = False
 
     def send(self, **payload):
         data = json.dumps(dict(jsonrpc="2.0", **payload), ensure_ascii=False).encode()
@@ -82,8 +83,12 @@ class Server:
 
     def start(self, root, *, env=None, stderr=None):
         env = {k: v for k, v in (os.environ if env is None else env).items() if not k.startswith("TENON_")}
+        # For a single draft we need diagnostics and plain goals only. Lean's
+        # workspace server also loads every reference index in the search path.
+        command = (["lake", "env", "lean", "--worker", "-Dserver.reportDelayMs=0", self.uri]
+                   if self.worker else COMMAND)
         self.proc = subprocess.Popen(
-            COMMAND,
+            command,
             cwd=root,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -92,8 +97,14 @@ class Server:
             start_new_session=True,
         )
         Thread(target=_receive, args=(self.proc.stdout, self.inbox), daemon=True).start()
-        self.request(0, "initialize", dict(processId=os.getpid(), rootUri=root.as_uri(), capabilities={}))
-        self.send(method="initialized", params={})
+        options = dict(processId=os.getpid(), rootUri=root.as_uri(), capabilities={})
+        if self.worker:
+            # FileWorker takes initialize and didOpen in sequence, without
+            # replying to initialize or expecting the LSP initialized event.
+            self.send(id=0, method="initialize", params=options)
+        else:
+            self.request(0, "initialize", options)
+            self.send(method="initialized", params={})
 
     def check(self, text, *, build_mode="always"):
         self.version += 1
@@ -130,18 +141,18 @@ class Server:
         try:
             if not force:
                 with suppress(OSError, subprocess.TimeoutExpired):
-                    self.request(-1, "shutdown", {})
-                    self.send(method="exit", params={})
+                    if self.worker:
+                        self.send(method="exit")
+                    else:
+                        self.request(-1, "shutdown", {})
+                        self.send(method="exit", params={})
                     # Lake's forwarding process waits for EOF even after Lean has exited.
                     self.proc.stdin.close()
                     self.proc.wait(timeout=2)
                     return
             # Kill the forwarding Lake process and its Lean file workers together.
             with suppress(ProcessLookupError):
-                if os.name == "posix":
-                    kill_tree(self.proc)
-                else:
-                    self.proc.kill()
+                kill_tree(self.proc)
             self.proc.wait()
         finally:
             with suppress(OSError):

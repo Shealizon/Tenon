@@ -1,6 +1,7 @@
 """Read-only routing hints from the active project's frozen preset. No proof edges."""
 
-from functools import lru_cache
+from collections import OrderedDict
+from threading import Lock
 import re
 import sys
 
@@ -29,13 +30,9 @@ def _header(code, name):
     return source_header(prefix, name, limit=len(prefix))
 
 
-def _interfaces(path, stamp, checksum):
-    from .monitor_library import _read_bytes
+def _parse(path, data):
     from .lean_index import parse_module
 
-    data = _read_bytes(path, stamp)
-    if not data or digest(data) != checksum:
-        raise ValueError("preset source changed")
     if path.suffix != ".lean" or path.name == "lakefile.lean":
         return {}
     headers = {}
@@ -52,9 +49,44 @@ def _interfaces(path, stamp, checksum):
     return headers
 
 
-# macOS ctime covers same-size edits with a restored mtime. On other systems
-# re-read the pinned bytes. Never cache proof bodies or verification outcomes.
-_cached_interfaces = lru_cache(maxsize=96)(_interfaces)
+# Cache small, immutable search records only. A bound by file count evicts
+# every useful entry during a sequential scan of a slightly larger catalogue.
+# Limit the total number of declarations as well as the number of files.
+_INDEX_LIMIT = 2048
+_index = OrderedDict()
+_index_size = 0
+_guard = Lock()
+
+
+def _interfaces(path, stamp, checksum, *, allowance=_INDEX_LIMIT):
+    from .monitor_library import _read_bytes
+
+    def checked():
+        data = _read_bytes(path, stamp)
+        if not data or digest(data) != checksum:
+            raise ValueError("preset source changed")
+        return data
+
+    # macOS ctime covers same-size edits with a restored mtime. Elsewhere
+    # recheck the pinned bytes even on a hit. Never cache raw file contents.
+    data = None if sys.platform == "darwin" else checked()
+    key = (path, stamp, checksum)
+    if allowance > 0:
+        with _guard:
+            if key in _index:
+                _index.move_to_end(key)
+                return _index[key]
+    parsed = _parse(path, data if data is not None else checked())
+    size = 1 + len(parsed)
+    if size <= allowance:
+        global _index_size
+        with _guard:
+            if key not in _index:
+                while _index_size + size > _INDEX_LIMIT:
+                    _index_size -= 1 + len(_index.popitem(last=False)[1])
+                _index[key] = parsed
+                _index_size += size
+    return parsed
 
 
 # Only a lexical filter for ordinary named lambdas. Keep every arrow and binder
@@ -179,19 +211,26 @@ def _shape(header):
     return tuple(" ".join(b.split()) for b in binders), " ".join(result.split())
 
 
-def _simple(shape):
-    """Only rename simple explicit variables, never nested or implicit binders."""
+def _simple(shape, *, glyphs=False):
+    """Recognize grouped independent explicit binders, not dependent telescopes."""
     params, result = shape
     aliases, types = {}, []
     for param in params:
-        match = re.fullmatch(r"\(([A-Za-z]\w*)\s*:\s*([\w.]+)\)", param)
-        if not match or match[1] in aliases or match[2] in aliases:
+        if not (param.startswith("(") and param.endswith(")")):
             return None
-        aliases[match[1]] = str(len(types))
-        types.append(match[2])
+        left, sep, kind = param[1:-1].partition(":")
+        names, kind = left.split(), kind.strip()
+        if not names or not sep or not re.fullmatch(r"[\w.]+", kind) or kind in aliases:
+            return None
+        for name in names:
+            if (name in aliases or name in _RESERVED or not name[0].isalpha()
+                    or not re.fullmatch(r"\w+", name) or len(types) >= 256):
+                return None
+            aliases[name] = str(len(types))
+            types.append(kind)
     if re.search(r"∀|∃|λ|↦|\bfun\b|[«»']", result):
         return None
-    tokens = re.findall(r"[\w.]+|[^\w\s]", result)
+    tokens = re.findall(r"[\w.]+|[^\w\s]", result.translate(_GLYPHS) if glyphs else result)
     return types, [(t in aliases, aliases.get(t, t)) for t in tokens]
 
 
@@ -207,15 +246,24 @@ def _signature(shape):
     return fingerprint(shape), fingerprint(simple) if simple else None
 
 
+def _spelling(shape, signature):
+    # Glyph variants are weak search leads only. No type or alias resolution.
+    args, result = shape
+    if signature[1]:
+        if all(c not in result for c in "→↔≤≥"):
+            return signature[1]
+        return fingerprint(_simple(shape, glyphs=True))
+    return fingerprint([v.translate(_GLYPHS) for v in (*args, result)])
+
+
 def _keys(shape):
     """Cache bounded comparison keys, never the full long signature or its tokens."""
     args, conclusion = shape
     without_last = None
     if args and re.fullmatch(r"\(\w+\s*:\s*.+\)", args[-1]):
         without_last = _signature((args[:-1], conclusion))
-    # Glyph variants are weak search leads only. No type or alias resolution.
-    spelling = fingerprint([v.translate(_GLYPHS) for v in (*args, conclusion)])
-    return _signature(shape), without_last, fingerprint(conclusion), spelling
+    signature = _signature(shape)
+    return signature, without_last, fingerprint(conclusion), _spelling(shape, signature)
 
 
 def _rank(wanted, found):
@@ -227,8 +275,56 @@ def _rank(wanted, found):
         return 1
     if without_last and (exact == without_last[0] or (simple and simple == without_last[1])):
         return 2
-    if conclusion == result or spelling == glyphs:
+    # With two fully understood simple argument lists, a matching conclusion
+    # alone cannot override a conflicting type or a change of argument order.
+    if spelling == glyphs or (conclusion == result and not (simple and renamed)):
         return 3
+    return None
+
+
+_local_keys = OrderedDict()
+
+
+def local_signature(source, name, *, preview=None):
+    """Use compact comparable keys, not the UI preview or a proof term."""
+    header = source_header(source, name, limit=200_000)
+    if not header:
+        return None
+    # The authoritative source is still reopened. Cache only digests of its
+    # header and the derived comparison keys, never a declaration or proof.
+    key = digest(header.encode()), name
+    with _guard:
+        if key in _local_keys:
+            _local_keys.move_to_end(key)
+            if preview is not None:
+                preview.update(_preview(header))
+            return _local_keys[key]
+    if _masked(header) != header:
+        return None
+    match = _DECL.match(header)
+    if not match or match["name"] != name:
+        return None
+    shape = _shape(header)
+    if not shape:
+        return None
+    signature = _signature(shape)
+    keys = (*signature, _spelling(shape, signature))
+    with _guard:
+        _local_keys[key] = keys
+        if len(_local_keys) > _INDEX_LIMIT:
+            _local_keys.popitem(last=False)
+    if preview is not None:
+        preview.update(_preview(header))
+    return keys
+
+
+def local_rank(wanted, found):
+    # Unlike the preset catalogue, a local match affects batching.
+    # Require the entire argument list, never just a matching conclusion.
+    if wanted and found:
+        for index, (left, right) in enumerate(zip(wanted, found)):
+            if left and left == right:
+                return index
     return None
 
 
@@ -260,14 +356,16 @@ def _scan(project, key, cfg, plan):
     excluded.update(part["decl"] for t in project.targets.values() for part in outputs(t))
     public, files = index["public"], index["files"]
     known, stamps = {}, {}
-    loader = _cached_interfaces if sys.platform == "darwin" else _interfaces
+    # Reserve a stable prefix even if a catalogue exceeds the cache.
+    allowance = _INDEX_LIMIT
     for name, checksum in files.items():
         space, _, relative = name.partition("/")
         path = inside(project._workspace(space), relative)
         stamp = stamps[path] = _stamp(path)
         if not stamp:
             return {}
-        interfaces = loader(path, stamp, checksum)
+        interfaces = _interfaces(path, stamp, checksum, allowance=allowance)
+        allowance -= len(interfaces) + 1
         if space != ws:
             continue
         for decl in interfaces.keys() & public.keys():
@@ -315,9 +413,12 @@ def _scan(project, key, cfg, plan):
             for rank, missing, name, module, preview in sorted(candidates)[:3]
         ],
         preset_hint=(
-            "仅供核对，签名文本相同也不保证类型相同。声明前可按需导入对应模块，已有声明先用 lean.types 确认类型与前提。"
+            "先核对已有声明能否直接调用，避免重复证明。签名文本相同也不保证类型相同。"
+            "声明前可按需导入对应模块，已有声明先用 lean.types 确认类型与前提。"
             "不要将预设名填入 route.reuse 或 leanblock.use。仍须实际调用全部指定依赖，"
             "预设调用以核验回执为准。"
+            + ("另需参数或前提的声明只有在能提供每个参数时才可直接使用。"
+               if any(row[0] == 2 for row in sorted(candidates)[:3]) else "")
         ),
     )
 

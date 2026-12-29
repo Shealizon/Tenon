@@ -10,10 +10,11 @@ from tenon.plan import WorkspaceEvidence
 
 from . import draft_history, draft_intent, heartbeat, model_view
 from .stagnation import acceptance_fields
-from .state import archive_handoff, preserve_legacy_handoffs, record
+from .state import archive_handoff, model_receipt, preserve_legacy_handoffs, record
 from .declarations import (
     StaleCandidate,
     conditional_location,
+    mentions_removed,
     module_imports,
     new_block,
     preview,
@@ -479,6 +480,12 @@ class Session:
             outer_wait_ms=self._outer_wait_ms,
         )
         self._outer_wait_ms = 0
+        if origin == "model":
+            details.update(model_receipt(self.db.id, actor.name))
+            if type(args.get("revision")) is int:
+                details["requested_revision"] = args["revision"]
+            if type(self._revision) is int:
+                details["commission_revision"] = self._revision
         if actor.job_id is not None:
             details["job_id"] = actor.job_id
         outcome, receipt = "denied", {}
@@ -550,8 +557,6 @@ class Session:
                         *BLOCK_TOOLS,
                     ):
                         snapshot = project.load_plan()
-                    if name == "task.refute" and task is not None and snapshot is None:
-                        snapshot = project.load_plan()
                     resolved = self._authorize(project, name, task, workspace, args, plan=snapshot)
                 details["workspace"] = resolved
                 if external and spec.writes and name not in _ADMIN:
@@ -559,6 +564,22 @@ class Session:
                         raise RunError("本轮已结束，无法更改证明")
                     if any(d["state"] == "pending" for d in self.db.decisions()):
                         raise RunError("请先处理等待确认的决策")
+                if name == "task.refute":
+                    details["refutation_policy"] = "closed_premises"
+                    if snapshot.goals[task].get("children"):
+                        config = self.db.info()["config"]
+                        basis = self._route_reads.get(task)
+                        if (
+                            config.get("revision", 1) != self._revision
+                            or (basis and basis != project.route_basis(snapshot, task))
+                            or any(d["state"] == "pending" for d in self.db.decisions())
+                        ):
+                            raise RunError("委托、前提或待决状态已变化，请先核对当前任务")
+                        affected = {task, *snapshot.parents[task]}
+                        if any(j["goal"] in affected for j in self.db.pending()) or any(
+                            j["goal"] == task for j in self.db.conditions()
+                        ):
+                            raise RunError("本层或承载方仍有在途作业，不能并行冻结原命题")
                 if name in ("proof.edit", "proof.submit", "task.propose", *BLOCK_TOOLS):
                     self._check_assignment(task, resolved)
                 outcome = "failed"
@@ -632,6 +653,8 @@ class Session:
                                     "reused",
                                     "version",
                                     "cold_reason",
+                                    "input_scope",
+                                    "backend",
                                     "release_reason",
                                     "input_hash",
                                     "error_region",
@@ -806,7 +829,7 @@ class Session:
                 context["manager"] = manager
                 if self.actor.role == "manager":
                     self._route_reads.pop(task, None)
-                    if snapshot.states[task] == "waiting":
+                    if snapshot.states[task] in ("waiting", "compose"):
                         self._route_reads[task] = p.route_basis(snapshot, task)
             # Also cover direct dispatch and jobs resumed from an earlier run.
             # Never trust a suggestion saved at assignment time as evidence.
@@ -815,11 +838,13 @@ class Session:
             ):
                 config = self.db.info()["config"]
                 context.update(preset_candidates(p, task, config, snapshot))
-                matches = matching_statements(p, task, config, snapshot)
+                interfaces = []
+                matches = matching_statements(p, task, config, snapshot, interfaces=interfaces)
                 if matches:
                     context["matching_statements"] = matches
+                    context["matching_interfaces"] = interfaces
                     context["reuse_hint"] = (
-                        "已有声明的参数和结论文本相同，需核对导入和实际类型。可用 leanblock.use "
+                        "先核对同签名或写法相近的已有声明能否直接调用，确认类型与前提后可用 leanblock.use "
                         "按全名导入，须实际调用且仍须满足全部指定依赖。"
                     )
             if ws and ("", "") not in self.roles.scopes(self.actor):
@@ -974,6 +999,7 @@ class Session:
                         job["goal"] == task
                         and old.get("condition_key")
                         and set(route["children"]) < set(previous)
+                        and not mentions_removed(old.get("proof") or "", p.targets, route["removed"])
                         and any(
                             k in old.get("premises", ()) and snapshot.items[k].get("blocked")
                             for k in route["removed"]
@@ -1029,9 +1055,9 @@ class Session:
             manager = (
                 manager_context(self.db, p, source, plan=plan) if plan.items[source].get("blocked") else None
             )
-            reason = (
-                args["reason"] if source == task else f"{task} 检验未通过，原命题尚未证伪。{args['reason']}"
-            )
+            from .blocked import issue_detail
+
+            reason = issue_detail(task, source, args["reason"])
             # Keep the diagnosis when a manager returns a blocked branch to
             # its direct consumers. Never infer a category from free text.
             categories = {i["category"] for i in (manager or {}).get("issues", []) if i.get("category")}
@@ -1762,6 +1788,9 @@ class Session:
 
     def _draft(self, project, tool, task, ws, args, plan):
         draft = self._saved(task)
+        # The saved input observed by this tool may differ from the version
+        # requested by the model. Report it even when the edit is rejected.
+        self._lean_timing["input_revision"] = draft["revision"]
         premises = project.premises(task, plan)
         deferred = premises and (draft.get("modules") or draft.get("reuse"))
         temporary = tool == "lean.check" and args.get("_preview_only") is True

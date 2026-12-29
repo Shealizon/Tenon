@@ -238,6 +238,44 @@ class FeedbackCenterTests(unittest.TestCase):
         self.assertEqual(result["links"], ["issue:2"])
         self.assertEqual(result["updates"][0]["quote"], result["updates"][1]["id"])
 
+    def test_feedback_documents_round_trip_without_relaxing_path_redaction(self):
+        url = "https://www.w3.org/TR/screen-capture/"
+        note = f"参见 [公开规范]({url})后文。\n另参见《{url}》！"
+        body = {"title": "参考文档", "detail": note, "request_id": "example"}
+        item = feedback.collaborate(self.other, body, channel="panel")
+        number = item["id"]
+        old = feedback.inbox(self.other, number)
+        feedback.collaborate(
+            self.other, dict(id=number, revision=old["revision"], message=note), channel="panel"
+        )
+        result = feedback.inbox(self.other, number)
+        self.assertEqual(result["updates"][0]["note"], note)
+        self.assertEqual(result["detail"], note)
+        self.assertEqual(len(feedback.inbox(self.other, query=url)), 1)
+        self.assertEqual(feedback._feedback_text(f"{url}，/Users/local/test。"), f"{url}，…。")
+        self.assertEqual(feedback._feedback_text("C:\\Private\\folder\n" + url), "…\n" + url)
+        self.assertNotIn("abcdef", feedback._feedback_text(url + "\napi_key=abcdef"))
+        self.assertNotIn(url[:20], feedback._feedback_text(url, 26))
+        together = f"[A]({url})[B]({url})　后文。"
+        self.assertEqual(feedback._feedback_text(together), together)
+        self.assertEqual(feedback._feedback_text(f"姓名 a@example.invalid　{url}"), f"姓名 …　{url}")
+        for unsafe in (
+            url + "?token=private",
+            url + "%2eprivate",
+            "https://www.w3.org/TR/../private",
+            "https://www.w3.org.invalid/TR/test",
+            "https://user:pass@www.w3.org/TR/foo/",
+            "http://127.0.0.1/a/b",
+            "http://[::1]:8080/home",
+            "file:///Users/site/a",
+            "//private/path",
+            "mailto:someone@example.com",
+            "https://private/path_(v1)",
+        ):
+            with self.subTest(unsafe=unsafe):
+                text = f"前文 [标题]({unsafe})。后文\n{url}"
+                self.assertEqual(feedback._feedback_text(text), f"前文 [标题](链接已隐藏)。后文\n{url}")
+
     def test_settings_inbox_is_private_and_does_not_acknowledge(self):
         picture = self.other.parent / "shot.png"
         picture.write_bytes(PNG)

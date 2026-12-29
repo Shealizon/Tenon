@@ -1,5 +1,6 @@
 """Offline reuse of pinned Lake packages and isolated background builds."""
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -50,9 +51,13 @@ def git(folder, *args):
 def check_package(path, revision):
     if path.is_symlink() or not (path / ".git").is_dir() or (path / ".git").is_symlink():
         raise ValueError(f"依赖目录必须是独立检出 {path}")
-    if git(path, "rev-parse", "HEAD") != revision:
+    # One process and one consistent index read for the commit and worktree.
+    lines = git(path, "status", "--porcelain=v2", "--branch", "--no-ahead-behind",
+                "--untracked-files=normal").splitlines()
+    heads = [line.removeprefix("# branch.oid ") for line in lines if line.startswith("# branch.oid ")]
+    if heads != [revision] or not revision or revision == "(initial)":
         raise ValueError(f"{path.name} 的版本与 Lake 锁文件不符")
-    if git(path, "status", "--porcelain", "--untracked-files=normal"):
+    if any(not line.startswith("# ") for line in lines):
         raise ValueError(f"{path.name} 有未提交变更")
 
 
@@ -156,11 +161,21 @@ def export_packages(source, cache, pins, *, metrics=None):
     with tempfile.TemporaryDirectory(dir=extended_path(cache.parent), prefix=".lake-export-") as tmp:
         staging = cache.parent / Path(tmp).name / "packages"
         staging.mkdir()
-        for index, (name, (revision, url)) in enumerate(pins.items(), 1):
+        entries = list(pins.items())
+        names = {name.casefold() for name in pins}
+        # Only independent, validated children of the private staging directory
+        # can overlap. Never publish while a copy or a verification is pending.
+        if any(not name or name in (".", "..") or Path(name).name != name for name in pins):
+            raise ValueError("无效的依赖目录名")
+        if _FILTER_FIRST and len(names) != len(pins):
+            raise ValueError("依赖名称大小写冲突")
+        stats_rows = [dict(index=i + 1, filter_first=_FILTER_FIRST) for i in range(len(entries))]
+        parallel = _FILTER_FIRST and len(entries) > 1
+
+        def export(index):
+            name, (revision, url) = entries[index]
             src, dest = source / name, staging / name
-            stats = {"index": index, "filter_first": _FILTER_FIRST}
-            if metrics is not None:
-                metrics.setdefault("package_steps", []).append(stats)
+            stats = stats_rows[index]
             start = perf_counter_ns()
             check_package(src, revision)
             checkout = perf_counter_ns()
@@ -179,7 +194,23 @@ def export_packages(source, cache, pins, *, metrics=None):
             stats["artifacts_ns"] = verify - artifacts
             check_package(dest, revision)
             stats["target_check_ns"] = perf_counter_ns() - verify
-        staging.rename(cache)
+
+        before = perf_counter_ns()
+        try:
+            if parallel:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    for _ in pool.map(export, range(len(entries))):
+                        pass
+            else:
+                for i in range(len(entries)):
+                    export(i)
+            staging.rename(cache)
+        finally:
+            if metrics is not None:
+                metrics.setdefault("package_steps", []).extend(stats_rows)
+                metrics["package_wall_ns"] = perf_counter_ns() - before
+                metrics["package_workers"] = 2 if parallel else 1
+                metrics["checked_packages"] = sum("target_check_ns" in r for r in stats_rows)
 
 
 def _background_inputs(roots, config, request):

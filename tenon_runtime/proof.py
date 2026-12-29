@@ -428,6 +428,34 @@ def lake_root(path):
     return any((path / filename).is_file() for filename in ("lakefile.toml", "lakefile.lean"))
 
 
+def simple_imports(text):
+    """Only a contiguous header with single ordinary local imports is trackable."""
+    found = set()
+    in_body = False
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("--"):
+            continue
+        if "import" in line:
+            match = re.fullmatch(
+                r"[ \t]*(?:public[ \t]+)?import[ \t]+(Init|Main(?:\.[\w']+)*)[ \t]*", line
+            )
+            if in_body or not match:
+                raise ValueError("non-simple import")
+            found.add(match[1])
+        elif not in_body:
+            # E.g. a module name on a continuation line must not silently
+            # disappear from a one-module-per-line closure.
+            if not re.match(
+                r"\s*(?:(?:private|public|protected|noncomputable)\s+)*"
+                r"(?:theorem|lemma|example|def|abbrev|namespace|open|variable|section)\b", line
+            ):
+                raise ValueError("unknown header")
+            in_body = True
+    if module_imports(text) != found:
+        raise ValueError("ambiguous imports")
+    return found
+
+
 def _basic_workspace(root):
     """Only recognize Tenon's own package-free template, including saved presets."""
     from .protocol import BASIC_LAKEFILE
@@ -742,7 +770,7 @@ _IMPORTS_LOCK = Lock()
 
 
 def _source_imports(data, digest):
-    """Memoize parsing only. Every base still reads and hashes every reachable file."""
+    """Parsing can be reused across snapshots. Source hashes may not be."""
     with _IMPORTS_LOCK:
         if digest in _IMPORTS:
             _IMPORTS.move_to_end(digest)
@@ -757,9 +785,28 @@ def _source_imports(data, digest):
     return names
 
 
-def draft_base(goal, goals, original, target, load):
+def _base_environment(name, load):
+    files = {k: data for k in LAKE_FILES if (data := load(name, k)) is not None}
+    hashes = {}
+    for file, data in files.items():
+        if file == "lake-manifest.json" and not json.loads(data).get("packages"):
+            continue  # Lake may generate an empty manifest on first use.
+        hashes[name + "/" + file] = hashlib.sha256(data).hexdigest()
+    return hashes, tuple(_dependencies(files))
+
+
+def _base_module(name, path, load):
+    data = load(name, path)
+    if data is not None:
+        digest = hashlib.sha256(data).hexdigest()
+        return digest, _source_imports(data, digest)
+
+
+def draft_base(goal, goals, original, target, load, *, shared=None):
     """The editor and read-only monitor use the same revision with different file readers."""
     inputs, todo = {}, [goal]
+    if shared is None:
+        shared = {}
     roots = {target["workspace"]}
     while todo:
         key = todo.pop()
@@ -775,12 +822,11 @@ def draft_base(goal, goals, original, target, load):
     sources, pending = {}, list(roots)
     while pending:
         name = pending.pop()
-        files = {key: data for key in LAKE_FILES if (data := load(name, key)) is not None}
-        for file, data in files.items():
-            if file == "lake-manifest.json" and not json.loads(data).get("packages"):
-                continue  # Lake may generate an empty manifest on first use.
-            sources[name + "/" + file] = hashlib.sha256(data).hexdigest()
-        for relative in _dependencies(files):
+        if name not in shared:
+            shared[name] = _base_environment(name, load)
+        hashes, dependencies = shared[name]
+        sources.update(hashes)
+        for relative in dependencies:
             dep = Path(os.path.normpath(Path(name) / relative)).as_posix()
             if dep not in roots:
                 roots.add(dep)
@@ -796,11 +842,12 @@ def draft_base(goal, goals, original, target, load):
         seen.add(module)
         path = module.replace(".", "/") + ".lean"
         for name in roots:
-            data = load(name, path)
-            if data is not None:
-                digest = hashlib.sha256(data).hexdigest()
-                sources[name + "/" + path] = digest
-                modules.update(_source_imports(data, digest) - seen)
+            if (name, path) not in shared:
+                shared[name, path] = _base_module(name, path, load)
+            record = shared[name, path]
+            if record is not None:
+                sources[name + "/" + path] = record[0]
+                modules.update(record[1] - seen)
     payload = json.dumps([original, target, inputs, sources], sort_keys=True)
     return hashlib.sha256(payload.encode()).hexdigest()
 
@@ -1097,9 +1144,7 @@ class ProofProject:
         finally:
             self._call.reset(token)
 
-    def _run(self, *args, data=None, allowed=(0,), actor=None, cwd=None, offline=False):
-        if self.cancel and self.cancel():
-            raise ProofError("proof execution cancelled")
+    def _child_environment(self):
         env = os.environ.copy()
         if self.environment:
             # Match the LSP session, which selects Lean from the copied toolchain.
@@ -1108,6 +1153,12 @@ class ProofProject:
         for key in list(env):
             if key in ("PYTHONPATH", "LEAN_PATH", "LEAN_SRC_PATH") or key.startswith("TENON_"):
                 del env[key]
+        return env
+
+    def _run(self, *args, data=None, allowed=(0,), actor=None, cwd=None, offline=False):
+        if self.cancel and self.cancel():
+            raise ProofError("proof execution cancelled")
+        env = self._child_environment()
         if cwd:
             command = list(map(str, args))
             if offline:
@@ -1246,7 +1297,7 @@ class ProofProject:
             early and claim["state"] == "waiting" and self.premises(goal, plan)
         ):
             if refuting and claim["state"] == "waiting" and claim.get("children"):
-                raise ProofError("本项 waiting，已有子项。否定检验只接受未绑定的叶项，等待结束也不会自动移除子项。")
+                raise ProofError("本项 waiting，已有子项。须等直接前提全部核验后再申请否定检验，保留原有依赖。")
             raise ProofError(f"{goal} is not ready for a new proof: {claim['state']}")
         return scope
 
@@ -2085,19 +2136,31 @@ class ProofProject:
             raise ProofError("需要先固定原命题，不能对反例任务重复取否定")
         extra = goal + "-refutation"
         with self._transaction(target["workspace"]):
+            if read(self.root / META)["targets"] != self.targets:
+                raise StaleCandidate("工程声明已变化，请重新读取目标")
             if self.targets.get(extra, {}).get("refutes") == goal:
                 raise ProofError("已有配对的否定检验，不能重复建立。配对本身不代表已证伪。")
-            scope = self._new_claim(goal, refuting=True)
+            plan = self.load_plan()
+            scope = self._new_claim(goal, plan=plan, refuting=True)
             claim = scope[goal]
             parent = next((k for k, item in scope.items() if goal in item.get("children", [])), None)
             original = parent
             if parent and scope[parent].get("blocked") and _protected is not None:
                 parent = _open_check_host(scope, self.goal, goal, self.targets, _protected) or original
-            if not parent or claim.get("children") or extra in self.targets:
-                raise ProofError("只能对尚无子项的未证命题另设一次同级否定检验")
+            if not parent or extra in plan.items or extra in self.targets:
+                raise ProofError("需要可承载独立检验的父项和未使用的检验标识")
+            # A closed set of premises is background, never an assumption of
+            # the negation. Preserve all edges and the original declaration.
+            if claim.get("children") and (
+                plan.states[goal] != "compose"
+                or any(plan.states[k] != "done" for k in plan.premises(goal))
+            ):
+                raise ProofError("仍有未核验前提，不能冻结原分支")
             if scope[parent].get("blocked"):
                 raise ProofError("承载同级检验的直接父项已挂起，不能扩展。单独开放子项不会解除父项挂起。")
-            changed = self._route_imports(Plan.load(self.plan), goal)
+            changed = self._route_imports(plan, goal)
+            if claim.get("children") and self.targets[goal] != target:
+                raise ProofError("原命题的导入已变化，须重新核对接口")
             if parent != original and changed:
                 raise ProofError("共享检验需要同时更新原声明的导入，已取消本次变更")
             check = dict(negative_target(self.targets[goal]), refutes=goal)
@@ -2108,7 +2171,7 @@ class ProofProject:
                 source=claim.get("source") or goal,
             )
             extended = self._change(
-                self.load_plan(), parent, "extend", dict(via=scope[parent]["via"], children=[child])
+                plan, parent, "extend", dict(via=scope[parent]["via"], children=[child])
             )
             self._change(extended, goal, "block", f"另立否定检验 {extra}。{reason}")
             self._validate(extra, check)
@@ -2380,28 +2443,45 @@ class ProofProject:
         goals[goal].pop("blocked", None)
         return self._input_base(goal, goals, None, None)
 
+    def _base_reader(self):
+        roots = {}
+
+        def load(name, file):
+            if name not in roots:
+                roots[name] = self._workspace(name)
+            path = inside(roots[name], file)
+            return path.read_bytes() if path.is_file() else None
+
+        return load
+
     def _input_base(self, goal, goals, target, original):
         if goal not in self.targets:
             raise ProofError(f"no target for {goal}")
-
-        def load(name, file):
-            path = inside(self._workspace(name), file)
-            return path.read_bytes() if path.is_file() else None
-
         original = original or self.targets[goal]
-        return draft_base(goal, goals, original, target or original, load)
+        return draft_base(goal, goals, original, target or original, self._base_reader())
+
+    def batch_bases(self, keys, *, targets=None):
+        """Share reads only within this writer-held or private snapshot.
+
+        Each candidate keeps its own closure and source list. Never carry a
+        hit across a gate release, a build, a publication or a later call.
+        """
+        keys = list(keys)
+        if not keys:
+            return {}
+        goals = read(self.plan)["goals"]
+        load = self._base_reader()
+        shared, bases = {}, {}
+        for key in keys:
+            if key not in self.targets:
+                raise ProofError(f"no target for {key}")
+            original = self.targets[key]
+            target = targets[key] if targets is not None else original
+            bases[key] = draft_base(key, goals, original, target, load, shared=shared)
+        return bases
 
     def editor_base(self, goal, target):
         """Optional guard for header probes on the package-free Main template."""
-
-        def simple_imports(text):
-            # draft_base follows one ordinary module per import command.
-            # Never narrow the watch set if the header might require more.
-            for line in text.splitlines():
-                if "import" in line and not re.fullmatch(
-                    r"[ \t]*(?:public[ \t]+)?import[ \t]+(?:Init|Main(?:\.[\w']+)*)[ \t]*", line
-                ):
-                    raise ValueError("non-simple import")
 
         ws = target["workspace"]
         root = self._workspace(ws)
@@ -2703,6 +2783,8 @@ class ProofProject:
         from . import conditional
 
         code = self.provisional(goal, ids, proof, audit=True)
+        if timing is not None:
+            timing["conditional_proof"] = digest(proof.encode())
         target = self.targets[goal]
         name = target["workspace"]
         folder = self._workspace(name)
@@ -3252,7 +3334,7 @@ class ProofProject:
             result[name] = files
         return result
 
-    def partial_identity(self):
+    def partial_identity(self, *, inputs=None, plan_digest=None):
         """Scheduling hint only. Never supplies evidence to the plan or acceptance."""
         kernel = Path(__file__).resolve().parents[1] / "tenon"
         verifier = {
@@ -3267,9 +3349,9 @@ class ProofProject:
         }
         inputs = [
             self.goal,
-            digest(self.plan.read_bytes()),
+            digest(self.plan.read_bytes()) if plan_digest is None else plan_digest,
             digest((self.root / META).read_bytes()),
-            self._inputs(),
+            self._inputs() if inputs is None else inputs,
             self.extended_callers,
             verifier,
         ]
@@ -3326,6 +3408,7 @@ class ProofProject:
             with queue.detached(task="prove:" + goal, timing=timing):
                 detached = time.monotonic()
                 version = copy._inputs()
+                timing["staged_inputs_ms"] = round((time.monotonic() - detached) * 1000)
                 # Keep operation attribution, but return only the official
                 # transaction's receipt. A crash leaves the job in 'applying'.
                 token = copy._call.set((trace, {"operations": []}))
@@ -3357,13 +3440,18 @@ class ProofProject:
         folder = self._workspace(name)
         paths = [inside(folder, f) for f in sources]
         with self._transaction(name, additional=paths):
+            checking = time.monotonic()
             if read(self.root / META)["targets"] != self.targets or version != self._inputs():
                 raise StaleCandidate("核验期间依赖或工程版本已改变，请重新读取任务")
+            if operation := self._call.get():
+                timing = operation[1].setdefault("timing", {})
+                timing["live_inputs_ms"] = round((time.monotonic() - checking) * 1000)
             plan = Plan.load(self.plan)
             active = {k for k, _, _ in plan.walk(self.goal)}
+            originals = {k: self.targets[k] if t.get("core") else t for k, t in targets.items()}
+            current = self.batch_bases(targets, targets=originals)
             for goal, target in targets.items():
-                original = self.targets.get(goal) if target.get("core") else target
-                if goal not in active or self.base(goal, original) != bases[goal]:
+                if goal not in active or current[goal] != bases[goal]:
                     raise StaleCandidate("核验期间目标所在路线发生变化")
                 if any(
                     k != goal and t["workspace"] == name and reservations(t) & reservations(target)
@@ -3413,18 +3501,22 @@ class ProofProject:
         folder = self._workspace(name)
         if not (folder / "lake-manifest.json").exists():
             self._run("lake", "env", "lean", "--version", cwd=folder)
-        bases = {j["goal"]: self.base(j["goal"]) for j in batch}
+        collecting = time.monotonic()
+        bases = self.batch_bases(j["goal"] for j in batch)
+        captured = time.monotonic()
         trace, receipt = self._call.get()
         with tempfile.TemporaryDirectory(dir=self.root.parent, prefix=".verify-") as tmp:
             copy = self._snapshot(Path(tmp) / "project")
             copy.lean_queue = queue
             timing = receipt.setdefault("timing", {})
+            timing["base_ms"] = round((captured - collecting) * 1000)
             timing["snapshot_ms"] = round((time.monotonic() - started) * 1000)
             with queue.detached(task="prove:" + batch[0]["goal"], timing=timing):
                 if on_phase:
                     on_phase("verify")
                 detached = time.monotonic()
                 version = copy._inputs()
+                timing["staged_inputs_ms"] = round((time.monotonic() - detached) * 1000)
                 staged = copy._workspace(name)
                 staged_receipt = {"operations": []}
                 token = copy._call.set((trace, staged_receipt))
@@ -3454,6 +3546,7 @@ class ProofProject:
         keys = {j["goal"] for j in batch}
         internal = condition_imports(self.targets)
         nodes, targets, sources = [], {}, {}
+        direct = self.batch_bases(j["goal"] for j in batch if not j["result"].get("condition_key"))
         for job in batch:
             goal, result = job["goal"], job["result"]
             target = self.targets[goal]
@@ -3465,7 +3558,7 @@ class ProofProject:
                 if (
                     ids
                     or result.get("core")
-                    or result.get("base") != self.base(goal)
+                    or result.get("base") != direct[goal]
                     or any(plan.states[k] != "done" for k in plan.premises(goal))
                 ):
                     raise StaleCandidate("候选基准版本或依赖已变化")

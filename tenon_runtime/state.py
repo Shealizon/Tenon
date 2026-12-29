@@ -349,15 +349,51 @@ def run_ids(home):
 
 _attribution = ContextVar("tenon_event_attribution", default={})
 _task_id = ContextVar("tenon_task_id", default=None)
+_attempt = ContextVar("tenon_model_attempt", default=None)
+_completed = ContextVar("tenon_model_completed", default=None)
+_MODEL_EVENTS = frozenset({
+    "model_request", "chat_request", "model_result", "turn_started", "token_usage",
+    "model_retry", "request_rejected", "turn_interrupted", "turn_failed", "context_compacted",
+})
+
+
+@contextmanager
+def model_attempt(run, agent, task, *, attempt=0, trigger=None):
+    """A fresh opaque link per transport attempt. No prompt or result content."""
+    scope = (run, agent, _task_id.get(), task)
+    previous = _completed.get()
+    attrs = dict(model_request_id=secrets.token_hex(12), attempt=attempt)
+    if previous and previous[0] == scope and scope[2]:
+        attrs["previous_request_id"] = previous[1]
+    attrs["trigger"] = trigger or ("continued" if "previous_request_id" in attrs else "initial")
+    # A broken transport that never records its result must not leave the
+    # previous successful response available for a subsequent tool call.
+    _completed.set(None)
+    token = _attempt.set((scope, attrs))
+    try:
+        yield
+    finally:
+        _attempt.reset(token)
+
+
+def model_receipt(run, agent):
+    """Do not infer attribution from a nearby event or another task on the same thread."""
+    last = _completed.get()
+    if (last and last[2] and _task_id.get() and not _attempt.get()
+            and last[0][:3] == (run, agent, _task_id.get())):
+        return {"model_request_id": last[1]}
+    return {}
 
 
 @contextmanager
 def task_scope(task_id):
     """Bind tools, model turns and verification to the same unit of work."""
     token = _task_id.set(task_id)
+    previous = _completed.set(None)
     try:
         yield
     finally:
+        _completed.reset(previous)
         _task_id.reset(token)
 
 
@@ -373,6 +409,16 @@ def attributed(**identity):
 
 def record(db, kind, agent=None, **data):
     data = {**_attribution.get(), **data}
+    active = _attempt.get() if kind in _MODEL_EVENTS else None
+    if (active and active[0][1:3] == (agent, _task_id.get())
+            and data.get("run_id", active[0][0]) == active[0][0]):
+        scope, attrs = active
+        if kind in ("model_request", "chat_request"):
+            data.update(attrs)
+        else:
+            data["model_request_id"] = attrs["model_request_id"]
+        if kind == "model_result" and scope[2]:
+            _completed.set((scope, attrs["model_request_id"], data.get("success") is True))
     if _task_id.get():
         data.setdefault("task_id", _task_id.get())
     if "role" not in data:
@@ -447,7 +493,7 @@ class Journal:
             f.write(encode(dict(parent=str(self.path.parent), identity=[meta.st_dev, meta.st_ino])))
 
     @classmethod
-    def select(cls, home, name=None):
+    def select(cls, home, name=None, *, recover=True):
         if not name:
             choices = run_ids(home)
             if len(choices) != 1:
@@ -461,7 +507,7 @@ class Journal:
             or journal.path.parent.is_symlink()
         ):
             raise RunError(f"找不到运行 {name}")
-        if (journal.path / "revision.pending").exists():
+        if recover and (journal.path / "revision.pending").exists():
             from .commission import _owner
             from .revisions import recover_pending
 
@@ -509,8 +555,10 @@ class Journal:
         temp.replace(self.database)
 
     @contextmanager
-    def connect(self, *, write=False, timeout=15):
-        uri = self.database.as_uri() + "?mode=rw"
+    def connect(self, *, write=False, timeout=15, read_only=False):
+        if write and read_only:
+            raise ValueError("read-only connection cannot request write access")
+        uri = self.database.as_uri() + ("?mode=ro" if read_only else "?mode=rw")
         for attempt, delay in enumerate((0.05, 0.2, None), 1):
             db = None
             try:
@@ -885,6 +933,7 @@ class Journal:
         prompt_chars=None,
         reuse=None,
         alternative=None,
+        spare=False,
         slot_index=None,
         route=None,
         pricing=None,
@@ -915,6 +964,18 @@ class Journal:
                     if selected(current, role) != route:
                         raise SlotsChanged(current.get("max_agents", 4))
                 config = admit(db, name, pricing=pricing, home=self.home)
+                if spare:
+                    # A concurrent review may never consume the last ordinary
+                    # turn/response. Refusal rolls back the tentative debit.
+                    from .budget import AwaitResponse
+                    meter = config["meter"]
+                    if (
+                        config.get("mode") != "fast" or config.get("max_agents", 4) < 2
+                        or config.get("max_turns") and config["charged_turns"] >= config["max_turns"]
+                        or config.get("max_responses") and
+                        meter["responses"] + len(meter["active"]) >= config["max_responses"]
+                    ):
+                        raise AwaitResponse()
                 if alternative:
                     # Refusal rolls the admission back, including its debit.
                     active = config["meter"]["active"]
@@ -989,6 +1050,7 @@ class Journal:
                     else {}
                 ),
                 **({"alternative_job": alternative} if alternative else {}),
+                **({"spare_review": True} if spare else {}),
             )
             if proving:
                 row = db.execute(

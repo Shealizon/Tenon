@@ -105,7 +105,7 @@ class DiagnosticRecoveryTests(unittest.TestCase):
             self.assertFalse(self.sup._review_idle())
             call.assert_called_once()
 
-    def test_only_identical_successful_partial_can_skip_and_manual_recheck_is_isolated(self):
+    def test_small_bound_partial_is_rechecked_and_manual_recheck_is_isolated(self):
         p = self.sup.project
         p.submit("child", "rfl")
         p.block("problem", "waiting")
@@ -122,10 +122,14 @@ class DiagnosticRecoveryTests(unittest.TestCase):
         with self.assertRaises(Halt):
             sup._partial()
         sup = self.reopen()
-        with patch.object(sup.project, "accept", side_effect=AssertionError("duplicate check")):
-            with self.assertRaisesRegex(Halt, "未变化"):
+        # A one-caller audit stays below the inventory threshold. Reopening it
+        # must actually verify again. Large eligible audits are covered in test_idle_recheck.
+        with patch.object(sup.project, "accept", wraps=sup.project.accept) as verify:
+            with self.assertRaisesRegex(Halt, "已重验"):
                 sup._partial()
-        self.assertTrue(sup._skip_delivery)
+            verify.assert_called_once()
+        self.assertFalse(sup._skip_delivery)
+        self.assertFalse(self.db.rows("SELECT id FROM events WHERE kind='partial_unchanged'"))
         self.db.start(recheck=True)
         sup = self.reopen()
         with (
@@ -134,7 +138,8 @@ class DiagnosticRecoveryTests(unittest.TestCase):
         ):
             sup.run()
         self.assertEqual(self.db.info()["state"], "paused", self.db.info()["detail"])
-        self.assertEqual(len(self.db.rows("SELECT id FROM events WHERE kind='partial_verified'")), 2)
+        records = self.db.rows("SELECT data FROM events WHERE kind='partial_verified' ORDER BY id")
+        self.assertEqual([json.loads(r["data"])["manual"] for r in records], [False, False, True])
         self.assertFalse(self.db.rows("SELECT id FROM events WHERE kind='model_request'"))
         sup = self.reopen()
         path = sup.project._workspace("main") / self.child["file"]

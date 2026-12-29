@@ -214,6 +214,7 @@ class Store:
         phase_ms=None,
         caller_key=None,
         caller_batch=None,
+        caller_fallback=None,
         snapshots=None,
         caller_output=None,
     ):
@@ -239,6 +240,7 @@ class Store:
                 caller_key=caller_key,
                 caller_batch=caller_batch,
                 caller_output=caller_output,
+                caller_fallback=caller_fallback,
             ),
         )
 
@@ -278,6 +280,7 @@ class Store:
         source,
         caller_key=None,
         caller_batch=None,
+        caller_fallback=None,
         snapshots=None,
     ):
         """Only the workspace writer records completed processes and snapshots."""
@@ -305,6 +308,7 @@ class Store:
             stdin_hash=self.blob(source.encode()) if source is not None else None,
             caller_key=caller_key,
             caller_batch=caller_batch,
+            caller_fallback=caller_fallback,
             snapshots=snapshots,
             caller_output=caller_output(text)
             if (caller_key or caller_batch) and not proc.returncode

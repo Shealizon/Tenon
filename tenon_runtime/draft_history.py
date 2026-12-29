@@ -11,11 +11,9 @@ def digest(text):
 
 
 def _retain(db, raw, key, task, *, migrating=False):
-    if not isinstance(raw, str) or digest(raw) != key:
-        raise RunError("旧稿摘要不一致，本次写入取消")
-    item = json.loads(raw)
-    if item["task"] != task:
-        raise RunError("旧稿目标不一致，本次写入取消")
+    # Reject even correctly checksummed sources we could not read back.
+    # The caller still holds the same transaction as the head replacement.
+    item = _archived((raw, key), {"task": task})
     identity = (item["run_id"], item["commission"], task, item["revision"])
     db.execute("""CREATE TABLE IF NOT EXISTS draft_bundle_archive(
         run_id TEXT NOT NULL, commission INTEGER NOT NULL, task TEXT NOT NULL,
@@ -52,6 +50,8 @@ def preserve(db, run_id, commission, task, target, old, proof, parts, blocks, *,
     """
     old_parts = json.loads(old["parts"] or "[]")
     previous = json.loads(old["blocks"] or "{}")
+    if not isinstance(previous, dict) or previous.keys() - {"modules", "reuse"}:
+        raise RunError("辅助稿含无法归档的字段，未覆盖当前稿")
     preset = target.get("modules", [])
     if not bundled(target, old, parts, blocks):
         if not legacy or proof == old["proof"]:
@@ -153,7 +153,10 @@ def _archived(row, identity=None):
 
 def previous(db, run_id, commission, task, workspace, decl, *, revision=None):
     """Select the newest applicable slot in one snapshot, including after downgrade."""
-    result = dict(run_id=run_id, task=task, workspace=workspace, previous=None)
+    result = dict(run_id=run_id, task=task, workspace=workspace, previous=None,
+                  history="unavailable", immediate=False)
+    if revision is not None:
+        result["requested_revision"] = revision
     tables = {
         r[0]
         for r in db.execute(
@@ -168,6 +171,8 @@ def previous(db, run_id, commission, task, workspace, decl, *, revision=None):
     ).fetchone()
     if not current or json.loads(current["config"]).get("revision", 1) != commission:
         return result
+    result["current_revision"] = current["revision"]
+    result["history"] = "not_archived" if revision is not None else "no_long_draft"
     if revision is not None:
         if type(revision) is not int or not 0 < revision < current["revision"]:
             raise RunError("请指定早于现稿的正整数稿号")
@@ -183,7 +188,7 @@ def previous(db, run_id, commission, task, workspace, decl, *, revision=None):
                 )
                 result.update(
                     previous=_archived(row, identity), source_hash=row[1],
-                    current_revision=current["revision"], immediate=revision + 1 == current["revision"],
+                    history="bundle", immediate=revision + 1 == current["revision"],
                 )
                 return result
     # Never substitute a body-only source for an explicit bundle request.
@@ -194,7 +199,7 @@ def previous(db, run_id, commission, task, workspace, decl, *, revision=None):
             (run_id, task, workspace, decl, commission, current["revision"]),
         ).fetchone()
         if row:
-            result.update(current_revision=current["revision"], previous=dict(row))
+            result.update(history="body_only", previous=dict(row))
     if "draft_previous_bundle" in tables:
         row = db.execute(
             "SELECT source,source_hash FROM draft_previous_bundle WHERE task=?", (task,)
@@ -213,7 +218,7 @@ def previous(db, run_id, commission, task, workspace, decl, *, revision=None):
             ) == (run_id, commission, task, workspace, decl) and (result["previous"] or {}).get(
                 "revision", 0
             ) < source["revision"] < current["revision"]:
-                result.update(current_revision=current["revision"], previous=source, source_hash=key)
+                result.update(history="bundle", previous=source, source_hash=key)
     if result["previous"]:
         result["immediate"] = result["previous"]["revision"] + 1 == result["current_revision"]
     return result

@@ -350,13 +350,22 @@ def _live(folder, config, meta, view, checked, originals):
         return set(), {}, prior
     project = folder / "project"
     if (folder / "revision.pending").exists():
-        view["reference_scope"] = "refresh"
+        view.update(reference_scope="refresh", reference_reason="revision")
         return set(), {}, prior
     if not _safe_name(meta["plan"]) or meta["plan"] != config["plan"]:
-        view["reference_scope"] = "limited"
+        view.update(reference_scope="limited", reference_reason="plan")
         return set(), {}, prior
     base = project / Path(meta["plan"]).parent
     roots = {w: base / w for w in meta["workspaces"] if _safe_name(w) and (base / w).resolve() == base / w}
+    required = {ref.partition("#")[0] for ref in bound}
+    # Prior labels can refer to retired workspaces and are not current bindings.
+    required.update({ref.partition("#")[0] for ref in prior} & roots.keys())
+    if not required <= roots.keys() or len(roots) != len(meta["workspaces"]):
+        view.update(
+            reference_scope="limited",
+            reference_reason="workspace",
+            reference_missing=max(len(required - roots.keys()), len(meta["workspaces"]) - len(roots)),
+        )
     # A verifier can begin writing while we scan a large ledger. Retry once
     # at its committed boundary, never substitute a previous monitor response.
     pending = project / ".proof-pending.json"
@@ -373,11 +382,25 @@ def _live(folder, config, meta, view, checked, originals):
         if bool(before) != bool(start[1]) or pending.exists() != bool(before):
             continue
         try:
-            rows, scoped, manifests = _receipts(roots, view["id"], {} if before else checked, before)
+            rows, scoped, manifests, gaps = _receipts(
+                roots, view["id"], {} if before or attempt else checked, before, required
+            )
         except (RunError, OSError, ValueError):
-            if attempt or start == boundary():
+            if attempt:
                 raise
+            view["reference_retry"] = "read"
             continue
+        if gaps:
+            reason = next(iter(gaps.values()))
+            if not attempt:
+                view["reference_retry"] = reason
+                continue
+            if reason == "ledger_changed":
+                view.update(reference_scope="refresh", reference_reason=reason)
+                return set(), {}, prior
+            # Preserve independently checked workspaces, never claim that
+            # the absent part has been deleted or fully checked.
+            view.update(reference_scope="limited", reference_reason=reason, reference_missing=len(gaps))
         labels = prior.copy()
         if rows and config.get("preset_digest") and meta.get("imports"):
             _preset_calls(config, meta, roots, manifests, labels, rows)
@@ -398,7 +421,7 @@ def _live(folder, config, meta, view, checked, originals):
             if before and live:
                 view["evidence_scope"] = "committed_before_verify"
             return live, valid, labels
-    view["reference_scope"] = "refresh"
+    view.update(reference_scope="refresh", reference_reason="transaction")
     return set(), {}, prior
 
 
@@ -447,7 +470,7 @@ def add_reuse(folder, config, meta, view, checked, originals):
     """Return current goals and project verified reuse from the same read."""
     # A snapshot describes only calls visible at this read boundary, never a replay frame.
     if view["integrity"]:
-        view["reference_scope"] = "limited"
+        view.update(reference_scope="limited", reference_reason="integrity")
         return set()
     try:
         live, valid, prior = _live(folder, config, meta, view, checked, originals)
@@ -455,10 +478,12 @@ def add_reuse(folder, config, meta, view, checked, originals):
             overlay = _reuse(folder, config, meta, view, valid, prior)
             if overlay:
                 view["proof_dependencies"] = overlay
+                if view.get("reference_scope") == "limited":
+                    view["reference_partial"] = True
         view.setdefault("reference_scope", "snapshot")
         return live
     except (OSError, KeyError, TypeError, ValueError, AttributeError, RunError, RecursionError):
-        view["reference_scope"] = "limited"
+        view.update(reference_scope="limited", reference_reason="read")
         return set()
 
 

@@ -46,6 +46,7 @@ class Writer:
 class IntentTests(unittest.TestCase):
     def setUp(self):
         self.w = Writer()
+        self.w._lean_timing = {}
         self.w.db = Memory()
         self.c = self.w.db.c
         self.addCleanup(self.c.close)
@@ -91,6 +92,12 @@ class IntentTests(unittest.TestCase):
 
     def previous(self):
         return draft_history.previous(self.c, "R", self.w._revision, "T", "W", "ID")["previous"]
+
+    def test_observed_revision_on_a_rejected_replace_is_the_intact_head(self):
+        self.edit("one")
+        self.assertEqual(self.w._lean_timing["input_revision"], 0)
+        self.challenge("two")
+        self.assertEqual(self.w._lean_timing["input_revision"], self.head()["revision"])
 
     def test_short_single_replacement_requires_exact_consent(self):
         self.t.pop("modules")
@@ -396,6 +403,37 @@ class IntentTests(unittest.TestCase):
                             self.assertIn("confirm:string", flash.instructions(shape))
                             self.assertIn(x.review["confirm"], text)
                             self.assertFalse(_matches(dict(confirm, proof="z"), shape["properties"]["proof"]))
+
+    def test_exact_miss_never_returns_an_earlier_body(self):
+        self.edit(self.long, parts=self.parts)
+        self.edit("short", **self.challenge("short").review)
+        self.edit("next", **self.challenge("next").review)
+        self.c.execute("DELETE FROM draft_bundle_archive WHERE revision=2")
+        before = self.snapshot()
+        args = self.c, "R", 1, "T", "W", "ID"
+        old = draft_history.previous(*args)
+        self.assertEqual((old["history"], old["previous"]["revision"], old["immediate"]), ("bundle", 1, False))
+        missing = draft_history.previous(*args, revision=2)
+        self.assertEqual((missing["requested_revision"], missing["current_revision"]), (2, 3))
+        self.assertEqual((missing["history"], missing["previous"], missing["immediate"]),
+                         ("not_archived", None, False))
+        self.assertNotIn("source_hash", missing)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_unreadable_history_blocks_replacement_even_with_valid_checksum(self):
+        self.edit(self.long, parts=self.parts)
+        self.edit(self.long[::-1], **self.challenge(self.long[::-1]).review)
+        self.c.execute("DROP TABLE draft_bundle_archive")
+        raw = json.loads(self.c.execute("SELECT source FROM draft_previous_bundle").fetchone()[0])
+        raw.pop("parts")
+        partial = json.dumps(raw)
+        self.c.execute("UPDATE draft_previous_bundle SET source=?,source_hash=?",
+                       (partial, draft_history.digest(partial)))
+        review = self.challenge("short").review
+        before = self.snapshot()
+        with self.assertRaises(RunError):
+            self.edit("short", **review)
+        self.assertEqual(self.snapshot(), before)
 
 
 if __name__ == "__main__":

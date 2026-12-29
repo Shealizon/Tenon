@@ -179,7 +179,7 @@ class IdleRetryTests(TestCase):
             reason="split",
         )
 
-    def test_trivial_auxiliary_failure_neither_seeds_retry_nor_adds_time(self):
+    def test_trivial_auxiliary_adds_no_time_but_new_proposal_failure_can_be_corrected(self):
         self.leaf("True")
         self.db.state("running")
         self.sup.config["attempts"] = 1
@@ -189,8 +189,16 @@ class IdleRetryTests(TestCase):
         rejected = next(e for e in self.db.events() if e["kind"] == "rejected")
         self.assertEqual(rejected["data"]["progress_exclusion"], "constant_truth")
         self.assertEqual(assess(self.db)["attempts"], 0)
-        self.refused()
+        self.review()
         self.assertFalse(self.offer())
+        self.invalid()
+        self.park()
+        self.assertEqual(self.offer()[2]["category"], "proposal")
+        self.assertTrue(self.sup._continue_idle())
+        self.invalid()
+        self.park()
+        self.assertFalse(self.offer())
+        self.assertEqual(assess(self.db)["attempts"], 0)
 
     def test_only_authorized_scoped_source_is_in_the_first_wire_turn_after_restart(self):
         self.leaf("(0 : Nat) = 0")

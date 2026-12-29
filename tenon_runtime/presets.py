@@ -405,21 +405,33 @@ def _lake(folder, *args, data=None, progress=None, cancel=None, deadline=None):
 
 def _dependencies(stage, report, cancel):
     # One retry, within the original update deadline and the same exclusive lock.
+    from .mathlib_resume import reuse
+
     deadline = time.monotonic() + 1800
+
+    def check():
+        _checkpoint(cancel, deadline)
+
     main = stage / "main"
     for attempt in range(2):
         _checkpoint(cancel, deadline)
         basic_workspace(stage, DEFAULT_TOOLCHAIN)
         mathlib_config(main, MATHLIB_REVISION)
+        expected, used = reuse(main, DEFAULT_TOOLCHAIN, MATHLIB_REVISION, check)
         try:
             _lake(main, "update", cancel=cancel, deadline=deadline)
-            _checkpoint(cancel, deadline)
-            return main
+            check()
+            return main, expected, used
         except MathlibInstallError as exc:
-            if attempt or not exc.transient:
+            if not exc.transient:
                 raise
-            _checkpoint(cancel, deadline)
-            main.rename(stage / "discard")
+            check()
+            reuse(main, DEFAULT_TOOLCHAIN, MATHLIB_REVISION, check, save=True, known=expected)
+            if attempt:
+                raise
+            with tempfile.TemporaryDirectory(dir=stage.parent) as discard:
+                main.rename(Path(discard) / "main")
+            check()
             report(dict(stage="deps", retry=True))
             delay = min(1.0, max(0, deadline - time.monotonic()))
             if cancel is None:
@@ -483,7 +495,7 @@ def _install_mathlib(home, progress=None, cancel=None):
             raise RunError("已安装的系统预设不完整，请改用本机目录或检查缓存")
         with staging(parent) as stage:
             report(dict(stage="deps"))
-            main = _dependencies(stage, report, cancel)
+            main, expected, used = _dependencies(stage, report, cancel)
             lock = (main / "lake-manifest.json").read_bytes()
             deps = json.loads(lock)
             if (
@@ -492,6 +504,15 @@ def _install_mathlib(home, progress=None, cancel=None):
                 or git_packages(main)[1]["mathlib"]["rev"] != MATHLIB_REVISION
             ):
                 raise RunError("Mathlib 版本不匹配")
+            if expected:
+                actual = {p["name"]: (p["url"], p["rev"]) for p in deps["packages"]}
+                if (
+                    len(actual) != len(deps["packages"])
+                    or actual != expected
+                    or deps.get("packagesDir", ".lake/packages") != ".lake/packages"
+                    or deps.get("lakeDir", ".lake") != ".lake"
+                ):
+                    raise RunError("Mathlib 依赖与固定版本不符")
             report(dict(stage="build"))
             opts = {"cancel": cancel} if cancel is not None else {}
             _lake(main, "exe", "cache", "get", progress=report, **opts)
@@ -508,6 +529,11 @@ def _install_mathlib(home, progress=None, cancel=None):
             except RunError:
                 root.rename(main)
                 raise
+            for path in used:
+                try:
+                    inside(parent, path.relative_to(parent)).unlink()
+                except (OSError, ProofError):
+                    pass  # A cache cleanup failure cannot invalidate a published installation.
     finally:
         if acquired:
             _preparing.pop(home, None)

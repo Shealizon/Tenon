@@ -23,6 +23,7 @@ from .kernel_gate import (
     NAME,
     _body_keys,
     attest,
+    axiom_diagnostics,
     evidence as kernel_evidence,
     fingerprint,
     heartbeat_timeout,
@@ -508,7 +509,7 @@ def _reordered_tactic_warnings(text, prior):
         return candidate if _matches_caller_output(candidate, prior) else None
 
 
-def _replay_output(proc, evidence):
+def _replay_output(proc, evidence, *, trace=None):
     """Return matched evidence or a bounded reason. Never publish Lean output in progress."""
     if proc.returncode:
         return None, "heartbeat" if heartbeat_timeout(proc.stdout) else "lean"
@@ -522,6 +523,10 @@ def _replay_output(proc, evidence):
         if not _matches_caller_output(text, prior):
             restored = _reordered_tactic_warnings(text, prior)
             if restored is None:
+                if trace is not None:
+                    # The old summary may be clipped. Identify the first divergent
+                    # caller and both full fingerprints, never infer a line past it.
+                    trace.update(first_node=k, expected=prior.output, observed=caller_output(text))
                 return None, "changed"
             parts[k] = restored
     return parts, None
@@ -577,7 +582,6 @@ def verify_callers(store, args, external):
         command = _CALLER_COMMAND
         pending, attempts, results, pinned = [], [], {}, {}
         retried = set(extended)
-        stop_batches = Event()
         finished = False
         exhausted = Event()
 
@@ -593,24 +597,23 @@ def verify_callers(store, args, external):
             raise MemoryError("Lean downstream process killed or out of memory")
 
         def replay(source, evidence):
-            if stop_batches.is_set():
-                if evidence:
-                    progress.update(fallback=len(evidence.expected))
-                return None, None
             if progress.path and evidence:
                 keys = [item.key for item in evidence.expected.values()]
                 write(progress.batch_path(keys), keys)
             run = execute(command, source)
             if progress.path and evidence:
                 progress.batch_path(keys).unlink(missing_ok=True)
-            parts, reason = _replay_output(run[0], evidence)
+            trace = {}
+            parts, reason = _replay_output(run[0], evidence, trace=trace)
             if parts is None:
-                stop_batches.set()  # Queued batches fall straight back to isolation.
+                trace.update(reason=reason, nodes=list(evidence.expected) if evidence else [])
+                # Each replay owns independent evidence. A diagnostic mismatch
+                # invalidates this group only. Resource exhaustion still stops all.
                 if evidence:
                     progress.update(fallback=len(evidence.expected), fallback_reason=reason)
             else:
                 progress.update(done=len(evidence.expected))
-            return run, parts
+            return run, parts, trace
 
         def isolated(argv, node, key, retry):
             # Worker-side updates keep later results resumable even if the first
@@ -664,13 +667,11 @@ def verify_callers(store, args, external):
             # Appended retries run on the same bounded pool, never on the writer thread.
             for group, source, evidence, future in pending:
                 if len(group) > 1:
-                    run, parts = future.result()
+                    run, parts, trace = future.result()
                     if parts is None:
-                        if run is not None:
-                            attempts.append((run, "downstream_batch", None, source))
+                        attempts.append((run, "downstream_batch", None, source, trace))
                         for node in group:
-                            # A skipped batch still gives fresh isolated evidence.
-                            isolate(node, key=evidence.expected[node].key if run is None else None)
+                            isolate(node)
                         continue
                     batch = store.blob(source.encode())
                     proc, duration = run
@@ -684,7 +685,7 @@ def verify_callers(store, args, external):
                 proc, duration = future.result()
                 if proc.returncode == 1 and node not in retried and heartbeat_timeout(proc.stdout):
                     retried.add(node)
-                    attempts.append(((proc, duration), "downstream_retry", node, source))
+                    attempts.append(((proc, duration), "downstream_retry", node, source, None))
                     isolate(node, [*command[:-1], HEARTBEAT_FLAG, "--stdin"])
                     continue
                 if key and (proc.returncode or _caller_warnings(proc.stdout) is None):
@@ -724,13 +725,15 @@ def verify_callers(store, args, external):
         )
         last = store.records("operations", -1)[0]
         collect()  # The kernel may have failed before finish_checks.
-        for run, kind, node, source in attempts:
+        for run, kind, node, source, trace in attempts:
             intent = (
                 "Retry caller checks in isolation"
                 if node is None
                 else "Retry isolated caller after Lean heartbeat limit"
             )
-            store.record_run(run, intent=intent, node_id=node, action_kind=kind, source=source)
+            store.record_run(
+                run, intent=intent, node_id=node, action_kind=kind, source=source, caller_fallback=trace
+            )
         failed = []
         snapshots = store.snapshot() if len(results) > 1 else None
         for node in checks:
@@ -938,8 +941,8 @@ def main(argv=None):
             if args.brief:
                 print(last["diff_summary"])
                 axioms = {ax for r in rows for ax in r["axioms"]}
-                if axioms:
-                    print("受检公理", ", ".join(sorted(axioms)))
+                for label, names in axiom_diagnostics(axioms):
+                    print(label, ", ".join(names))
             for r in rows:
                 if not args.brief or (not r["passed"] and r["has_sorry"] is not None):
                     print(r["node_id"], status[r["node_id"]], r["output"])

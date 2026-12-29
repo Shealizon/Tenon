@@ -176,6 +176,8 @@ class InboxBusyTests(unittest.TestCase):
 
         runner._cycle.side_effect = cycle
         start = time.monotonic()
+        # Exercise actual state persistence even with a mocked worker loop.
+        runner._finish_state = Supervisor._finish_state.__get__(runner)
         Supervisor.run(runner)
         self.assertLess(time.monotonic() - start, 5)
         runner._cycle.assert_called_once()

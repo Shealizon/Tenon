@@ -180,6 +180,7 @@ def publication(jobs, held, plan, targets, ready, limit):
         if job["state"] == "delivered":
             if (
                 tasks[key].get("premises")
+                or any(plan.states[k] != "done" for k in plan.premises(key))
                 or not result.get("base")
                 or any(result.get(k) for k in ("premises", "condition_key", "core"))
             ):

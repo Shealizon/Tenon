@@ -11,7 +11,11 @@ from tenon.models import Node, VerificationRecord, Workspace
 from tenon.store import Store
 from tenon_runtime import graph_evidence, monitor_library, workspace
 from tenon_runtime.state import RunError
-import test_graph_evidence as fixtures
+
+if __package__:
+    from . import test_graph_evidence as fixtures
+else:
+    import test_graph_evidence as fixtures
 
 
 class BindingReadTests(unittest.TestCase):

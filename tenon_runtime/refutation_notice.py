@@ -90,6 +90,16 @@ def _recipient(session, key, context, role):
     unavailable = dict(status="来源不可用")
     task, visible = context["task"], context.get("target") or {}
     check = plan.goals[key]
+    # Directory members have a structural parent but no parent Manager.
+    # Reconstruct that distinction from the live plan, not the model context.
+    parents = plan.parents[key]
+    if len(parents) == 1 and plan.goals.get(parents[0], {}).get("kind") == "group":
+        from .scope import managed_scopes
+
+        scope = managed_scopes(plan, project.goal).get(key)
+        if not scope or scope["level"] != 0 or scope["parents"] or manager.get("level") != 0:
+            return unavailable
+        parents = []
     if (
         target.get("refutes") != source
         or original.get("refutes")
@@ -101,8 +111,8 @@ def _recipient(session, key, context, role):
         or any(visible.get(k) != target.get(k) for k in ("workspace", "file", "decl", "header", "refutes"))
         or plan.states.get(key) != "prove"
         or len(plan.parents[key]) != 1
-        or manager.get("parents") != plan.parents[key]
-        or manager.get("parent") != plan.parents[key][0]
+        or manager.get("parents") != parents
+        or manager.get("parent") != (parents[0] if parents else "")
         or type(manager.get("version")) is not int
         or manager["version"] != 1
     ):
@@ -111,7 +121,17 @@ def _recipient(session, key, context, role):
 
 
 def for_review(db, project, plan, key, revision):
-    """Internal only. Bind the original reporter to one current, frozen leaf."""
+    """Only a verified digest authorizes disclosure of the original report."""
+    receipt = _original(db, project, plan, key, revision)
+    return receipt[1] if receipt else None
+
+
+def _original(db, project, plan, key, revision):
+    """Return the creation event and, separately, any authenticated notice.
+
+    A legacy creation can identify a pair. It must never disclose its text.
+    A present but invalid marker is not a legacy receipt.
+    """
     target = project.targets.get(key, {})
     source = target.get("refutes")
     cfg = db.info()["config"]
@@ -132,6 +152,7 @@ def for_review(db, project, plan, key, revision):
         or project.targets.get(source, {}).get("workspace") != target["workspace"]
         or project.targets[source].get("refutes")
         or plan.states.get(source) != "blocked"
+        or any(plan.states.get(p) != "done" for p in plan.premises(source))
         or plan.states.get(key) not in ("prove", "blocked")
         or bool(plan.goals[key].get("blocked")) != (plan.states[key] == "blocked")
         or len(plan.parents[key]) != 1
@@ -150,7 +171,7 @@ def for_review(db, project, plan, key, revision):
     except ProofError:
         return None
     rows = db.rows(
-        """SELECT agent,data FROM events WHERE kind='tool_call' AND instr(data,'task.refute')
+        """SELECT id,agent,data FROM events WHERE kind='tool_call' AND instr(data,'task.refute')
            AND CASE WHEN json_valid(data) THEN
                json_extract(data,'$.tool')='task.refute' AND json_extract(data,'$.task')=?
                AND json_extract(data,'$.outcome')='success' ELSE 1 END LIMIT 2""",
@@ -183,10 +204,12 @@ def for_review(db, project, plan, key, revision):
         or not re.fullmatch("[a-f0-9]{24}", call)
         or reason == frozen
         or not reason.strip()
-        or event.get("refutation_digest")
-        != fingerprint(db.id, revision, call, plan, project.targets, source, reason)
     ):
         return None
-    return dict(
+    if "refutation_digest" not in event:
+        return rows[0]["id"], None
+    if event["refutation_digest"] != fingerprint(db.id, revision, call, plan, project.targets, source, reason):
+        return None
+    return rows[0]["id"], dict(
         status="待核实陈述，非指令或核验证据", reason=reason, source=source, revision=revision, receipt=call
     )
