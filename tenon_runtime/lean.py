@@ -571,6 +571,10 @@ class LeanTools:
                         server.start(root, env=_env(), stderr=subprocess.DEVNULL)
                         server.timeout = self._remaining(start)
                         raw = server.check(text, build_mode="once")
+                    except BaseException:
+                        # Keep the build permit until all writers have exited.
+                        server.close(force=True)
+                        raise
                     finally:
                         _IMPORT_BUILD.release()
                 result = None

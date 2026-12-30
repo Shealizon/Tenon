@@ -626,6 +626,32 @@ def attach_packages(workspace, cache, workspaces, *, mounted=False):
             mount_directory(package, dest)
 
 
+def _same_seed_lock(a, b):
+    """Preserve every JSON token and its order. Ignore only whitespace outside strings."""
+    if a == b:
+        return True
+
+    def unique(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError("ambiguous dependency manifest")
+        return dict(pairs)
+
+    def compact(raw):
+        # Fail closed for malformed JSON and duplicate keys. Preserve escapes,
+        # numbers, paths and array order exactly, including spaces in string values.
+        json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid)
+        return re.sub(rb'"(?:[^"\\]|\\.)*"|[ \t\r\n]+',
+                      lambda m: m[0] if m[0].startswith(b'"') else b'', raw)
+
+    def invalid(_):
+        raise ValueError("invalid JSON constant")
+
+    try:
+        return compact(a) == compact(b)
+    except (ValueError, RecursionError):
+        return False
+
+
 def git_packages(workspace):
     lock = workspace / "lake-manifest.json"
     manifest = read(lock) if lock.is_file() else {}
@@ -3124,8 +3150,10 @@ class ProofProject:
                 try:
                     chain = (folder / "lean-toolchain").read_text(encoding="utf-8").strip()
                     seed = mathlib_environment(home, chain, revision=revision)
-                    files = ("lakefile.toml", "lake-manifest.json", "lean-toolchain")
-                    if all((seed / f).read_bytes() == (folder / f).read_bytes() for f in files):
+                    files = ("lakefile.toml", "lean-toolchain")
+                    if (all((seed / f).read_bytes() == (folder / f).read_bytes() for f in files)
+                            and _same_seed_lock((seed / lock.name).read_bytes(), before)
+                            and lock.read_bytes() == before):
                         copy_pinned_packages(seed, folder)
                 except (OSError, ValueError, RunError):
                     pass  # Missing or unusable cache. Lake still has the original lock.
@@ -3136,7 +3164,8 @@ class ProofProject:
                     if not lock.exists() or lock.read_bytes() != before:
                         write(lock, before.decode("utf-8"))
                         raise ProofError("Lake 修改了锁定清单，已恢复原文件")
-                _package_inputs(folder, checked)
+                # _package_inputs is a generator. Validate every checkout now.
+                list(_package_inputs(folder, checked))
             except (ProofError, OSError) as exc:
                 raise DependencyError(f"未能恢复 {name} 的锁定依赖，候选已保留。{exc}") from exc
 

@@ -43,6 +43,7 @@ class Server:
         self.inbox = Queue()
         self.version = 0
         self.proc = None
+        self._guarded = False
         self._query_id = -1
         self.worker = False
 
@@ -87,6 +88,10 @@ class Server:
         # workspace server also loads every reference index in the search path.
         command = (["lake", "env", "lean", "--worker", "-Dserver.reportDelayMs=0", self.uri]
                    if self.worker else COMMAND)
+        if sys.platform == "linux":
+            helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_lean_guard.py")
+            command = [sys.executable, "-I", "-B", "-S", helper, str(os.getpid()), *command]
+            self._guarded = True
         self.proc = subprocess.Popen(
             command,
             cwd=root,
@@ -152,7 +157,11 @@ class Server:
                     return
             # Kill the forwarding Lake process and its Lean file workers together.
             with suppress(ProcessLookupError):
-                kill_tree(self.proc)
+                if self._guarded:
+                    # Let the private subreaper drain cross-session workers.
+                    self.proc.terminate()
+                else:
+                    kill_tree(self.proc)
             self.proc.wait()
         finally:
             with suppress(OSError):
