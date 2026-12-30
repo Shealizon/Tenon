@@ -17,6 +17,7 @@ QUOTA_TTL = 30
 QUOTA_RETRY_DELAYS = (1, 2)
 # Only these local labels can reach the journal, never raw RPC messages.
 _QUOTA_ERRORS = {
+    "resources": "系统文件或内存资源不足",
     "timeout": "查询超时",
     "transport": "Codex 连接中断",
     "api_connection": "网络连接失败",

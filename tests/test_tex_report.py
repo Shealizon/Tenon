@@ -25,13 +25,13 @@ class ReportOutline(unittest.TestCase):
             dict(goal="next", display_id="T03", statement="B", status="pending"),
         ]
         expected = [
-            ("0", "交付说明", "delivery"),
+            ("0", "问题与结论", "overview"),
             ("0", "允许的假设", "assumptions"),
-            ("0", "目标", "goals"),
-            ("1", "目标 T01", "goal1"),
-            ("1", "目标 T03", "goal2"),
-            ("0", "证明结构", "proof"),
-            ("0", "形式化声明", "declarations"),
+            ("0", "主定理与证明", "main1"),
+            ("1", "定理 1", "goal2"),
+            ("0", "尚待解决的问题", "open2"),
+            ("1", "待核命题 1", "goal3"),
+            ("0", "附录　形式化声明", "declarations"),
             ("0", "关联资料索引", "references"),
             ("0", "核验与复现", "verification"),
             ("0", "附录　运行统计", "statistics"),
@@ -48,14 +48,23 @@ class ReportOutline(unittest.TestCase):
             )
             self.assertEqual(self.marks(tex), expected)
             self.assertIn(r"\hyperlink{node1}{\field{L07}}", tex)
-            self.assertLess(tex.index(r"\begin{minipage}"), tex.index(r"\pdfbookmark[0]{附录"))
+            self.assertLess(tex.index(r"\begin{minipage}"), tex.index(r"\pdfbookmark[0]{附录　运行统计"))
 
     def test_sparse_progress_and_untrusted_titles(self):
-        self.assertEqual([title for _, title, _ in self.marks(self.report([]))], ["目标", "核验与复现"])
+        self.assertEqual([title for _, title, _ in self.marks(self.report([]))], ["问题与结论", "核验与复现"])
         forged = r"T01}\pdfbookmark[0]{elsewhere}{fake}"
         item = dict(goal="goal", display_id=forged, statement="A", status="blocked")
         tex = self.report([item], note_labels={"goal": forged}, title=forged)
-        self.assertEqual(self.marks(tex), [("0", "目标 1", "goal1"), ("0", "核验与复现", "verification")])
+        self.assertEqual(
+            self.marks(tex),
+            [
+                ("0", "问题与结论", "overview"),
+                ("0", "尚待解决的问题", "open1"),
+                ("1", "待核命题 1", "goal1"),
+                ("0", "附录　形式化声明", "declarations"),
+                ("0", "核验与复现", "verification"),
+            ],
+        )
         self.assertNotIn(r"\pdfbookmark[0]{elsewhere}", tex)
 
     def test_long_declarations_and_han_labels_preserve_every_item(self):

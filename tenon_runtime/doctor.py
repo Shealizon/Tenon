@@ -100,7 +100,7 @@ def _unreviewed(db, reviewed):
             priority="P1",
             goal=goal,
             fingerprint="interface:" + base,
-            title=title + " · " + goal[:160],
+            title=f"{title}（{goal[:160]}）",
             detail=detail,
             evidence=f"项目 {db.id}，目标 {goal}，任务 #{row['id']}，接口 {base[:12]}。",
             suggestion="核对 Lake 库名、导入路径及声明环境，修正后用原候选重新核验。",
@@ -315,7 +315,7 @@ def _stalls(db, goal_filter=None):
                 priority="P2",
                 goal=goal,
                 fingerprint=("invalid-advice:" if invalid_advice else "stop:") + signature,
-                title=("诊断回复格式异常 · " if invalid_advice else "模型回复格式异常 · ") + goal[:160],
+                title=("诊断回复格式异常" if invalid_advice else "模型回复格式异常") + f"（{goal[:160]}）",
                 detail=detail,
                 evidence=f"项目 {db.id}，目标 {goal}，Doctor 停止事件 #{event}。",
                 suggestion=("核对本次诊断请求允许的决定和说明字段。不能用无效回复推断依赖或核验结果。"
@@ -326,7 +326,7 @@ def _stalls(db, goal_filter=None):
             title, facts, advice = report
             yield dict(
                 category="workflow", priority="P2", goal=goal, fingerprint="stop:" + signature,
-                title=title + " · " + goal[:160],
+                title=f"{title}（{goal[:160]}）",
                 detail=facts + ("\n诊断意见（供复核）\n" + detail if detail else ""),
                 evidence=f"项目 {db.id}，目标 {goal}，停止事件 #{event}，接口 {signature[:12]}。",
                 suggestion=advice,
@@ -337,7 +337,7 @@ def _stalls(db, goal_filter=None):
             priority="P2",
             goal=goal,
             fingerprint="stop:" + signature,
-            title=("下游调用超时 · " if timeout else "Doctor 无可用恢复方案 · ") + goal[:160],
+            title=("下游调用超时" if timeout else "Doctor 无可用恢复方案") + f"（{goal[:160]}）",
             detail=detail,
             evidence=f"项目 {db.id}，目标 {goal}，Doctor 停止事件 #{event}，接口 {signature[:12]}。",
             suggestion=(

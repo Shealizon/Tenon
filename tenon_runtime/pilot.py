@@ -11,14 +11,23 @@ import threading
 import time
 import uuid
 
+from tenon.host_resources import resource_error
 from tenon.portable import alive, owned, private_dir, unlinked
-from . import budget, connections, model_language, role_models, pilot_drafts as drafts, pilot_images
+from . import (
+    budget,
+    connections,
+    model_language,
+    role_models,
+    pilot_drafts as drafts,
+    pilot_images,
+    pilot_papers,
+)
 from .background import lease, preview, publish, spawn
 from .codex import Codex, CodexCancelled, CodexError, CodexTimeout, CredentialError, DEFAULT_MODEL
 from .commission import validate_documents
 from .monitor_data import _local_owner, _read, _visible
 from .scope import readable_math, validate_math_text
-from .slots import SlotsChanged, model_slot
+from .slots import SlotsChanged, model_slot, project_scope
 from .state import FINISHED, LIVE, RunError, check_database, encode, now, record
 
 _SCHEMA = """
@@ -214,6 +223,10 @@ def _store(home):
                 if not any(r["name"] == "handoff" for r in db.execute("PRAGMA table_info(threads)")):
                     db.execute("ALTER TABLE threads ADD COLUMN handoff INTEGER NOT NULL DEFAULT 0")
                 db.execute("PRAGMA user_version=10")
+            if version < 11:
+                if not any(r["name"] == "failure" for r in db.execute("PRAGMA table_info(threads)")):
+                    db.execute("ALTER TABLE threads ADD COLUMN failure TEXT")
+                db.execute("PRAGMA user_version=11")
             yield db
 
 
@@ -299,6 +312,8 @@ def check_quota(home, run, *, executable="codex", slot_index=None, model=None, r
             if min(w["remaining"] for w in windows) <= threshold:
                 raise RunError(f"已触及订阅保留下限 {threshold}%")
             return
+        if error == "resources":
+            raise RunError(_CAPACITY)
         if error in budget._QUOTA_PERMANENT:
             raise RunError(budget._QUOTA_PERMANENT[error])
         if delay:
@@ -406,7 +421,7 @@ def _thread(db, run, key, *, create=False, blank=False, title="新对话"):
 
 def _branch(db, row, before, title, quotes=()):
     """Copy finished history, never a pending authorization or a model session."""
-    new = _thread(db, row["run"], "", create=True, title=row["title"][:74] + " · " + title)
+    new = _thread(db, row["run"], "", create=True, title=f"{row['title'][:74]}（{title}）")
     db.execute(
         "UPDATE threads SET session_model=?,session_effort=? WHERE id=?",
         (row["session_model"], row["session_effort"], new["id"]),
@@ -417,6 +432,7 @@ def _branch(db, row, before, title, quotes=()):
         CASE WHEN json_extract(card,'$.type') IN ('web','web_query','research','reply') THEN card
              WHEN json_extract(card,'$.papers') IS NOT NULL THEN
              json_object('type','research','papers',json_extract(card,'$.papers'),'sources',json_extract(card,'$.sources'),
+                         'paper_results',json_extract(card,'$.paper_results'),
                          'project_sources',json_extract(card,'$.project_sources'),
                          'claim_runs',json_extract(card,'$.claim_runs')) END
         FROM messages WHERE thread=? AND id<? ORDER BY id""",
@@ -515,7 +531,7 @@ def _legacy(home, db, run):
         thread = None
         for m in rows:
             if not thread:
-                thread = _thread(db, run, "", create=True, title="历史对话 · Owner")["id"]
+                thread = _thread(db, run, "", create=True, title="Owner 历史对话")["id"]
             files = m["files"] if "files" in m.keys() else None
             for role, text, contents in (("user", m["text"], files), ("owner", m["reply"], None)):
                 if text or contents:
@@ -886,7 +902,7 @@ def _complete(db, thread, task, *, result=None, error=""):
         if result and task.get("auto_title"):
             db.execute(
                 "UPDATE threads SET title=? WHERE id=? AND title=?",
-                ("预设 · " + result["name"][:70], thread, task["auto_title"]),
+                ("预设 " + result["name"][:70], thread, task["auto_title"]),
             )
         text = error or "Lean 核验通过"
         db.execute(
@@ -1052,7 +1068,7 @@ def _organize(home, db, run, thread, data, config):
         )
     label = {"basic": "整理基础命题", "direct": "直接保存", "all": "整理全项目"}[request["mode"]]
     if not thread:
-        title = "预设 · " + str(request.get("name") or label)[:66]
+        title = "预设 " + str(request.get("name") or label)[:66]
         thread = _thread(db, run, "", create=True, title=title)["id"]
         db.execute(
             "UPDATE threads SET session_model=? WHERE id=?",
@@ -1073,7 +1089,7 @@ def _organize(home, db, run, thread, data, config):
     pid = _start(home, thread, task["key"], revision=revision)
     text = "按建议调整预设" if revision else label
     if request.get("goals"):
-        text += " · " + str(len(request["goals"])) + " 项"
+        text += f"（{len(request['goals'])} 项）"
     db.execute(
         "INSERT INTO messages(thread,time,role,text,request_id) VALUES(?,?,?,?,?)",
         (thread, started, "user", text, nonce),
@@ -1311,6 +1327,8 @@ def dispatch(home, data, *, language=None):
     if not isinstance(run, str) or not isinstance(key, str):
         raise RunError("无效的对话位置")
     _, project, config = _project(home, run)
+    if command == "fetch_candidate":
+        return pilot_papers.fetch_candidate(home, run, key, data)
     if command == "read" and data.get("scope_only") is True:
         # Before moving an attachment or text, check the active profile without
         # loading a transcript. The send transaction still validates it again.
@@ -1323,6 +1341,7 @@ def dispatch(home, data, *, language=None):
         "update_draft",
         "undo_draft",
         "preview_file",
+        "commission_file",
         "download_file",
     ):
         return drafts.dispatch(home, key, run, command, data, config, language=language)
@@ -1469,7 +1488,7 @@ def dispatch(home, data, *, language=None):
             raise RunError("不支持此助手操作")
         if command == "read" and key and data.get("confirmation"):
             done = drafts.receipt(db, key, run, data["confirmation"])
-            if done:
+            if done and not done.get("background"):
                 return dict(confirmed=done["id"])
         if command not in ("new", "read", "send") and not key:
             raise RunError("请选择对话")
@@ -1720,7 +1739,7 @@ def dispatch(home, data, *, language=None):
             )
             db.execute(
                 """UPDATE threads SET title=?,updated=?,pending=?,pid=?,session_model=?,session_effort=?,
-                   review_version=?,error='' WHERE id=?""",
+                   review_version=?,error='',failure=NULL WHERE id=?""",
                 (title, now(), token, pid, model, effort, review, key),
             )
         return _view(
@@ -1739,6 +1758,25 @@ def _output_problem(exc):
     }.get(code, "模型回复不完整或包含未授权操作，已停止处理")
 
 
+_CAPACITY = "系统文件或内存资源不足，请稍后重试"
+_SERVICE = "模型服务异常，请稍后重试"
+
+
+def _failure_info(code, stage, when):
+    # This also covers preflight failures without manufacturing a usage row.
+    # Never record an exception message, model identity, path or prompt here.
+    if not isinstance(code, str) or code not in {
+        "resources", "authentication", "usage_limit", "model_unavailable", "invalid_request",
+        "invalid_output", "timeout", "api_connection", "server_busy", "api_error", "rate_limit",
+        "transport", "client_config", "client_unavailable", "unsupported_protocol", "credentials",
+        "isolation_failed", "context_limit", "images_unavailable",
+    }:
+        code = "unknown"
+    if stage not in ("queue", "handshake", "config", "response", "local"):
+        stage = "local"
+    return encode(dict(stage=stage, category=code, time=when))
+
+
 class _Request:
     """One cancellable Pilot question, not an autonomous proof worker."""
 
@@ -1749,6 +1787,7 @@ class _Request:
         self.model = self.effort = self.review = None
         self.downloads, self.papers, self.sources, self.project_sources = [], [], [], []
         self.searches = 0
+        self.paper_results = []
         self.previous = None
         self.local = data.get("environment") if isinstance(data.get("environment"), str) else ""
         self.preferences = dict(
@@ -1773,6 +1812,7 @@ class _Request:
         self.stream = uuid.uuid4().hex
         self._steps = []
         self._stage = "queued"
+        self._failure_stage = "local"
         self._since = time.monotonic()
         self.output = None
 
@@ -1805,14 +1845,24 @@ class _Request:
 
     def execute(self):
         error, reply, card, session = "", "", None, None
+        code = None
         try:
             reply, card, session = self._answer()
         except CodexCancelled:
             error = "回复已停止"
         except CredentialError as exc:
-            error = exc.message
+            code, error = "credentials", exc.message
         except CodexError as exc:
-            if connections.is_api(self.model):
+            code = "timeout" if isinstance(exc, CodexTimeout) else exc.category
+            if code == "client_config":
+                self._failure_stage = "config"
+            if code == "resources":
+                error = _CAPACITY
+            elif code == "api_error":
+                error = _SERVICE
+            elif code in ("rate_limit", "server_busy"):
+                error = "模型服务繁忙，请稍后重试"
+            elif connections.is_api(self.model):
                 error = {
                     "authentication": "API 身份验证失败，请检查连接密钥",
                     "usage_limit": "API 用量受限，请检查余额或稍后重试",
@@ -1822,13 +1872,13 @@ class _Request:
                     "transport": "模型输出中断，请重试",
                     "timeout": "模型响应超时，请重试",
                     "api_connection": "无法连接模型服务，请检查网络",
-                    "server_busy": "模型服务繁忙，请稍后重试",
                     "context_limit": "对话过长，请新建对话",
                     "invalid_request": "API 拒绝请求，请检查模型与连接设置",
                 }.get("timeout" if isinstance(exc, CodexTimeout) else exc.category, "API 暂时不可用，请重试")
             else:
                 error = {
                     "unsupported_protocol": "Codex CLI 不兼容，请在环境设置中更新",
+                    "client_config": "Codex 本机配置读取失败，请在环境设置中检查连接后重试",
                     "model_unavailable": "当前 Codex 模型不可用，请在设置中切换模型",
                     "invalid_request": "Codex 拒绝了请求，请检查模型和 CLI 版本",
                     "transport": "Codex 连接中断，请重试",
@@ -1839,10 +1889,15 @@ class _Request:
                     budget._QUOTA_PERMANENT.get(exc.category, "助手暂时不可用，请重试"),
                 )
         except RunError as exc:
+            if resource_error(exc.__cause__) or str(exc) == _CAPACITY:
+                code = "resources"
             error = str(exc)
-        except Exception:
+        except Exception as exc:
             # Raw model, shell and SQLite errors may contain local paths.
-            error = "未能读取助手回复，请重试"
+            if resource_error(exc):
+                error, code = _CAPACITY, "resources"
+            else:
+                error = "未能读取助手回复，请重试"
         with _store(self.home) as db:
             from .pilot_tools import READ_ONLY
 
@@ -1856,10 +1911,16 @@ class _Request:
                 )
             ):
                 reply, card = "助手处于只读模式，未执行操作。", None
+            finished = now()
+            failure = (
+                _failure_info(code, self._failure_stage, finished)
+                if error and error != "回复已停止"
+                else None
+            )
             row = db.execute(
-                """UPDATE threads SET pending=NULL,pid=NULL,model_thread=?,updated=?,error=?
+                """UPDATE threads SET pending=NULL,pid=NULL,model_thread=?,updated=?,error=?,failure=?
                                 WHERE id=? AND pending=?""",
-                (session, now(), error, self.key, self.token),
+                (session, finished, error, failure, self.key, self.token),
             )
             if row.rowcount and reply:
                 previous = self.previous if card and card.get("action") == "create" else None
@@ -1876,6 +1937,7 @@ class _Request:
 
     def _turn(self, client, model, thread, prompt, schema, limit, *, background=None):
         self._phase("queued", "queued")
+        self._failure_stage = "queue"
 
         def delta(text):
             self._phase("thinking", "writing", _visible(text, 20000, boundary=None, chat=True))
@@ -1891,6 +1953,7 @@ class _Request:
             # Both clients emit turn_started after preflight. A failed CLI
             # handshake or rejected session must not inflate request counts.
             if request is None and kind in ("turn_started", "token_usage"):
+                self._failure_stage = "response"
                 with _store(self.home) as db:
                     request = db.execute(
                         "INSERT INTO usage(thread,started,model,effort) VALUES(?,?,?,?)",
@@ -1923,9 +1986,11 @@ class _Request:
                         connections.connection_slot(self.home, model, cancelled=self.cancel.is_set)
                     )
                     role = "curator" if background else "pilot"
+                    scope = project_scope(self.run, _project(self.home, self.run)[2]) if self.run else None
                     index = lease.enter_context(
-                        model_slot(self.home, role, limit=limit, cancelled=self.cancel.is_set)
+                        model_slot(self.home, role, limit=limit, cancelled=self.cancel.is_set, scope=scope)
                     )
+                    self._failure_stage = "handshake"
                     check_quota(
                         self.home,
                         self.run,
@@ -2171,7 +2236,10 @@ class _Request:
                             if english
                             else "本次为最后一次回复，请直接给出结果。\n"
                         )
-                    prompt = conversation + instruction + encode(feedback)[:14000]
+                    display = (
+                        pilot_papers.context(feedback) if kind == "paper_search" else encode(feedback)[:14000]
+                    )
+                    prompt = conversation + instruction + display
                     continue
                 task_card = kind in ("create", "amend") or (kind == "suggest" and op.get("name") == "amend")
                 try:
@@ -2255,9 +2323,11 @@ class _Request:
                 return reply or "请选择", card, session
 
     def _resources(self, card=None):
-        if not self.sources and not self.papers and not self.project_sources:
+        if not self.sources and not self.papers and not self.project_sources and not self.paper_results:
             return card
         result = dict(card or {"type": "research"}, sources=self.sources, papers=self.papers)
+        if self.paper_results:
+            result["paper_results"] = self.paper_results
         if self.project_sources:
             result["project_sources"] = self.project_sources
         return result
@@ -2282,35 +2352,9 @@ class _Request:
                 value = pilot_web.download_url(value, self.sources, history)
             if len(self.papers) >= 2:
                 raise RunError("本轮已读取两篇论文，请先处理已有附件")
-            result = papers.fetch(self.home, value)
-            available = result.pop("files")
-            result["files"] = []
-            downloads = self.downloads.copy()
-            previews = []
-            from .references import receipt
-
-            validate_documents([dict(name=f["name"], content=f["content"]) for f in available])
-            for f in available:
-                file = dict(name=f["name"], content=f["content"], origin=receipt(self.home, f, result))
-                if file["name"] in tools.files and tools.files[file["name"]] != file["content"]:
-                    file["name"] = f["id"][:8] + "-" + file["name"]
-                file = next(
-                    (
-                        prev
-                        for prev in downloads
-                        if prev["name"] == file["name"] and prev["content"] == file["content"]
-                    ),
-                    file,
-                )
-                info = dict(drafts.reference(file), id=f["id"], format=f["format"], pages=f.get("pages"))
-                if file not in downloads:
-                    downloads.append(file)
-                result["files"].append(info)
-                previews.append(
-                    dict(name=file["name"], preview=file["content"][: 6000 if not previews else 1600])
-                )
-            # Publish the card and its attachments together, even for TeX + PDF.
-            validate_documents(downloads)
+            result, downloads, previews = pilot_papers.prepare(
+                self.home, papers.fetch(self.home, value), self.downloads, tools.files
+            )
             self.downloads = downloads
             tools.files.update((file["name"], file["content"]) for file in downloads)
             result["citation"] = register(result)
@@ -2326,6 +2370,7 @@ class _Request:
                 if local:
                     self._phase("thinking", "references")
                     # Project titles (including user edits) are never public search evidence.
+                    pilot_papers.remember(self.paper_results, dict(results=local), local=True)
                     return dict(
                         results=local,
                         location="project",
@@ -2352,6 +2397,8 @@ class _Request:
             )
         for item in result["results"]:
             item["citation"] = register(item)
+        if kind == "paper_search":
+            pilot_papers.remember(self.paper_results, result)
         if result.get("message"):
             # Evidence.answer numbers citations locally. Resolve all of them in
             # one pass, since a later search can reverse the earlier ordering.

@@ -13,7 +13,7 @@ import tempfile
 from threading import BoundedSemaphore
 from unicodedata import normalize
 
-from .report import cumulative_usage, delivery_status, fork_usage
+from .report import cumulative_usage, fork_usage
 from .state import RunError
 
 
@@ -198,69 +198,176 @@ def note_claims(value, run):
             yield m["goal"].strip()
 
 
-def render_note(value, run, ids, labels, *, markdown=False, math=True):
-    """Render public delivery prose only. Anchors come from the exported scope."""
-    aliases = {label.split()[0]: key for key, label in labels.items()}
-
-    def literal(text):
-        if markdown:
-            return re.sub(r"([\\\x60*_$\[\]<>!|#])", r"\\\1", text)
-        return _literal(text, math)
-
-    # Pair emphasis only after consuming whole formulas and code spans.
-    # An unmatched opener stays literal, without rescanning the rest of the line.
-    text = value.replace("\r\n", "\n").strip()
-    out, at, opening = [], 0, None
-    for m in _NOTE.finditer(text):
-        gap = text[at : m.start()]
-        if "\n" in gap or "\n" in m[0]:
-            opening = None
-        out.append(literal(gap))
-        at = m.end()
-        if m["escaped"]:
-            out.append(literal(m["escaped"]))
-        elif m["code"]:
-            out.append(m[0] if markdown else _identifier(m["code"]))
-        elif m["goal"]:
-            key = m["goal"].strip()
-            if key not in ids:
-                key = aliases.get(key)
-            if m["project"] not in (None, run) or key not in ids or key not in labels:
-                out.append("未收录的命题")
+def _spread(value):
+    """Break only at top-level binary operators, never inside a macro or group."""
+    if len(value) < 72 or any(
+        mark in value for mark in (r"\begin", r"\left", r"\right", r"\text", r"\over", r"\under")
+    ):
+        return value
+    pieces = []
+    depth = start = 0
+    for m in _MATH.finditer(value):
+        t = m[0]
+        if t in ("{", "(", "["):
+            depth += 1
+        elif t in ("}", ")", "]"):
+            depth -= 1
+        elif (
+            not depth
+            and m.start() - start >= 45
+            and t in ("+", "-", "=", "≤", "≥", r"\le", r"\ge", r"\leq", r"\geq")
+        ):
+            if value[m.start() - 1] in "_^":
                 continue
-            label = literal(" ".join(labels[key].split()))
-            dest = "node" + ids[key]
-            out.append(f"[{label}](#{dest})" if markdown else rf"\hyperlink{{{dest}}}{{{label}}}")
-        elif m["strong"]:
-            if opening is not None and not text[m.start() - 1].isspace():
-                out[opening] = "**" if markdown else r"\textbf{"
-                if len(out) == opening + 2 and gap == "proved":
-                    out[-1] = "已证明"
-                out.append("**" if markdown else "}")
-                opening = None
+            pieces.append(value[start : m.start()])
+            start = m.start()
+    if not pieces or depth:
+        return value
+    return r"\begin{aligned}&" + r"\\&\quad {}".join([*pieces, value[start:]]) + r"\end{aligned}"
+
+
+def _tex_inline(tokens, disabled, math=True, trace=True):
+    out = []
+    for token in tokens:
+        kind, x = token[:2]
+        if kind == "ref":
+            out.append(r"\hyperlink{" + token[2] + "}{" + _literal(x) + "}")
+        elif kind == "code":
+            out.append(_identifier(x))
+        elif kind in ("strong", "em", "strike"):
+            macro = {"strong": r"\textbf", "em": r"\emph", "strike": r"\sout"}[kind]
+            out.append(macro + "{" + _tex_inline(x, disabled, math, trace) + "}")
+        elif kind in ("math", "raw"):
+            n, serial = token[2:]
+            value = _formula(x) if math and serial not in disabled else None
+            if not value:
+                if n:
+                    out.append(rf"\hypertarget{{eq{n}}}{{({n})}}\quad ")
+                out.append(r"\field{公式待核对}" + _identifier(x))
+                continue
+            if trace:
+                out.append(rf"\typeout{{TNF:{serial}}}")
+            if n and trace:
+                out.append(r"\tenonequation{" + str(n) + "}{" + _spread(value) + "}")
+            elif n:
+                out.append(r"\[\displaystyle " + value + r"\]")
+            elif trace and len(value) > 72:
+                out.append(r"\tenoninline{" + value + "}")
             else:
-                opening = len(out) if at < len(text) and not text[at].isspace() else None
-                out.append(literal(m[0]))
-        elif m["paragraph"]:
-            out.append("\n\n" if markdown else "\\par\n")
-        elif m["bullet"]:
-            marker = m["bullet"] if m["bullet"][0].isdigit() else "-"
-            out.append(marker + " " if markdown else r"\par\hangindent=1.6em " + marker + r"\quad ")
-        elif math and (formula := _formula(m[m.lastindex])):
-            if markdown:
-                out.append(m[0])
-            elif m.lastindex in (1, 4):
-                out.append(r"\[\displaystyle " + formula + r"\]")
-            else:
-                out.append(r"\(" + formula + r"\)")
+                out.append(r"\(" + value + r"\)")
+            if trace:
+                out.append(r"\typeout{TNF:0}")
         else:
-            out.append(literal(m[0]))
-    return "".join(out) + literal(text[at:])
+            out.append(_literal(x, math))
+    return "".join(out)
+
+
+def _tex_blocks(blocks, disabled, math=True, trace=True):
+    lines = []
+
+    def inline(tokens):
+        return _tex_inline(tokens, disabled, math, trace)
+
+    for b in blocks:
+        k = b["type"]
+        content = inline(b.get("text", []))
+        if k == "claim":
+            title = b["title"]
+            extra = "　" + _literal(b["subtitle"]) if b.get("subtitle") else ""
+            state = r"\quad\field{" + _literal(b["state"]) + "}" if b.get("state") else ""
+            number = b["anchor"][4:]
+            lines.append(
+                r"\par\Needspace{4\baselineskip}\smallskip\noindent"
+                + r"\tenonmark{\pdfbookmark[1]{"
+                + title
+                + "}{goal"
+                + number
+                + "}}"
+                + r"{\large\bfseries \hypertarget{"
+                + b["anchor"]
+                + r"}{"
+                + title
+                + extra
+                + "}}"
+                + state
+                + r"\par\nobreak"
+            )
+        elif k == "caption":
+            lines.append(
+                r"\par\Needspace{2.8\baselineskip}{\small\bfseries\color{soft}"
+                + _literal(b["title"])
+                + r"}\par\nobreak"
+            )
+        elif k == "list":
+            indent = 1.65 * (b["depth"] + 1)
+            lines.append(
+                rf"\par\hangindent={indent:g}em\noindent\hspace*{{{indent - 1.65:g}em}}"
+                + r"\makebox[1.65em][l]{"
+                + (b["marker"] if b["marker"] != "-" else r"\textbullet")
+                + "}"
+                + content
+                + r"\par"
+            )
+        elif k == "heading":
+            lines.append(r"\par\Needspace{3\baselineskip}\textbf{" + content + r"}\par\nobreak")
+        elif k == "quote":
+            lines.append(r"{\leftskip=1.2em\color{soft}" + content + r"\par}")
+        elif k == "code":
+            lines.append(r"\begingroup\parskip=0pt\small\ttfamily")
+            for line in b["value"].splitlines():
+                space = min(10, len(line) - len(line.lstrip())) / 2
+                lines.append(rf"\hspace*{{{space}em}}" + _identifier(line.lstrip()) + r"\par")
+            lines.append(r"\endgroup")
+        elif k == "table":
+            size = len(b["rows"][0])
+            if size > 6:
+                for row in b["rows"][1:]:
+                    for name, cell in zip(b["rows"][0], row):
+                        lines.append(r"\textbf{" + inline(name) + r"}\quad " + inline(cell) + r"\par")
+                continue
+            col = r">{\raggedright\arraybackslash}p{\dimexpr\linewidth/" + str(size) + r"-2\tabcolsep\relax}"
+            lines.append(
+                r"\begingroup\small\setlength{\LTpre}{.4em}\setlength{\LTpost}{.4em}"
+                + r"\begin{longtable}{"
+                + col * size
+                + r"}\toprule"
+            )
+            for i, row in enumerate(b["rows"]):
+                lines.append(" & ".join(inline(cell) for cell in row) + r" \\")
+                if not i:
+                    lines.append(r"\midrule\endhead")
+            lines.append(r"\bottomrule\end{longtable}\endgroup")
+        else:
+            lines.append(content + r"\par")
+    return "\n".join(lines)
+
+
+def render_note(value, run, ids, labels, *, markdown=False, math=True):
+    from .report_markup import Reader, md_blocks
+
+    parser = Reader(run, ids, labels)
+    blocks = parser.blocks(value)
+    parser.finish()
+    return md_blocks(blocks) if markdown else _tex_blocks(blocks, set(), math, False)
 
 
 _HEADER = r"""\documentclass[UTF8,11pt,fontset=fandol]{ctexart}
 \usepackage[a4paper,top=26mm,bottom=26mm,left=25mm,right=25mm]{geometry}
 \usepackage{amsmath,unicode-math,xcolor,fancyhdr,needspace}
+\usepackage{array,booktabs,longtable,graphicx}
+\usepackage[normalem]{ulem}
+\newsavebox{\tenonscratch}
+\newcommand{\tenoninline}[1]{%
+  \sbox{\tenonscratch}{$#1$}%
+  \ifdim\wd\tenonscratch>.95\linewidth\resizebox{.95\linewidth}{!}{\usebox{\tenonscratch}}%
+  \else\usebox{\tenonscratch}\fi}
+\newcommand{\tenonequation}[2]{%
+  \par\smallskip\noindent\hypertarget{eq#1}{}%
+  \sbox{\tenonscratch}{$\displaystyle #2$}%
+  \makebox[.91\linewidth][c]{%
+    \ifdim\wd\tenonscratch>.88\linewidth\resizebox{.88\linewidth}{!}{\usebox{\tenonscratch}}%
+    \else\usebox{\tenonscratch}\fi}%
+  \makebox[.08\linewidth][r]{\small\color{soft}(#1)}\par\smallskip}
 \setmainfont{texgyrepagella-regular.otf}[BoldFont=texgyrepagella-bold.otf,ItalicFont=texgyrepagella-italic.otf]
 \setmonofont{lmmono10-regular.otf}
 \setmathfont{XITSMath-Regular.otf}
@@ -280,20 +387,13 @@ _HEADER = r"""\documentclass[UTF8,11pt,fontset=fandol]{ctexart}
 \setlength{\parindent}{0pt}
 \setlength{\parskip}{.35em}
 \linespread{1.22}\emergencystretch=3em
+\hypersetup{linkcolor=accent}
 \newcommand{\tenonmark}[1]{\leavevmode\raisebox{1em}[0pt][0pt]{#1}}
-\newcommand{\parttitle}[2]{\par\Needspace{5\baselineskip}\vspace{.85em}{\sffamily\bfseries\large\color{accent}\tenonmark{#2}#1}\par}
+\newcommand{\parttitle}[2]{\par\Needspace{8\baselineskip}\vspace{.85em}{\sffamily\bfseries\large\color{accent}\tenonmark{#2}#1}\par}
 \newcommand{\field}[1]{{\small\color{soft}#1}\hspace{.8em}}
 \begin{document}
 \color{ink}\raggedright
 """
-_STATE = dict(
-    proved="已证明",
-    refuted="已证伪",
-    conditional="条件通过",
-    blocked="受阻",
-    review="待复核",
-    pending="未完成",
-)
 _METRICS = [
     ("active_s", "运行时长（秒）"),
     ("elapsed_s", "总跨度（秒）"),
@@ -309,167 +409,104 @@ _METRICS = [
 ]
 
 
-def document(data, branches, *, stats=False, math=True):
-    # Emit anchors on the title line, after Needspace has decided the page.
-    # Only template literals and validated display IDs enter the PDF outline.
+def document(data, branches, *, stats=False, math=True, disabled=frozenset()):
+    from .paper_report import compose
+    from .report_markup import FIELDS
+
     def heading(title, slug):
         return rf"\parttitle{{{title}}}{{\pdfbookmark[0]{{{title}}}{{{slug}}}}}"
 
-    def text(value):
-        return _text(value, math)
-
-    _, status = delivery_status(data)
-    ids = {key: str(i) for i, key in enumerate(branches, 1)}
-    labels = {
-        row["goal"]: _literal(row.get("claim_label") or row["goal"]) for row in data.get("citations", [])
-    }
-    titles = data.get("note_labels", {})
-    labels.update({key: _literal(title) for key, title in titles.items()})
-    root_ids = {item["goal"] for item in data["items"]}
-    for item in data["items"]:
-        tag = item.get("display_id")
-        if isinstance(tag, str) and re.fullmatch(r"[TLCM][0-9]+", tag):
-            ids[item["goal"]] = tag
-
-    def prose(value):
-        return render_note(value, data["id"], ids, titles, math=math)
-
-    def route(entry):
-        via, steps = entry.get("via"), entry.get("steps") or []
-        if via or steps:
-            parts.append(r"\field{原证明路线}" + text(via or "") + r"\par")
-        for i, step in enumerate(steps, 1):
-            parts.append(r"{\small\color{soft}" + f"{i:02d}" + r"}\quad " + text(step) + r"\par")
-
-    def refs(k):
-        children = branches.get(k, {}).get("children", [])
-        targets = [
-            r"\hyperlink{node" + ids[c] + r"}{" + labels.get(c, ids[c]) + "}" for c in children if c in ids
-        ]
-        return r"\field{依赖节点}" + "、".join(targets) + r"\par" if targets else ""
-
-    title = data.get("title") or "数学证明报告"
+    paper = data.get("article") or compose(data, branches)
+    ids = {e["goal"]: e["anchor"] for e in paper["appendix"]}
     parts = [
         _HEADER,
-        r"{\LARGE\bfseries " + _literal(title) + r"}\par",
+        r"{\LARGE\bfseries " + _literal(paper["title"]) + r"}\par",
         r"{\color{accent}\sffamily "
-        + status
+        + _literal(paper["status"])
         + r"}\quad{\small\color{soft} "
         + (_literal("创建于 " + data["created_local"]) if data.get("created_local") else "")
         + r"}\par",
-        r"\field{项目编号}" + _identifier(data["id"]) + r"\par",
     ]
-    if not math:
-        parts.append(r"\field{公式排版}部分公式不兼容，本报告保留原始公式文本。\par")
-    if data.get("stop_reason"):
-        parts.append(r"\field{停止原因}" + _literal(data["stop_reason"]) + r"\par")
-    if data.get("proof_note"):
-        parts.extend([heading("交付说明", "delivery"), prose(data["proof_note"]) + r"\par"])
-    if data.get("assumptions"):
-        parts.extend([heading("允许的假设", "assumptions"), text(data["assumptions"]) + r"\par"])
-    if not data["items"]:
-        parts.append(heading("目标", "goals") + r"\field{当前进度}尚无目标记录。\par")
-    grouped = len(data["items"]) > 1
-    for i, entry in enumerate(data["items"], 1):
-        key = entry["goal"]
-        node = ids.get(key, str(i))
-        title = rf"\hypertarget{{node{node}}}{{目标 {labels.get(key, node)}}}　"
-        title += _STATE.get(entry["status"], "未完成")
-        mark = r"\pdfbookmark[0]{目标}{goals}" if grouped and i == 1 else ""
-        mark += rf"\pdfbookmark[{int(grouped)}]{{目标 {node}}}{{goal{i}}}"
-        parts.append(rf"\parttitle{{{title}}}{{{mark}}}")
-        parts.append(text(entry["statement"]) + r"\par")
-        if entry.get("draft_note"):
-            parts.append(r"\field{已有草稿}" + _literal(entry["draft_note"]) + r"\par")
-        if entry.get("source"):
-            parts.append(r"\field{出处}" + _literal(entry["source"]) + r"\par")
-        route(entry)
-        parts.append(refs(key))
-        if entry.get("reason"):
-            parts.append(r"\field{说明}" + text(entry["reason"]) + r"\par")
-    if data.get("counterexample_note") and not data["integrity"]:
-        parts.append(r"\field{反例说明（交付说明）}" + prose(data["counterexample_note"]) + r"\par")
-    if branches.keys() - root_ids:
-        parts.append(heading("证明结构", "proof"))
-    for k, g in branches.items():
-        if k in root_ids:
-            continue
-        badge = "定义" if g["kind"] == "definition" else _STATE[g["status"]]
+    for chapter in paper["sections"]:
+        parts.extend(
+            [heading(chapter["title"], chapter["slug"]), _tex_blocks(chapter["blocks"], disabled, math)]
+        )
+    if paper["appendix"]:
+        parts.append(r"\par\medskip")
+        parts.append(heading("附录　形式化声明", "declarations"))
+    links = {row["anchor"]: row["label"] for row in paper["appendix"]}
+    for row in paper["appendix"]:
+        token = row["anchor"]
+        title = row["label"]
+        label = row.get("alias") or row["goal"]
+        prefix = (
+            r"\hyperlink{" + token + r"}{" + title + "}"
+            if title
+            else r"\hypertarget{" + token + "}{相关命题}"
+        )
+        extra = r"\quad\field{否定声明}" if row.get("status") == "refuted" else ""
         parts.append(
-            r"\par\Needspace{3\baselineskip}\smallskip\hypertarget{node"
-            + ids[k]
-            + r"}{\textbf{\color{accent}"
-            + labels.get(k, ids[k])
-            + r"}}\quad\field{"
-            + badge
+            r"\par\Needspace{4\baselineskip}\smallskip\textbf{"
+            + prefix
+            + r"}\quad\field{目标 "
+            + _literal(label)
             + "}"
-            + _identifier(g.get("declaration") or "")
+            + extra
             + r"\par"
         )
-        if g["statement"]:
-            parts.append(text(g["statement"]) + r"\par")
-        route(g)
-        parts.append(refs(k))
-    evidence = [item for item in data["items"] if item.get("declaration")]
-    if evidence:
-        parts.append(heading("形式化声明", "declarations"))
-    for entry in evidence:
-        key = entry["goal"]
-        parts.append(
-            r"\par\Needspace{4\baselineskip}\field{目标 "
-            + labels.get(key, ids.get(key, ""))
-            + (" 的否定" if entry["status"] == "refuted" else "")
-            + "}"
-            + _identifier(entry["declaration"])
-            + r"\par"
-        )
-        signature = branches.get(key, {}).get("signature")
-        if signature:
-            parts.append(r"\begingroup\parskip=0pt\footnotesize\ttfamily")
-            for line in signature.splitlines():
-                indent = min(8, len(line) - len(line.lstrip())) / 2
-                parts.append(r"\hspace*{" + str(indent) + "em}" + _literal(line.lstrip()) + r"\par")
-            parts.append(r"\endgroup")
-        for k, label in [
-            ("file", "文件"),
-            ("calls", "实际调用"),
-            ("preset_calls", "实际调用的预设声明"),
-            ("dependencies", "依赖声明"),
-        ]:
-            values = entry.get(k)
-            if values:
-                if isinstance(values, list):
-                    # Bound both the XeTeX input line and the paragraph composer
-                    # for large transitive dependency lists. Keep every name in order.
-                    content = "、\\par\n".join(
-                        "、".join(_identifier(v) for v in values[i : i + 16])
-                        for i in range(0, len(values), 16)
+        uses = [
+            r"\hyperlink{" + ref + "}{" + links[ref] + "}" for ref in row.get("uses", ()) if links.get(ref)
+        ]
+        if uses:
+            parts.append(r"\field{正文依据}" + "、".join(uses) + r"\par")
+        for field, name in FIELDS:
+            values = row.get(field)
+            if not values:
+                continue
+            if field == "verification":
+                parts.append(r"\field{" + name + "}" + _literal(values) + r"\par")
+                continue
+            if field == "signature":
+                parts.append(r"\begingroup\parskip=0pt\footnotesize\ttfamily")
+                for line in values.splitlines():
+                    indent = min(8, len(line) - len(line.lstrip())) / 2
+                    # Preserve ordinary signatures verbatim and permit line breaks inside
+                    # identifiers only when a token would be too long to fit the column.
+                    content = "".join(
+                        _identifier(word) if i % 2 else _literal(word)
+                        for i, word in enumerate(re.split(r"(\S{35,})", line.lstrip()))
                     )
-                else:
-                    content = _identifier(values)
-                parts.append(r"\field{" + label + "}" + content + r"\par")
+                    parts.append(rf"\hspace*{{{indent}em}}" + content + r"\par")
+                parts.append(r"\endgroup")
+                continue
+            if not isinstance(values, list):
+                values = [values]
+            content = "、\\par\n".join(
+                "、".join(_identifier(v) for v in values[i : i + 16]) for i in range(0, len(values), 16)
+            )
+            parts.append(r"\field{" + name + "}" + content + r"\par")
     if data.get("citations"):
         parts.append(heading("关联资料索引", "references"))
         for row in data["citations"]:
-            node = ids[row["goal"]]
             location = str(row["start"])
             if row["end"] != row["start"]:
                 location += "–" + str(row["end"])
             parts.append(
-                r"\hyperlink{node"
-                + node
+                r"\hyperlink{"
+                + ids[row["goal"]]
                 + r"}{\field{"
-                + labels[row["goal"]]
+                + _literal(row.get("claim_label") or row["goal"])
                 + "}}"
                 + _literal(row["title"])
-                + " · "
+                + r"\par\nobreak{\small\color{soft}"
                 + _literal(row["source"])
-                + r" · \mbox{第 "
+                + r"\quad\mbox{第 "
                 + location
-                + r" 行}\par"
+                + r" 行}}\par"
             )
     parts.append(heading("核验与复现", "verification"))
-    parts.append(r"验收依据为 Lean 声明与实际依赖。数学概述仅供阅读，原文语义对应关系需另行确认。\par")
+    parts.append(r"\field{项目编号}" + _identifier(data["id"]) + r"\par")
+    parts.append(r"验收依据为 Lean 声明与实际依赖。规划记录只说明思路，原文语义对应关系需另行确认。\par")
     if data.get("toolchain"):
         parts.append(r"\field{工具链}" + _identifier(data["toolchain"]) + r"\par")
     if data["can_export"]:
@@ -478,10 +515,6 @@ def document(data, branches, *, stats=False, math=True):
             + _identifier(data["entry"])
             + r" 目录，使用指定工具链运行 \texttt{lake build}。\par"
         )
-    elif data.get("verdict") == "refuted":
-        parts.append(r"原命题已证伪，核验对象为上述否定声明。\par")
-    elif data.get("integrity") and data.get("export_error"):
-        parts.append(_literal(data["export_error"]) + r"\par")
     if stats:
         parts.extend(
             [
@@ -538,8 +571,14 @@ def _missing_character(content, line):
     if hit:
         node = re.findall(r"\\hypertarget\{node([A-Z]?\d+)\}", before)
         field = re.findall(r"\\(?:field|parttitle)\{([\u4e00-\u9fff]+)\}", before.rpartition("\n")[2])
-        where = " · ".join(v[-1] for v in (node, field) if v)
+        where = (f"命题 {node[-1]}" if node else "") + (
+            f"的{field[-1]}" if field and node else field[-1] if field else ""
+        )
     return f"PDF 字体缺少字符 U+{code:04X}" + (f"（{where}）" if where else "") + "，请导出 TeX 源码检查"
+
+
+class _BadFormula(Exception):
+    pass
 
 
 def _compile(content):
@@ -602,6 +641,15 @@ def _compile(content):
                     timeout=35,
                 )
                 if proc.returncode or not output.is_file() or output.stat().st_size > 64 << 20:
+                    log_path = root / "delivery.log"
+                    if log_path.is_file():
+                        # XeTeX logs only our generated numeric keys. Never include text from
+                        # a diagnostic in the next document or in the response.
+                        with log_path.open("rb") as f:
+                            f.seek(max(0, log_path.stat().st_size - 65536))
+                            marks = re.findall(rb"^TNF:(\d+)\s*$", f.read(), re.M)
+                        if marks and int(marks[-1]):
+                            raise _BadFormula(int(marks[-1]))
                     return None
                 with (root / "delivery.log").open("rb") as log:
                     for line in log:
@@ -624,11 +672,18 @@ def render(data, branches, *, stats, source):
     if not _COMPILE.acquire(blocking=False):
         raise RunError("正在排版另一份报告，请稍后再试")
     try:
-        pdf = _compile(tex)
-        if not pdf:
-            # A malformed equation should not hide the rest of the report.
-            tex = document(data, branches, stats=stats, math=False)
-            pdf = _compile(tex)
+        pdf = None
+        disabled = set()
+        for _ in range(5):
+            try:
+                pdf = _compile(tex)
+                break
+            except _BadFormula as exc:
+                serial = exc.args[0]
+                if serial in disabled:
+                    break
+                disabled.add(serial)
+                tex = document(data, branches, stats=stats, disabled=disabled)
         if not pdf:
             raise RunError("PDF 排版失败，请检查 XeLaTeX、ctex 和数学字体，或导出 TeX 源码")
         return {"delivery.pdf": pdf, "delivery.tex": tex}

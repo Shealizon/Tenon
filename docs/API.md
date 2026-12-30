@@ -1,6 +1,6 @@
 # Tenon 工作区与 Agent API
 
-本机用户可直接通过 `tenon_runtime.Workspace` 管理工作区。项目参与者可以通过 `tenon call` 或 `tenon_runtime.Session` 操作同一运行。两个入口共用[工具目录](../tenon_runtime/tools.py)、[授权规则](../tenon_runtime/roles.py)和[执行逻辑](../tenon_runtime/session.py)。本文示例适用于 `tenon-lean 0.23.0`，启动、预算、等待和恢复见 [CLI](CLI.md)。
+本机用户可直接通过 `tenon_runtime.Workspace` 管理工作区。项目参与者可以通过 `tenon call` 或 `tenon_runtime.Session` 操作同一运行。两个入口共用[工具目录](../tenon_runtime/tools.py)、[授权规则](../tenon_runtime/roles.py)和[执行逻辑](../tenon_runtime/session.py)。本文示例适用于 `tenon-lean 0.23.1`，启动、预算、等待和恢复见 [CLI](CLI.md)。
 
 - [本机工作区与角色会话](#本机工作区与角色会话)
 - [管理接口速查](#管理接口速查) · [异步任务与恢复](#异步任务与恢复)

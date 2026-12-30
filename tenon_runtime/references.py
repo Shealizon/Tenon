@@ -406,7 +406,7 @@ def _review_text(entry, other=None):
     for field in ("arxiv", "url"):
         value = entry.get(field)
         if value and value != (other or {}).get(field) and value not in text:
-            text += " · " + value
+            text += "\n" + value
     return text
 
 
@@ -633,6 +633,25 @@ def _link(doc, items, index, *, detail=False):
     doc["linkedCount"] = next((b["linkedCount"] for b in doc["index"].values() if b["bibliography"]), 0)
 
 
+def _stored_original(db, raw, digest, number, verified):
+    # Two verified arXiv versions can share an unchanged companion file.
+    # Prefer an exact edition. A stand-alone upload is still eligible for
+    # matching, but may not silently replace another version's identity.
+    fallback = None
+    for row in db.execute(
+        "SELECT doc,data FROM files JOIN docs ON doc=id WHERE raw=? AND digest=?", (raw, digest)
+    ):
+        edition = json.loads(row["data"]).get("arxiv")
+        if not number or edition == number:
+            return row
+        if verified and edition and re.search(r"v\d+$", edition) and re.search(r"v\d+$", number):
+            if re.sub(r"v\d+$", "", edition) == re.sub(r"v\d+$", "", number):
+                continue
+        if not fallback or not edition:
+            fallback = row
+    return fallback
+
+
 def _add(db, home, file, source, *, info=None, fields=None, key=None, auto=True, public=False, outcome=None):
     name, text = _plain(file["name"], 255), file["content"]
     if not isinstance(text, str) or len(text.encode()) > documents._TEXT_LIMIT or "\0" in text:
@@ -652,9 +671,11 @@ def _add(db, home, file, source, *, info=None, fields=None, key=None, auto=True,
     number = meta["arxiv"]
     # Only a server-verified edition may merge separate files by arXiv ID.
     identity = "arxiv:" + number if number and info.get("url") else raw
-    found = db.execute("SELECT doc FROM files WHERE raw=? AND digest=?", (raw, digest)).fetchone()
-    if key and number:
-        row = db.execute("SELECT data FROM docs WHERE id=?", (key,)).fetchone()
+    found = _stored_original(
+        db, raw, digest, number, info.get("url") == "https://arxiv.org/abs/" + (number or "")
+    )
+    if (key or found) and number:
+        row = db.execute("SELECT data FROM docs WHERE id=?", (key or found[0],)).fetchone()
         existing = json.loads(row[0]).get("arxiv", "") if row else ""
         if (
             existing
@@ -1046,7 +1067,7 @@ def _card(db, key, detail=False):
     for i, f in enumerate(files, 1):
         name = f.get("label", f["name"])
         if names[name] > 1:
-            f["label"] = f"{name} · {i}"
+            f["label"] = f"{name} ({i})"
     cites = [dict(x) for x in db.execute("SELECT * FROM cites WHERE doc=?", (key,))]
     doc.update(id=key, created=row["created"], files=files, citations=cites, bibliographyReview=True)
     if detail:
@@ -1306,10 +1327,14 @@ def add_paper(home, folder, paper, source="arxiv", fields=None, *, key=None, rec
                 paper[k] = prior[k]
         placeholder = key
         for item in paper["files"]:
-            row = db.execute(
-                "SELECT doc, data FROM files JOIN docs ON doc=id WHERE raw=? AND digest=?",
-                (item["id"], _hash(item["content"])),
-            ).fetchone()
+            number = paper.get("arxiv") or ""
+            row = _stored_original(
+                db,
+                item["id"],
+                _hash(item["content"]),
+                number,
+                paper.get("url") == "https://arxiv.org/abs/" + number,
+            )
             if row:
                 key = row["doc"]
                 if placeholder and key != placeholder:
@@ -1318,7 +1343,11 @@ def add_paper(home, folder, paper, source="arxiv", fields=None, *, key=None, rec
                     db.execute("UPDATE notes SET doc=? WHERE doc=?", (key, placeholder))
                     db.execute("DELETE FROM docs WHERE id=?", (placeholder,))
                 meta = json.loads(row["data"])
-                if paper.get("arxiv") and not meta.get("url"):
+                if paper.get("arxiv") and meta.get("arxiv") and paper["arxiv"] != meta["arxiv"]:
+                    base = re.sub(r"v\d+$", "", paper["arxiv"])
+                    if base != meta["arxiv"] and re.sub(r"v\d+$", "", meta["arxiv"]) != paper["arxiv"]:
+                        raise RunError("arXiv 编号或版本不同，请单独添加")
+                if number and (not meta.get("url") or meta.get("arxiv") == re.sub(r"v\d+$", "", number)):
                     meta.update(
                         {k: paper[k] for k in ("arxiv", "url", "authors", "title", "summary") if paper.get(k)}
                     )
@@ -1358,26 +1387,94 @@ def _attachment(home, run, data):
     with pilot._store(home) as db:
         row = pilot._thread(db, run, data["thread"])
         msg = pilot._at(db, row, data["at"], ("user", "pilot"))
+        if msg["id"] <= row["handoff"]:
+            raise RunError("附件不在当前对话范围内")
         files = json.loads(msg["files"] or "[]")
         card = json.loads(msg["card"] or "{}") or {}
+    return _message_attachment(msg["role"], files, card, data)
+
+
+def _message_attachment(role, files, card, data):
+    from .pilot_drafts import matches, reference
+
     by_name = {f["name"]: f for f in files}
     selected = by_name.get(data["name"])
-    if not selected:
+    if not selected or (("key" in data or "edition" in data) and not matches(data, reference(selected))):
         raise RunError("请选择对话中已有的资料")
     # A single Pilot answer can contain several papers. Use the saved card's
     # content keys, including for older answers predating upload receipts.
-    if msg["role"] == "pilot":
+    if role == "pilot":
         for paper in card.get("papers", []):
             if not any(ref["name"] == selected["name"] for ref in paper["files"]):
                 continue
             group = []
             for ref in paper["files"]:
                 file = by_name.get(ref["name"])
-                if not file or pilot.drafts.reference(file)["key"] != ref["key"]:
+                if not file or not matches(ref, reference(file)):
                     raise RunError("对话中的论文附件与原件不匹配")
                 group.append(dict(ref, content=file["content"]))
             return dict(paper, files=group), None
     return None, selected
+
+
+def _attached(home, run, data):
+    """Look up only files belonging to visible messages of this conversation."""
+    from . import pilot
+
+    items = data.get("items")
+    if not isinstance(items, list) or len(items) > 32:
+        raise RunError("请选择当前对话中的资料")
+    groups = {}
+    for i, item in enumerate(items):
+        if (
+            not isinstance(item, dict)
+            or type(item.get("at")) is not int
+            or not isinstance(item.get("name"), str)
+        ):
+            raise RunError("请选择有效的附件")
+        groups.setdefault(item["at"], []).append((i, item))
+    result = [[] for _ in items]
+    with pilot._store(home) as db:
+        row = pilot._thread(db, run, data["thread"])
+        for at, group in groups.items():
+            msg = pilot._at(db, row, at, ("user", "pilot"))
+            if msg["id"] <= row["handoff"]:
+                continue
+            files = json.loads(msg["files"] or "[]")
+            card = json.loads(msg["card"] or "{}") or {}
+            for i, item in group:
+                try:
+                    paper, file = _message_attachment(msg["role"], files, card, item)
+                    for doc in paper["files"] if paper else [file]:
+                        meta = doc if paper else _origin(home, doc.get("origin"), doc["content"])
+                        digest = _hash(doc["content"])
+                        result[i].append(
+                            (
+                                meta.get("id") or digest,
+                                digest,
+                                meta.get("arxiv") or (paper or {}).get("arxiv"),
+                            )
+                        )
+                        if pdf := meta.get("pdf"):
+                            result[i].append((pdf["id"], pdf["digest"], pdf.get("arxiv")))
+                except RunError:
+                    result[i] = []
+    return result
+
+
+def _in_shelf(db, files):
+    # Both originals of a TeX/PDF pair must be present in the same entry.
+    common = None
+    for raw, digest, edition in files:
+        rows = db.execute(
+            "SELECT doc,data FROM files JOIN docs ON docs.id=files.doc WHERE raw=? AND digest=?",
+            (raw, digest),
+        )
+        matching = {doc for doc, data in rows if not edition or json.loads(data).get("arxiv") == edition}
+        common = matching if common is None else common & matching
+        if not common:
+            return False
+    return bool(common)
 
 
 def _library(db):
@@ -2000,6 +2097,8 @@ def _dispatch(home, data, folder, row, config, run, *, byte_range=None):
         if not number:
             raise RunError("请输入 arXiv 编号或链接")
         return add_paper(home, folder, papers.fetch(home, number))
+    if op == "attached":
+        checks = _attached(home, run, data)
     if op == "attach":
         paper, file = _attachment(home, run, data)
         if paper:
@@ -2012,6 +2111,8 @@ def _dispatch(home, data, folder, row, config, run, *, byte_range=None):
     with _store(folder) as db:
         if run and row["state"] not in ("preparing", "setup_failed"):
             _seed(home, folder, db, config)
+        if op == "attached":
+            return {"added": [_in_shelf(db, files) for files in checks]}
         if op in ("upload", "attach"):
             if op == "upload":
                 file = data["file"]
@@ -2096,7 +2197,13 @@ def pilot_catalog(folder):
     with _store(folder) as db:
         _upgrade(db)
         return [
-            {k: r[k] for k in ("id", "title", "arxiv", "authors", "kind", "parsed", "status", "mathCount")}
+            dict(
+                {
+                    k: r[k]
+                    for k in ("id", "title", "arxiv", "authors", "kind", "parsed", "status", "mathCount")
+                },
+                summary=(r.get("summary") or "")[:1200],
+            )
             for r in _catalog(db).values()
         ]
 

@@ -513,6 +513,12 @@ def edit_stage(home, run, request_id):
 def _prepare(args, data, title, intake, location, *, reserved=None):
     home = args.home
 
+    def cancelled():
+        with reserved.connect(read_only=True) as db:
+            if db.execute("SELECT state FROM run").fetchone()[0] != "preparing":
+                raise RunError("已取消准备")
+        return False
+
     def progress(phase, **metrics):
         if reserved is None:
             _editing[edit_key] = phase
@@ -623,6 +629,7 @@ def _prepare(args, data, title, intake, location, *, reserved=None):
                 journal=stage,
                 intake=intake,
                 progress=progress if reserved or current else None,
+                cancelled=cancelled if reserved else None,
                 previous_mathlib=(current.project / "main", config["mathlib_seal"])
                 if current and config.get("system_env") == "mathlib" and config.get("mathlib_seal")
                 else None,
@@ -650,7 +657,14 @@ def _prepare(args, data, title, intake, location, *, reserved=None):
 
 
 def _setup_failed(stage, error):
-    detail = str(error) if isinstance(error, RunError) else "请检查工程、附件及本机依赖"
+    from tenon.host_resources import Unavailable, resource_error
+
+    if isinstance(error, (RunError, Unavailable)):
+        detail = str(error)
+    elif resource_error(error):
+        detail = "系统文件或内存资源不足，请稍后重试"
+    else:
+        detail = "请检查工程、附件及本机依赖"
     with stage.connect(write=True) as db:
         if db.execute(
             "UPDATE run SET state='setup_failed',detail=?,updated=? WHERE state='preparing'", (detail, now())
@@ -742,6 +756,31 @@ def _reserve(args, data, title, intake, location, publish, *, start):
     return {"id": stage.id, "preparing": True}
 
 
+def _check_selection(home, data):
+    """Validate the ordered selection without retaining a second copy of the files."""
+    from .references import _origin
+
+    documents = data.get("files", [])
+    scans = data.get("reference_files", [])
+    if not isinstance(documents, list) or not isinstance(scans, list) or len(documents) + len(scans) > 8:
+        raise RunError("最多可添加 8 个文件")
+    manifest = []
+    for item in documents + scans:
+        if not isinstance(item, dict) or not isinstance(item.get("content", ""), str):
+            raise RunError("请重新选择委托附件")
+        text = item.get("content", "")
+        _origin(home, item.get("origin"), text)
+        manifest.append(
+            dict(
+                name=item.get("name"),
+                digest=hashlib.sha256(text.encode()).hexdigest(),
+                origin=item.get("origin") or "",
+            )
+        )
+    if manifest != data.get("selection"):
+        raise RunError("委托附件清单已变化，请核对后重新提交")
+
+
 def submit(home, data, **kwargs):
     """Browser clients can follow a setup receipt even for a paused Mathlib project."""
     return create(home, data, background_setup=True, **kwargs)
@@ -765,6 +804,7 @@ def create(
         "files",
         "reference_files",
         "reference_sources",
+        "selection",
         "environment",
         "system_env",
         "max_agents",
@@ -794,6 +834,9 @@ def create(
         raise RunError("委托启动参数无效")
     if "reference_sources" in data and (data.get("edit") or not data.get("files")):
         raise RunError("仅新建项目可复用文献标注")
+    if "selection" in data:
+        _check_selection(home_path(home), data)
+        data = {k: v for k, v in data.items() if k != "selection"}
     if data.get("edit") and (start or thread):
         raise RunError("修改已有委托后请单独启动")
     title = _text(data.get("title", "")).strip()

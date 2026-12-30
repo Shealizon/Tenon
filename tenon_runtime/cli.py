@@ -403,7 +403,7 @@ def command(args):
     if cmd == "models":
         options = connections.public(home)
         labels = {
-            k: m["name"] + " · " + m["model"]
+            k: f"{m['name']} ({m['model']})"
             for k, m in connections.catalog(home, active=options["active"]).items()
         }
         result = dict(defaults=options["defaults"], choices=options["choices"], labels=labels)
@@ -650,7 +650,7 @@ def desktop(argv, *, implicit=False):
         return 0
     print(
         "Install the matching Tenon Panel to open the workspace. 请先安装匹配的 Tenon 面板。"
-        "\nhttps://github.com/Shealizon/Tenon-Panel  ·  tenon --help",
+        "\nhttps://github.com/Shealizon/Tenon-Panel\ntenon --help",
         file=sys.stderr,
     )
     return 2
@@ -665,7 +665,7 @@ def _read_key(destination):
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", getpass.GetPassWarning)
-            return getpass.getpass(f"API Key · {destination} › ")
+            return getpass.getpass(f"API Key ({destination}) › ")
     except (EOFError, getpass.GetPassWarning, OSError):
         raise RunError("无法隐藏输入，请通过安全的标准输入提供密钥") from None
 

@@ -678,7 +678,7 @@ class Journal:
             config = json.loads(row["config"])
             from . import budget
             from .scheduling import effective_mode
-            from .slots import validate_slots
+            from .slots import gateway_version, validate_slots
             from .startup import bind_codex
 
             if not recheck:
@@ -686,7 +686,7 @@ class Journal:
             config["mode"] = effective_mode(config.get("mode"))
             validate_slots("max_agents", config.get("max_agents", 4))
             validate_slots("lean_slots", config.setdefault("lean_slots", 0))
-            config["model_gateway"] = 1
+            config["model_gateway"] = gateway_version()
             budget.reset(config)
             if extra_turns:
                 config["max_turns"] += extra_turns

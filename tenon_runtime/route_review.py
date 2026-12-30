@@ -67,7 +67,8 @@ def render(rows):
     yield ""
     yield "行号表示工具返回的原文范围。下列核验状态仅属于对应声明，文字步骤与原文是否等价仍需单独核对。"
     for row in rows:
-        yield f"- `{row['goal']}` · {row['decl'] or '未绑定'} · {row['status']} · {row['source'] or '未标来源'}"
+        yield f"- `{row['goal']}`　{row['decl'] or '未绑定'}（{row['status']}）"
+        yield f"  - 原文出处　{row['source'] or '未标来源'}"
         if row["via"]:
             yield "  - 当前推导　" + row["via"]
         if not row["reads"]:
@@ -77,6 +78,7 @@ def render(rows):
             yield f"  - 原文第 {spans} 行（事件 {read['event']}）"
         for i, step in enumerate(row["steps"], 1):
             links = "、".join(k + " " + row["premises"][k] for k in step["mentions"])
-            yield f"  - 步骤 {i} · {step['text']} · {links or '未标明独立核验项'}"
+            yield f"  - 步骤 {i}　{step['text']}"
+            yield f"    - {links or '未标明独立核验项'}"
         for old in row["replaced"]:
-            yield f"  - 旧路线 v{old['version']} 已替换 · {old['reason']}"
+            yield f"  - 旧路线 v{old['version']} 已替换，原因是{old['reason']}"

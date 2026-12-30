@@ -133,12 +133,21 @@ def _receipt(slot, source):
 
 
 def _probe(project, *, offline=False):
+    import errno
+    from tenon import host_resources
+
     folder = project._workspace(project.environment)
     lock = folder / "lake-manifest.json"
     before = lock.read_bytes()
     try:
         project._run("lake", "env", "lean", "--stdin", cwd=folder, data="import Mathlib\n", offline=offline)
     except (ProofError, OSError) as exc:
+        if isinstance(exc, host_resources.Unavailable):
+            raise RunError(str(exc)) from exc
+        if getattr(exc, "errno", None) in (errno.ENFILE, errno.EMFILE, errno.ENOMEM) or (
+            "too many open files" in str(exc).lower()
+        ):
+            raise RunError("系统文件或内存资源不足，Mathlib 导入中止。请等资源释放后重试") from exc
         raise RunError("Mathlib 导入失败，请检查 Lean 工具链和依赖缓存，或重新选择环境") from exc
     if lock.read_bytes() != before:
         raise RunError("Mathlib 依赖版本发生变化，已取消创建")
@@ -279,6 +288,17 @@ def _cleanup(parent):
 
 
 def warm(home, *, progress=None, background=False):
+    """Do not let speculative work compete with queued foreground imports."""
+    from tenon import host_resources
+
+    try:
+        with host_resources.reserve("setup", timeout=0 if background else 1800, background=background):
+            return _warm(home, progress=progress, background=background)
+    except host_resources.Unavailable:
+        return dict(state="deferred", reason="resources")
+
+
+def _warm(home, *, progress=None, background=False):
     """Synchronous preparation for one installed system preset. Never install."""
     home = home_path(home)
     try:

@@ -35,6 +35,7 @@ _ID = re.compile(
     r"(" + docs._ARXIV + r")(?:\.pdf)?(?:[?#].*)?",
     re.I | re.ASCII,
 )
+SEARCH_LIMIT = 10
 _META_LIMIT = 1024 * 1024
 _ERRORS = (
     OSError,
@@ -101,7 +102,7 @@ def _metadata(key):
 def _query(expression, *, recent=False):
     # The legacy arXiv API permits one connection and one request every three seconds.
     global _next_call
-    params = urlencode(dict(search_query=expression, max_results=4))
+    params = urlencode(dict(search_query=expression, max_results=SEARCH_LIMIT))
     if recent:
         params += "&sortBy=submittedDate&sortOrder=descending"
     with _api_lock:
@@ -111,17 +112,20 @@ def _query(expression, *, recent=False):
     text = raw.decode("utf-8")
     if "<!DOCTYPE" in text or "<!ENTITY" in text:
         raise RunError("论文索引格式无效")
-    entries = []
+    entries, seen = [], set()
     for entry in ET.fromstring(text).findall("{*}entry"):
         key = identifier(entry.findtext("{*}id", ""))
         title = entry.findtext("{*}title", "")
-        if not key or not title:
+        if not key or not title.strip() or key.casefold() in seen:
             continue
+        seen.add(key.casefold())
         authors = [(item.text or "")[:140] for item in entry.findall("{*}author/{*}name")]
         entries.append(_entry(key, title, authors, entry.findtext("{*}summary", "")))
         if recent:
             entries[-1]["published"] = entry.findtext("{*}published", "")[:10]
-    return entries[:4]
+        if len(entries) == SEARCH_LIMIT:
+            break
+    return entries
 
 
 def search(query):

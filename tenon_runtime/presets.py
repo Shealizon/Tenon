@@ -353,8 +353,11 @@ def _lake(folder, *args, data=None, progress=None, cancel=None, deadline=None):
         MATHLIB_NO_CACHE_ON_UPDATE="1",
     )
     stage = "deps" if args == ("update",) else "build" if args == ("exe", "cache", "get") else "verify"
+    from tenon.host_resources import reserve
+
     diagnostic = dict(stage=stage, reason="command")
     with (
+        reserve("lean", cancelled=lambda: _checkpoint(cancel, deadline)),
         subprocess.Popen(
             ["lake", *args],
             cwd=folder,
@@ -742,7 +745,7 @@ def _labels(blocks):
     counts = Counter(labels.values())
     for name, title in labels.items():
         if counts[title] > 1:
-            labels[name] = f"{title} · {name}"
+            labels[name] = f"{title} ({name})"
     cores = {b["name"] for b in blocks} - labels.keys()
     direct, refs = {}, {}
     if cores:
@@ -761,7 +764,7 @@ def _labels(blocks):
         users = direct.get(core) or refs.get(core)
         if users:
             shared = f" 等 {len(users)} 项" if len(users) > 1 else ""
-            labels[core] = labels[users[0]] + shared + " · 条件证明"
+            labels[core] = labels[users[0]] + shared + "的条件证明"
         else:
             labels[core] = f"条件证明 {i:02d}"
     return labels
@@ -1204,7 +1207,7 @@ def _verify(home, src, record, *, progress, export=None):
         except ValueError as exc:
             msg = str(exc)
             errors = [s for s in msg.splitlines() if "error:" in s and _visible(s)]
-            raise RunError("预设试导入失败" + (" · " + errors[0][:200] if errors else "")) from exc
+            raise RunError("预设试导入失败" + ("\n" + errors[0][:200] if errors else "")) from exc
         progress("check")
         if kernel_gate.assess(nodes, rows) or any(n.status != "fully_verified" for n in nodes):
             raise RunError("预设含未完成的证明、额外公理或声明变化")
@@ -1242,7 +1245,7 @@ def _curate(home, src, keys, mode, previous, suggested, *, progress, revision):
     from .codex import Codex, CodexError, CredentialError, DEFAULT_MODEL
     from .pilot import check_quota
     from .protocol import array, obj
-    from .slots import model_slot
+    from .slots import model_slot, project_scope
     from .role_models import policy
 
     config = src.config
@@ -1293,7 +1296,7 @@ def _curate(home, src, keys, mode, previous, suggested, *, progress, revision):
     routes = dict(config.get("role_models", {}), default=config.get("model") or DEFAULT_MODEL)
     with (
         connections.connection_slot(home, model, roles=routes) as route,
-        model_slot(home, "curator", limit=config.get("max_agents", 4)),
+        model_slot(home, "curator", limit=config.get("max_agents", 4), scope=project_scope(src.run, config)),
     ):
         if not api or route.get("provider") == "opencode-go":
             progress("quota")

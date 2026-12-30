@@ -1,11 +1,13 @@
 """Short-lived model leases shared by interactive tools and proof processes."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+import hashlib
 import os
 from pathlib import Path
 import time
 from uuid import uuid4
 
+from tenon import host_resources
 from tenon.portable import file_lock, open_local, owned, private_dir
 from .state import FINISHED, LIVE, UNPREPARED, RunError, record
 
@@ -93,13 +95,34 @@ def _reserved(folder, priority, limit):
     return reserved
 
 
+def gateway_version():
+    return 2 if host_resources.ENABLED else 1
+
+
+def project_scope(run, config):
+    # A v1 supervisor still shares the original workspace slots with its
+    # interactive tools. Switch scopes only on a normal start or resume.
+    if run and host_resources.ENABLED and config.get("model_gateway") == 2:
+        return run
+    return None
+
+
 @contextmanager
-def model_slot(home, role, *, limit=4, cancelled=None):
+def model_slot(home, role, *, limit=4, cancelled=None, scope=None):
     """A callable limit can resize the waiting ticket without losing its place."""
     root = Path(home) / ".model-slots"
     private_dir(root, parents=True)
     if root.is_symlink() or not owned(root):
         raise RunError("模型队列不可用")
+
+    # The first lease supplies a *project-local* index for begin_turn
+    # and Pilot. The shared host lease below counts every project. An API
+    # credential keeps its own independent, connection-wide queue.
+    if scope and host_resources.ENABLED and role != "api":
+        root = root / ("run-" + hashlib.sha256(scope.encode()).hexdigest())
+        private_dir(root)
+        if root.is_symlink() or not owned(root):
+            raise RunError("模型队列不可用")
 
     def width():
         return max(1, min(MAX_SLOTS, limit() if callable(limit) else limit))
@@ -124,7 +147,19 @@ def model_slot(home, role, *, limit=4, cancelled=None):
                         if _acquire(slot):
                             path.unlink(missing_ok=True)
                             path = None
-                            yield index
+                            # Connection-level API throttling is nested outside
+                            # the actual role. Count each request exactly once.
+                            if role == "api" or not host_resources.ENABLED:
+                                lease = nullcontext()
+                            else:
+                                try:
+                                    lease = host_resources.acquire("model", cancelled=cancelled)
+                                except host_resources.Unavailable as exc:
+                                    raise RunError(str(exc)) from exc
+                            with lease:
+                                if role != "api" and host_resources.ENABLED and index >= (latest := width()):
+                                    raise SlotsChanged(latest)
+                                yield index
                             return
                 time.sleep(0.08)
                 if current != (updated := width()):

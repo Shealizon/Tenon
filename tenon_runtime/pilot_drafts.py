@@ -31,29 +31,55 @@ _FIELDS = {
 
 
 def reference(file):
-    """Name and contents identify an immutable version even across branches."""
-    return dict(name=file["name"], key=sha256((file["name"] + "\0" + file["content"]).encode()).hexdigest())
+    """Bind extracted text and, when present, the exact original-file receipt."""
+    ref = dict(name=file["name"], key=sha256((file["name"] + "\0" + file["content"]).encode()).hexdigest())
+    if file.get("origin"):
+        if not isinstance(file["origin"], str):
+            raise RunError("原件凭据无效")
+        ref["edition"] = sha256(file["origin"].encode()).hexdigest()
+    return ref
+
+
+def matches(expected, actual):
+    # Legacy cards predate edition pins. Their existing text keys remain valid.
+    return expected.get("key") == actual["key"] and all(
+        expected.get(k, actual.get(k)) == actual.get(k) for k in ("name", "edition")
+    )
 
 
 def materialize(db, thread, refs):
-    missing = {r["key"] for r in refs}
-    results = {}
+    missing = set(range(len(refs)))
+    results = [None] * len(refs)
     if missing:
         for row in db.execute(
             """SELECT files FROM messages WHERE thread=? AND id>(SELECT handoff FROM threads WHERE id=?)
                AND files IS NOT NULL ORDER BY id DESC""",
             (thread, thread),
         ):
-            for f in json.loads(row["files"]):
-                key = reference(f)["key"]
-                if key in missing:
-                    results[key] = f
-                    missing.remove(key)
+            for file in json.loads(row["files"]):
+                actual = reference(file)
+                for i in tuple(missing):
+                    if matches(refs[i], actual):
+                        results[i] = file
+                        missing.remove(i)
             if not missing:
                 break
     if missing:
         raise RunError("草案附件已失效，请重新选择文件")
-    return [results[r["key"]] for r in refs]
+    return results
+
+
+def manifest(home, files):
+    from .references import _origin
+
+    result = []
+    for file in files:
+        ref = reference(file)
+        if file.get("origin"):
+            meta = _origin(home, file["origin"], file["content"])
+            ref.update({k: meta[k] for k in ("format", "arxiv", "pages", "id") if meta.get(k)})
+        result.append(ref)
+    return result
 
 
 def latest(db, key):
@@ -243,13 +269,11 @@ def propose(home, run, op, preferences, previous, files, local=""):
     if selected is None and previous:
         selected = [r["name"] for r in data["files"]]
     if selected is None:
-        selected = list(by_name) if len(by_name) == 1 else []
-        if len(by_name) == 2:
-            selected = [
-                n
-                for n in by_name
-                if n.startswith("arXiv-") and n.endswith(".tex") and n[:-4] + ".pdf.txt" in by_name
-            ]
+        selected = []
+    if not isinstance(selected, list) or any(not isinstance(n, str) for n in selected):
+        raise RunError("请按附件列表中的完整文件名选择资料")
+    if any(sum(f["name"] == name for f in files) > 1 for name in selected):
+        raise RunError("附件重名，请先选择具体版本")
     if any(name not in by_name for name in selected):
         raise RunError("请按附件列表中的完整文件名选择资料")
     return make(home, run, data, [by_name[name] for name in selected], preferences, previous)
@@ -283,7 +307,7 @@ def make(home, run, params, files, preferences, previous=None):
     if data.get("system_env") and data["system_env"] not in ("mathlib", "basic"):
         raise RunError("请选择有效的系统环境")
     commission.validate_documents(files)
-    data["files"] = [reference(f) for f in files]
+    data["files"] = manifest(home, files)
     roles = data.get("models", {})
     defaults = connections.defaults(home)
     routes = connections.for_project(
@@ -325,7 +349,7 @@ def make(home, run, params, files, preferences, previous=None):
             match = presets._load(db, env["id"], presets._version(env["version"]))
             if match.get("external"):
                 raise RunError("外部源码预设仅支持隔离核验，请选择已整理的预设或内置环境")
-            name = match["name"] + " · v" + str(env["version"])
+            name = match["name"]
             data["preset"] = dict(id=env["id"], version=env["version"])
     label = ""
     if data.get("collection"):
@@ -345,6 +369,7 @@ def make(home, run, params, files, preferences, previous=None):
         revision=previous["revision"] + 1 if previous else 1,
         estimate=stats,
         presetName=name,
+        presetVersion=env["version"] if env else None,
     )
 
 
@@ -390,13 +415,25 @@ def receipt(db, thread, run, proposal):
             card.get("action") == "create"
             and card.get("project")
             and card.get("run") == run
-            and row["run"] == (run or card["project"])
+            and row["run"] == (run if card.get("background") else run or card["project"])
         ):
-            return dict(id=card["project"], applied=True)
+            result = dict(id=card["project"], applied=True)
+            if card.get("background"):
+                result["background"] = True
+            return result
+
+
+def _preset_for_editor(card):
+    preset = card["params"]["preset"]
+    name = card["presetName"]
+    if "presetVersion" not in card:
+        # Cards created before the version had its own field stored a display label.
+        name = name.removesuffix(f" · v{preset['version']}")
+    return dict(preset, name=name)
 
 
 def dispatch(home, thread, run, command, data, config, *, language=None):
-    from .pilot import _settings, _store
+    from .pilot import _at, _settings, _store
 
     if not thread:
         raise RunError("请选择对话")
@@ -408,9 +445,25 @@ def dispatch(home, thread, run, command, data, config, *, language=None):
         row = db.execute("SELECT * FROM threads WHERE id=? AND run=?", (thread, run)).fetchone()
         if not row:
             raise RunError("对话与项目不匹配")
+        if command == "commission_file":
+            msg = _at(db, row, data.get("at"), ("user", "pilot"))
+            if msg["id"] <= row["handoff"]:
+                raise RunError("附件不在当前对话范围内")
+            files = [f for f in json.loads(msg["files"] or "[]") if f["name"] == data.get("name")]
+            if len(files) != 1:
+                raise RunError("请选择当前对话中的附件")
+            file = files[0]
+            pin = manifest(home, files)[0]
+            if ("key" in data or "edition" in data) and not matches(data, pin):
+                raise RunError("附件版本已变化，请重新选择")
+            result = {**file, "pages": pin.get("pages"), "rawDigest": pin.get("id")}
+            if pin.get("format") == "pdf":
+                result["arxiv"] = pin.get("arxiv")
+            return result
         if command in ("preview_file", "download_file"):
             token = data.get("key")
-            item = materialize(db, thread, [dict(key=token)])[0]
+            requested = {k: data[k] for k in ("key", "edition") if k in data}
+            item = materialize(db, thread, [requested])[0]
             if command == "preview_file":
                 return item
             from . import papers
@@ -422,7 +475,7 @@ def dispatch(home, thread, run, command, data, config, *, language=None):
             ):
                 for paper in json.loads(entry[0]).get("papers", []):
                     for file in paper["files"]:
-                        if file["key"] == token:
+                        if file["key"] == token and matches(file, reference(item)):
                             return papers.read(home, file["id"], item.get("name"))
             raise RunError("当前对话没有该原件")
         prefs = _settings(db, config, home)
@@ -439,8 +492,8 @@ def dispatch(home, thread, run, command, data, config, *, language=None):
                 raise RunError("无效的委托字段")
             files = params.get("files", [])
             card = make(home, run, params, files, prefs, current)
-            original = {f["key"] for f in current["params"]["files"]}
-            extra = [f for f in files if reference(f)["key"] not in original]
+            original = current["params"]["files"]
+            extra = [f for f in files if not any(matches(ref, reference(f)) for ref in original)]
             save(db, thread, current, card, "已更新委托。", extra)
             return dict(ok=True)
         if command == "undo_draft":
@@ -464,15 +517,23 @@ def dispatch(home, thread, run, command, data, config, *, language=None):
             if command == "confirm_draft" and current.get("toolchain") != DEFAULT_TOOLCHAIN.split(":v")[-1]:
                 raise RunError("Lean 版本已更新，请修改并重新确认")
         payload = dict(params, files=materialize(db, thread, params["files"]))
+        if (
+            any("edition" in f for f in params["files"])
+            and manifest(home, payload["files"]) != params["files"]
+        ):
+            raise RunError("委托附件版本已变化，请重新确认")
         if command == "get_draft":
             if params.get("preset"):
-                payload["preset"] = dict(params["preset"], name=current["presetName"].split(" · v")[0])
+                payload["preset"] = _preset_for_editor(current)
             return payload
         floor = max(prefs.get("min_remaining_percent") or 0, prefs.get("project_floor") or 0)
         if floor > (params["budget"].get("min_remaining_percent") or 0):
             raise RunError("订阅保留下限已提高，请修改并重新确认")
         if command != "confirm_draft":
             raise RunError("无效的委托操作")
+        background = data.get("background", False)
+        if type(background) is not bool or (background and (data.get("start") or run)):
+            raise RunError("后台创建仅支持首页的待启动委托")
         # Reserve this transcript, not the whole Pilot DB, during Lake preparation.
         token = "draft_" + current["proposal"]
         db.execute("UPDATE threads SET pending=?,pid=? WHERE id=?", (token, os.getpid(), thread))
@@ -480,27 +541,31 @@ def dispatch(home, thread, run, command, data, config, *, language=None):
     def record_receipt(key):
         with _store(home) as db:
             current.update(applied=True, project=key)
+            if background:
+                current["background"] = True
             db.execute(
                 "UPDATE messages SET card=? WHERE thread=? AND json_extract(card,'$.proposal')=?",
                 (encode(current), thread, current["proposal"]),
             )
             changed = db.execute(
-                """UPDATE threads SET run=?,updated=?,pending=NULL,pid=NULL,model_thread=NULL
-                          WHERE id=? AND pending=?""",
-                (run or key, now(), thread, token),
+                """UPDATE threads SET run=?,updated=?,pending=NULL,pid=NULL,
+                          model_thread=CASE WHEN ? THEN model_thread END WHERE id=? AND pending=?""",
+                (run if background else run or key, now(), background, thread, token),
             )
             if not changed.rowcount:
                 raise RunError("委托已更新，请查看最新版本")
 
     try:
-        return commission.create(
+        result = commission.create(
             home,
             dict(payload, request_id=token, connection_version=current.get("connection_version", 0)),
             start=data.get("start", False),
             language=language,
             expected_domains=current.get("domains", []),
             _receipt=record_receipt,
+            **({"background_setup": True} if background else {}),
         )
+        return dict(result, background=True) if background else result
     except Exception:
         with _store(home) as db:
             db.execute("UPDATE threads SET pending=NULL,pid=NULL WHERE id=? AND pending=?", (thread, token))

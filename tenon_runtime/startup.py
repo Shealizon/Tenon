@@ -1,11 +1,13 @@
 """Shared startup options and preparation for both delegated and explicit Lean runs."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import shutil
 from typing import Optional
 
+from tenon import host_resources
 from tenon.portable import open_local, private_dir
 from . import budget, connections, slots
 from .codex import DEFAULT_MODEL
@@ -91,7 +93,7 @@ def _limits(args):
     return {key: vars(args)[key] for key in budget.FIELDS if key in vars(args)}
 
 
-def start(args, *, title="", uploads=(), journal=None, intake=None, progress=None, previous_mathlib=None):
+def start(args, *, title="", uploads=(), journal=None, intake=None, progress=None, previous_mathlib=None, cancelled=None):
     home = home_path(args.home)
     if not args.model:
         defaults = connections.defaults(home)
@@ -165,60 +167,72 @@ def start(args, *, title="", uploads=(), journal=None, intake=None, progress=Non
             )
         if args.case and not source.is_dir() or not args.case and not source.is_file():
             raise RunError("请检查输入目录或计划文件的路径")
-        try:
-            project = ProofProject.prepare(
-                source,
-                journal.project,
-                goal=args.goal,
-                workspaces=args.workspace,
-                environment=args.environment,
-                claim_environment=startup.claim if startup else None,
-                package_metrics=startup.metrics if startup and os.name == "nt" else None,
-                imports=intake.pop("imports", None) if intake else None,
-                timeout=args.lean_timeout,
-            )
-        except ValueError as exc:
-            if auto_environment and args.environment:
-                raise RunError(
-                    "本机 Mathlib 依赖与锁定版本不一致，请在 Lean 环境中选择完整的 Mathlib 工程"
-                ) from exc
-            raise
-        except NoWorkspace:
-            if not args.plan or args.workspace:
+
+        def waiting(reason):
+            if startup:
+                startup.step("host_wait")
+            elif progress:
+                progress("host_wait")
+
+        # Reserve before materializing the workspace. The synchronous import
+        # reuses this ticket; publication and normal dispatch do not hold it.
+        guard = (host_resources.reserve("setup", on_wait=waiting, cancelled=cancelled)
+                 if args.environment else nullcontext())
+        with guard:
+            try:
+                project = ProofProject.prepare(
+                    source,
+                    journal.project,
+                    goal=args.goal,
+                    workspaces=args.workspace,
+                    environment=args.environment,
+                    claim_environment=startup.claim if startup else None,
+                    package_metrics=startup.metrics if startup and os.name == "nt" else None,
+                    imports=intake.pop("imports", None) if intake else None,
+                    timeout=args.lean_timeout,
+                )
+            except ValueError as exc:
+                if auto_environment and args.environment:
+                    raise RunError(
+                        "本机 Mathlib 依赖与锁定版本不一致，请在 Lean 环境中选择完整的 Mathlib 工程"
+                    ) from exc
                 raise
-            folder = journal.path / "input"
-            folder.mkdir()
-            basic_workspace(folder, toolchain)
-            shutil.copyfile(source, folder / "plan.json")
-            project = ProofProject.prepare(
-                folder / "plan.json",
-                journal.project,
-                goal=args.goal,
-                workspaces=["main"],
-                timeout=args.lean_timeout,
-            )
-        config = {k: getattr(args, k) for k in ("max_agents", "attempts", "timeout", "lean_timeout", "model")}
-        config["lean_slots"] = lean_slots
-        config.update(limits)
-        config["strategy"] = getattr(args, "strategy", "auto")
-        config["mode"] = getattr(args, "mode", DEFAULT_MODE)
-        config["evaluate_on_completion"] = getattr(args, "evaluate_on_completion", False)
-        if getattr(args, "prover_effort", None):
-            if args.model != DEFAULT_MODEL:
-                raise RunError("--prover-effort 仅适用于 Astra")
-            config["prover_effort"] = args.prover_effort
-        if args.environment:
-            config["environment"] = str(args.environment)
-            version = project._workspace(project.environment) / "lean-toolchain"
-            if not version.exists():
-                version.write_text(toolchain + "\n", encoding="utf-8")
-        if system:
-            config.update(system_env=system, system_toolchain=toolchain)
-            if system == "mathlib":
-                config["mathlib_revision"] = MATHLIB_REVISION
-                config["mathlib_startup"] = startup.finish(project)
-                if startup.seal:
-                    config["mathlib_seal"] = startup.seal
+            except NoWorkspace:
+                if not args.plan or args.workspace:
+                    raise
+                folder = journal.path / "input"
+                folder.mkdir()
+                basic_workspace(folder, toolchain)
+                shutil.copyfile(source, folder / "plan.json")
+                project = ProofProject.prepare(
+                    folder / "plan.json",
+                    journal.project,
+                    goal=args.goal,
+                    workspaces=["main"],
+                    timeout=args.lean_timeout,
+                )
+            config = {k: getattr(args, k) for k in ("max_agents", "attempts", "timeout", "lean_timeout", "model")}
+            config["lean_slots"] = lean_slots
+            config.update(limits)
+            config["strategy"] = getattr(args, "strategy", "auto")
+            config["mode"] = getattr(args, "mode", DEFAULT_MODE)
+            config["evaluate_on_completion"] = getattr(args, "evaluate_on_completion", False)
+            if getattr(args, "prover_effort", None):
+                if args.model != DEFAULT_MODEL:
+                    raise RunError("--prover-effort 仅适用于 Astra")
+                config["prover_effort"] = args.prover_effort
+            if args.environment:
+                config["environment"] = str(args.environment)
+                version = project._workspace(project.environment) / "lean-toolchain"
+                if not version.exists():
+                    version.write_text(toolchain + "\n", encoding="utf-8")
+            if system:
+                config.update(system_env=system, system_toolchain=toolchain)
+                if system == "mathlib":
+                    config["mathlib_revision"] = MATHLIB_REVISION
+                    config["mathlib_startup"] = startup.finish(project)
+                    if startup.seal:
+                        config["mathlib_seal"] = startup.seal
         config.update(
             model_gateway=1,
             management="layered",

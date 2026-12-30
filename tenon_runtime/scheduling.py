@@ -215,4 +215,4 @@ class SingleProgress:
         else:
             return
         self.outcome = "interface" if header else "stalled"
-        return f"{reason}。已保留草稿第 {draft['revision']} 版。Lean 第 {line} 行 · {detail}"
+        return f"{reason}。已保留草稿第 {draft['revision']} 版。Lean 第 {line} 行\n{detail}"

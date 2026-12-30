@@ -107,8 +107,10 @@ def delivery_status(data):
     if data["accepted"]:
         return "verified", "已通过 Lean 核验"
     if data.get("verdict") == "refuted":
-        return "refuted", "原命题已证伪 · 否定命题已核验"
-    return "progress", "阶段记录 · 整体验收未通过"
+        return "refuted", "含证伪" if any(
+            item.get("status") == "proved" for item in data.get("items", [])
+        ) else "原命题已证伪，否定命题已核验"
+    return "progress", "阶段记录（尚未通过整体验收）"
 
 
 def cumulative_usage(data):
@@ -171,7 +173,11 @@ def budget_lines(data):
     lines = [
         f"Token 总量　{consumed} / {cap('max_tokens')}",
         f"响应轮数　{data['responses']:,} / {cap('max_responses')}（成功返回）",
-        *([f"订阅剩余　{windows or '未知'} · {minimum}"] if data.get("quota_provider", "codex") else []),
+        *(
+            [f"订阅剩余　{windows or '未知'}", f"订阅保留　{minimum}"]
+            if data.get("quota_provider", "codex")
+            else []
+        ),
         f"自动请求　{data['turns']:,} / {cap('max_turns')}（含重试）",
     ]
     if data.get("has_api"):
@@ -784,7 +790,9 @@ def review(db):
 
 def markdown(result):
     lines = [
-        f"# {result['goal']} · {result['id']}",
+        f"# {result['goal']}",
+        "",
+        f"运行编号 `{result['id']}`",
         "",
         result["statement"],
         "",
@@ -832,7 +840,7 @@ def markdown(result):
             lines.append(f"- 整组启动 {len(groups)} 次，联合试编译 {len(checks)} 次，交接 {len(changes)} 次")
         for item in changes:
             lines.append(
-                f"  - {item['previous']} → {item['to']} · {item['reason']} · "
+                f"  - {item['previous']} → {item['to']}\n    - 交接原因 {item['reason']}\n    - "
                 f"移交 {len(item['goals'])} 项，保留送验 {len(item['preserved'])} 项"
             )
         lines.append("")
@@ -851,9 +859,9 @@ def markdown(result):
         scope = {"restart": "重启后续接", "resumed": "会话重连", "continuous": "连续会话"}.get(
             entry.get("connection"), "续接会话"
         )
-        gap = f" · 间隔 {entry['gap_s']:g} 秒" if "gap_s" in entry else ""
+        gap = f"，间隔 {entry['gap_s']:g} 秒" if "gap_s" in entry else ""
         lines.append(
-            f"- {scope}零命中 · 请求 #{entry['event']}{gap} · 输入 {entry['uncached_input']:,}{suffix}"
+            f"- {scope}零命中（请求 #{entry['event']}）\n  - 输入 {entry['uncached_input']:,}{gap}{suffix}"
         )
     usage = metrics.get("usage")
     if usage:
@@ -874,7 +882,7 @@ def markdown(result):
         if "api_cents" in entry:
             suffix += f"，API 预估 ¥{entry['api_cents'] / 100:.5f}"
         label = model.split(":", 2)[-1] if model.startswith("api:") else model
-        lines.append(f"- {label} · {entry['requests']} 次自动请求{suffix}")
+        lines.append(f"- **{label}**　{entry['requests']} 次自动请求{suffix}")
     for role, entry in metrics.get("by_role", {}).items():
         duration, tokens = entry["model_ms"], entry["tokens"]
         parts = [
@@ -887,7 +895,7 @@ def markdown(result):
             parts.append(f"{entry['standard_credits']:.3f} 标准积分")
         if entry["api_cents"] is not None:
             parts.append(f"API 预估 ¥{entry['api_cents'] / 100:.5f}")
-        lines.append("- " + " · ".join(parts))
+        lines.append(f"- **{parts[0]}**　{parts[1]}\n  - " + "，".join(parts[2:]))
     cost = result.get("model_cost", {})
     if cost:
         lines.extend(
@@ -932,9 +940,9 @@ def markdown(result):
     if result.get("managers"):
         lines.extend(["## 分层协作", ""])
         for item in result["managers"].values():
-            lines.append(f"- M{item['level']} · {item['goal']} · v{item['version']} · {item['status']}")
+            lines.append(f"- **M{item['level']}**　{item['goal']}（v{item['version']}）　{item['status']}")
         for issue in result["issues"]:
-            lines.append(f"- {issue['source']} → {issue['goal']} · {issue['detail']}")
+            lines.append(f"- {issue['source']} → {issue['goal']}\n  - {issue['detail']}")
         lines.append("")
     stats = result.get("checkpoints", {})
     if stats.get("attempts"):
@@ -959,21 +967,24 @@ def markdown(result):
         lines.extend(["## 条件核验和路线变化", ""])
         for event in result["conditions"]:
             note = "、".join(event.get("premises", [])) or event.get("detail", "")
-            lines.append(f"- #{event['event']} {event['goal']} · {titles[event['kind']]} · {note}")
+            lines.append(
+                f"- **{titles[event['kind']]}**　#{event['event']} {event['goal']}"
+                + (f"\n  - {note}" if note else "")
+            )
         lines.append("")
     if result.get("delivery"):
         lines.extend(["## 委托与交付", "", delivery_markdown(result["delivery"], heading=False), ""])
     if result.get("conflicts"):
         lines.extend(["## 声明冲突裁决", ""])
         for conflict in result["conflicts"]:
-            lines.append(f"- Manager · {conflict['text']}")
+            lines.append(f"- **Manager**　{conflict['text']}")
         lines.append("")
     if result.get("tool_usage"):
         lines.extend(["## 角色与工具", ""])
         for item in result["tool_usage"]:
             tasks = "、".join(item["tasks"]) or "本轮"
             lines.append(
-                f"- {item['actor']}（{item['actor_type']} / {item['role']}）· {tasks} · "
+                f"- **{item['actor']}**（{item['actor_type']} / {item['role']}）\n  - 任务 {tasks}\n  - "
                 f"调用 {item['calls']}，拒绝 {item['denied']}，失败 {item['failed']}"
             )
             if item["hot_checks"]:
@@ -983,7 +994,7 @@ def markdown(result):
         lines.extend(["## 本轮声明", ""])
         for key, decl in result["declarations"].items():
             mode = "预设" if decl["fixed"] else "本轮拟定"
-            lines.append(f"- {key} · {mode} `{decl['decl']}` · `{decl['workspace']}/{decl['file']}`")
+            lines.append(f"- **{key}**　{mode} `{decl['decl']}`\n  - `{decl['workspace']}/{decl['file']}`")
             if not decl["fixed"]:
                 lines.extend(["", "```lean", decl["header"].removesuffix(" := by"), "```", ""])
             for module in decl.get("modules", []):
@@ -992,16 +1003,17 @@ def markdown(result):
     if result.get("integrations"):
         lines.extend(["## 成果集成", ""])
         for row in result["integrations"]:
-            assignment = " · 派工 " + row["assigned_by"] if row.get("assigned_by") else ""
+            assignment = "　派工 " + row["assigned_by"] if row.get("assigned_by") else ""
             lines.append(
-                f"- {row['task']}{assignment} · 作者 {row['author']} · 提交 {row['submitter']} · "
-                f"写入 {row['actor']} · 核验 {row['verifier']} · {len(row['files'])} 个文件 · "
-                f"候选 {row['candidate'][:12]}"
+                f"- **{row['task']}**{assignment}\n"
+                f"  - 作者 {row['author']}，提交 {row['submitter']}\n"
+                f"  - 写入 {row['actor']}，核验 {row['verifier']}\n"
+                f"  - 候选 `{row['candidate'][:12]}`（{len(row['files'])} 个文件）"
             )
         lines.append("")
     lines.extend(["## 交接与验收", ""])
     for job in result["jobs"]:
-        lines.append(f"- {job['id']}. {job['agent']} → {job['goal']} · {job['state']}")
+        lines.append(f"- {job['id']}. {job['agent']} → {job['goal']}（{job['state']}）")
         if job["source"]:
             lines.append(f"  - 原文 {job['source']}")
         if job["state"] == "accepted":
@@ -1038,7 +1050,7 @@ def markdown(result):
     else:
         for kind in ("ready", "blocked"):
             for entry in result["progress"].get(kind, []):
-                lines.append(f"- {entry['id']} · {entry['action']} {entry.get('reason', '')}")
+                lines.append(f"- **{entry['id']}**　{entry['action']} {entry.get('reason', '')}")
         if result["state"] == "waiting":
             lines.append("处理待确认决策后恢复。")
     return "\n".join(lines) + "\n"
@@ -1046,13 +1058,14 @@ def markdown(result):
 
 def delivery_markdown(data, *, heading=True):
     scope = data.get("scope")
-    lines = [f"# Tenon 交付 · {data['id']}", ""] if heading else []
+    lines = ["# Tenon 交付", "", f"运行编号 `{data['id']}`", ""] if heading else []
     if scope:
         lines.extend(
             [
                 scope["request"],
                 "",
-                f"受托人 {scope['owner']} · 工作主代理 {scope.get('manager', 'Manager')}",
+                f"- 受托人 {scope['owner']}",
+                f"- 工作主代理 {scope.get('manager', 'Manager')}",
                 "",
                 "**允许的假设**　" + scope["assumptions"],
                 "",
@@ -1073,12 +1086,12 @@ def delivery_markdown(data, *, heading=True):
         lines.append(f"- `{use['decl']}`　{how}")
     if data.get("reuse"):
         lines.append("")
-    labels = {"proved": "已证", "refuted": "已反驳", "blocked": "受阻", "pending": "待办"}
+    labels = {"proved": "已证明", "refuted": "已证伪", "blocked": "受阻中", "pending": "待处理"}
     from .graph import paper_id
 
     for entry in data["items"]:
         tag = paper_id(entry)
-        lines.append(f"- **{tag + ' · ' if tag else ''}{labels[entry['status']]}**　{entry['statement']}")
+        lines.append(f"- **{labels[entry['status']]}**　{tag + ' ' if tag else ''}{entry['statement']}")
         lines.append(f"  - {entry['goal']}　{entry.get('source', '')}")
         e = entry["evidence"]
         if e:

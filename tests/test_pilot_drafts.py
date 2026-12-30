@@ -151,8 +151,9 @@ class DraftTests(unittest.TestCase):
 
     def test_versions_duplicate_names_recovery_and_only_one_run(self):
         first = dict(name="target.tex", content="original")
+        self.action.update(attachments=[first["name"]])
         a = self.propose(files=[first])
-        self.action.update(title="新标题")
+        self.action.update(title="新标题", attachments=None)
         b = self.propose(files=[dict(name="target.tex", content="new")])
         self.assertEqual(self.ask("get_draft", proposal=b["proposal"])["files"], [first])
         with self.assertRaises(RunError):
@@ -217,6 +218,9 @@ class DraftTests(unittest.TestCase):
         self.action.update(environment="keep")
         data = drafts.propose(self.home, "", self.action, {}, None, docs)["params"]
         self.assertEqual(data["system_env"], "mathlib")
+        self.assertFalse(data["files"])
+        self.action.update(attachments=[docs[1]["name"]])
+        data = drafts.propose(self.home, "", self.action, {}, None, docs)["params"]
         self.assertEqual(data["files"], [drafts.reference(docs[1])])
         self.assertEqual(data["budget"], dict(max_turns=60))
         self.action.update(attachments=[], environment="local")

@@ -1158,6 +1158,20 @@ class ProofProject:
     def _run(self, *args, data=None, allowed=(0,), actor=None, cwd=None, offline=False):
         if self.cancel and self.cancel():
             raise ProofError("proof execution cancelled")
+        from tenon import host_resources
+
+        guard = (
+            host_resources.reserve("lean", cancelled=self.cancel)
+            if cwd and args and Path(args[0]).name in ("lake", "lean")
+            else nullcontext()
+        )
+        try:
+            with guard:
+                return self._execute_command(*args, data=data, allowed=allowed, actor=actor, cwd=cwd, offline=offline)
+        except host_resources.Unavailable as exc:
+            raise ProofError(str(exc)) from exc
+
+    def _execute_command(self, *args, data=None, allowed=(0,), actor=None, cwd=None, offline=False):
         env = self._child_environment()
         if cwd:
             command = list(map(str, args))

@@ -85,7 +85,9 @@ def _run(root, source, poll):
         data.write(source.encode("utf-8"))
         data.seek(0)
         poll()
-        with subprocess.Popen(
+        from tenon.host_resources import reserve
+
+        with reserve("lean", cancelled=poll), subprocess.Popen(
             cmd,
             cwd=root,
             env=env,

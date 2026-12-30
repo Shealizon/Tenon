@@ -386,7 +386,7 @@ def _citation_index(home, folder, goals, roots, selected):
                     if len(doc["files"]) > 1:
                         # A text-only citation cannot pick between two scans with identical text.
                         name = files[0].get("label", files[0]["name"]) if len(files) == 1 else "共享文本"
-                        source += " · " + _visible(name, 300)
+                        source += "（" + _visible(name, 300) + "）"
                     row = dict(goal=goal, title=title, source=source, start=start, end=end)
                     token = _hash(encode([folder.name, key, digest, goals[goal].get("statement"), row]))
                     if not selected:
@@ -618,7 +618,7 @@ def _inspect(home, run_id, *, evidence_only=False, document=False, citations=Non
                     pin = pins.get((ref.partition("#")[0], decl))
                     if pin and signature:
                         item.setdefault("preset_calls", []).append(
-                            f"{_visible(decl)} · {_visible(pin['name'])} v{pin['version']}"
+                            f"{_visible(decl)}（预设 {_visible(pin['name'])} v{pin['version']}）"
                         )
     elif not integrity and state in ("paused", "blocked", "failed") and not result.get("verdict"):
         cap = config.get("max_turns")
@@ -673,7 +673,7 @@ def _inspect(home, run_id, *, evidence_only=False, document=False, citations=Non
             if key in drafts and item.get("status") not in ("proved", "refuted") and key in goals:
                 version, status = drafts[key]
                 if status != "accepted":
-                    item["draft_note"] = f"草稿 v{version} · " + (
+                    item["draft_note"] = f"草稿 v{version} " + (
                         "核验未通过" if status == "rejected" else "尚未通过正式核验"
                     )
     from .source import paper_claims
@@ -711,6 +711,9 @@ def _inspect(home, run_id, *, evidence_only=False, document=False, citations=Non
         **_counts(row["goal"], goals, meta.get("targets", {}), items, held, integrity),
     )
     if document:
+        from .delivery_tools import proof_calls
+        from .paper_report import bind_calls
+
         # Only include public mathematical content from the selected scope.
         # No Owner handoff, original attachments, model logs or local paths.
         selected = _json(scope[0]).get("scope", {}) if scope else report.get("scope") or {}
@@ -738,7 +741,7 @@ def _inspect(home, run_id, *, evidence_only=False, document=False, citations=Non
             # Extract formal statements only from the checked source bytes,
             # never from a draft or a declaration supplied by the model.
             signature = negative.get(key)
-            if key in root_ids and files:
+            if files:
                 record = files.get(str(target.get("workspace")) + "/" + str(target.get("file")))
                 if record:
                     raw = _bytes(record[0])
@@ -747,6 +750,7 @@ def _inspect(home, run_id, *, evidence_only=False, document=False, citations=Non
                     signature = _signature(raw.decode("utf8"), target.get("decl"))
             branches[key] = dict(
                 statement=_statement(goal.get("statement")),
+                short_name=_visible(goal.get("short_name"), 140),
                 status=status,
                 signature=signature,
                 kind=goal.get("kind"),
@@ -755,6 +759,13 @@ def _inspect(home, run_id, *, evidence_only=False, document=False, citations=Non
                 steps=_route(goal).get("steps", []),
                 children=children,
             )
+        if not integrity and items and _matches_commission(report, scope):
+            # Missing ledgers on a legacy receipt permit a summary, never inferred calls.
+            try:
+                checked = proof_calls(roots, run_id)
+            except (RunError, KeyError, TypeError, OSError, ValueError, ProofError):
+                checked = {}
+            bind_calls(branches, items, goals, meta.get("targets", {}), checked, negative)
         result["branches"] = branches
     cites = result.get("citations", [])
     note = (result.get("proof_note") or result.get("counterexample_note")) if document or exporting else None
@@ -788,48 +799,24 @@ def _reports(result, items, *, document=False):
         for k, v in result.items()
         if k not in ("workspace", "question_key", "environment_key", "archived", "favorite", "branches")
     }
-    _, label = delivery_status(result)
-    rows = []
-    lines = [
-        f"# {summary.get('title') or 'Tenon'} 交付报告",
-        "",
-        f"**{label}**　`{result['id']}`",
-        *([f"创建于 {result['created_local']}"] if result.get("created_local") else []),
-        "",
-        "核验范围为 Lean 代码与证明依赖，原文对应关系需另行确认。",
-    ]
-    if result.get("integrity") and result.get("export_error"):
-        lines += ["", result["export_error"]]
-    if result.get("stop_reason"):
-        lines += ["", result["stop_reason"]]
-    anchors = {}
-    if result.get("proof_note") and not document:
-        from .tex_report import render_note
+    from .paper_report import compose
+    from .report_markup import markdown_paper
 
-        labels = result.get("note_labels", {})
-        anchors = {row["goal"]: str(i) for i, row in enumerate(items, 1) if row["goal"] in labels}
-        note = render_note(result["proof_note"], result["id"], anchors, labels, markdown=True)
-        lines += ["", "## 交付说明", "", note]
-    if result.get("reuse"):
-        lines += ["", "## 旧证明复用", ""]
-        modes = {
-            "prefer": "优先复用",
-            "required": "必须复用",
-            "direct": "必须直接调用",
-            "exclude": "禁止复用",
-        }
-        used = {"direct": "直接调用", "indirect": "间接调用", "unused": "未调用"}
-        for check in result["reuse"]:
-            lines.append(
-                f"- `{check['decl']}`　{modes.get(check['mode'], '')} · {used.get(check['usage'], '待核对')}"
-            )
-    if result.get("reuse_error"):
-        lines += ["", result["reuse_error"]]
-    lines += ["", "## 目标与依赖", ""]
-    names = {"proved": "已证明", "refuted": "已证伪", "blocked": "受阻", "pending": "未完成"}
+    rows = []
     for item in items:
         status = item["status"] if not result["integrity"] else "review"
         evidence = item.get("evidence") or {}
+        branch = (result.get("branches") or {}).get(item["goal"], {})
+        # A plan binding alone cannot certify a partial delivery. An accepted
+        # legacy delivery may lack direct calls but has its own integrity check.
+        if (
+            status in ("proved", "refuted")
+            and not (result.get("accepted") and status == "proved")
+            and not branch.get("checked")
+        ):
+            status = "review"
+        if status == "review" or not isinstance(evidence, dict):
+            evidence = {}
         file, root = evidence.get("file"), str(evidence.get("proof")).partition("#")[0]
         if _safe_name(root) and _safe_name(file):
             file = root + "/" + file
@@ -842,17 +829,18 @@ def _reports(result, items, *, document=False):
             status=status,
             reason=_visible(item.get("reason")),
             draft_note=item.get("draft_note"),
-            preset_calls=item.get("preset_calls", []),
+            preset_calls=item.get("preset_calls", []) if status != "review" else [],
             declaration=_visible(evidence.get("decl")),
             file=file if _safe_name(file) else None,
             calls=[_visible(d) for d in evidence.get("calls", []) if isinstance(d, str)],
+            imports=[_visible(d) for d in evidence.get("imports", []) if isinstance(d, str)],
             dependencies=[
                 _visible(d["decl"])
                 for d in evidence.get("dependencies", [])
                 if isinstance(d, dict) and isinstance(d.get("decl"), str)
             ],
         )
-        signature = (result.get("branches") or {}).get(item["goal"], {}).get("signature")
+        signature = branch.get("signature")
         if signature:
             match = re.search(r"(?:对应\s*Lean\s*定理为\s*)?\x60([^\x60]+)\x60[。.]?\s*$", entry["statement"])
             if match and match[1].split() == signature.split():
@@ -861,38 +849,29 @@ def _reports(result, items, *, document=False):
         if tag:
             entry["display_id"] = tag
         rows.append(entry)
-        target = anchors.get(item["goal"])
-        anchor = f'<a id="node{target}"></a>' if target else ""
-        lines.append(
-            f"- {anchor}**{tag + ' · ' if tag else ''}{names.get(status, '待复核')}**　{entry['statement']}"
-        )
-        for key, title in (
-            ("source", "原文"),
-            ("via", "原证明路线"),
-            ("steps", "路线步骤"),
-            ("declaration", "声明"),
-            ("file", "文件"),
-            ("calls", "直接调用"),
-            ("preset_calls", "实际调用的预设声明"),
-            ("draft_note", "已有草稿"),
-            ("dependencies", "依赖声明"),
-            ("reason", "原因"),
-        ):
-            value = entry[key]
-            if key == "steps":
-                for index, step in enumerate(value, 1):
-                    lines.append(f"    {index}. {step}")
-            elif value:
-                lines.append(f"  - {title}　{'、'.join(value) if isinstance(value, list) else value}")
-    if not rows:
-        lines.append("尚无可读取的目标清单。")
-    if result.get("citations"):
-        lines += ["", "## 关联资料索引", ""]
-        for cite in result["citations"]:
-            end = "" if cite["start"] == cite["end"] else "–" + str(cite["end"])
-            label = " · ".join([cite.get("claim_label") or cite["goal"], cite["title"], cite["source"]])
-            label = re.sub(r"([\\\x60*_{}\[\]()<>!|#])", r"\\\1", " ".join(label.split()))
-            lines.append(f"- {label} · 第 {cite['start']}{end} 行")
+    data = dict(summary, items=rows)
+    if any(row["status"] == "review" for row in rows):
+        data.pop("verdict", None)
+        data.pop("counterexample_note", None)
+    data["article"] = compose(data, result.get("branches", {}))
+    if document:
+        return data
+    lines = markdown_paper(data)
+    if result.get("reuse"):
+        lines += ["", "## 旧证明复用", ""]
+        modes = {
+            "prefer": "优先复用",
+            "required": "必须复用",
+            "direct": "必须直接调用",
+            "exclude": "禁止复用",
+        }
+        used = {"direct": "直接调用", "indirect": "间接调用", "unused": "未调用"}
+        for check in result["reuse"]:
+            lines.append(
+                f"- `{check['decl']}`　{modes.get(check['mode'], '')}（{used.get(check['usage'], '待核对')}）"
+            )
+    if result.get("reuse_error"):
+        lines += ["", result["reuse_error"]]
     lines += ["", "## 运行记录", "", "| 指标 | 数值 |", "| --- | ---: |"]
     for key, title in (
         ("targets", "委托目标"),
@@ -942,13 +921,27 @@ def _reports(result, items, *, document=False):
             "使用 `lean-toolchain` 指定的工具链运行 `lake build`。首次构建可能需要下载锁定版本的依赖。"
             "构建只检查 Lean 工程，Tenon 的验收记录保留在原项目中。",
         ]
-    data = dict(summary, items=rows)
-    if document:
-        return data
     return {
         "delivery.md": "\n".join(lines) + "\n",
         "delivery.json": json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False),
     }
+
+
+def _validate_export(result, expected_revision, expected_fingerprint):
+    if (expected_revision is not None or expected_fingerprint is not None) and (
+        type(expected_revision) is not int
+        or expected_revision != result.get("revision", 1)
+        or expected_fingerprint != result["delivery_fingerprint"]
+    ):
+        raise RunError("交付内容已变化，请重新打开导出")
+
+
+def preview(home, run_id, *, expected_revision, expected_fingerprint):
+    if not expected_fingerprint:
+        raise RunError("请重新打开导出")
+    result, items, _ = _inspect(home, run_id, document=True)
+    _validate_export(result, expected_revision, expected_fingerprint)
+    return _reports(result, items, document=True)["article"]
 
 
 def export(home, run_id, kind, *, citations=None, expected_revision=None, expected_fingerprint=None):
@@ -966,16 +959,11 @@ def export(home, run_id, kind, *, citations=None, expected_revision=None, expect
     result, items, files = _inspect(
         home,
         run_id,
-        document=document,
+        document=document or output in ("report", "bundle"),
         citations=set(citations) if citations else None,
         exporting=output in ("report", "bundle"),
     )
-    if (expected_revision is not None or expected_fingerprint is not None) and (
-        type(expected_revision) is not int
-        or expected_revision != result.get("revision", 1)
-        or expected_fingerprint != result["delivery_fingerprint"]
-    ):
-        raise RunError("交付内容已变化，请重新打开导出")
+    _validate_export(result, expected_revision, expected_fingerprint)
     if output in ("project", "readable", "bundle", "full") and not result["can_export"]:
         raise RunError(result["export_error"])
     if kind == "readable":

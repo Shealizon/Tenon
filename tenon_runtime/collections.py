@@ -212,9 +212,22 @@ def example_links(data):
     return dict(group=group["id"] if group else "", ids=ids)
 
 
+def _order(data):
+    """Keep creation order intact, including when a group is added or dissolved."""
+    ids = [g["id"] for g in data["groups"]]
+    existing = set(ids)
+    ordered = list(dict.fromkeys(k for k in data.get("order", ()) if k in existing))
+    seen = set(ordered)
+    return ordered + [k for k in ids if k not in seen]
+
+
 def _public(data):
     result = {k: data[k] for k in ("version", "groups", "members")}
     result["examples"] = example_links(data)
+    result["order"] = _order(data)
+    # The unassigned section is a view. It must never become a membership ID.
+    result["unassigned_at"] = data.get("unassigned_at", len(result["order"]))
+    result["sort"] = data.get("sort", "recent")
     if data.get("undo"):
         result["undo"] = data["undo"]["id"]
     return result
@@ -227,7 +240,7 @@ def dispatch(home, data):
     action = data.get("action")
     if action == "list":
         return overview(home) if data.get("usage") else _public(read(home))
-    if action not in ("save", "dissolve", "move", "undo") or type(data.get("version")) is not int:
+    if action not in ("save", "dissolve", "move", "undo", "sort") or type(data.get("version")) is not int:
         raise RunError(INVALID)
     moves = data.get("moves", [])
     fresh = data.get("create", [])
@@ -256,17 +269,67 @@ def dispatch(home, data):
             raise RunError(STALE)
         groups, members = state["groups"], state["members"]
         existing = {g["id"]: g for g in groups}
+        if action == "sort":
+            mode = data.get("sort")
+            if mode not in ("recent", "size", "name", "custom"):
+                raise RunError(INVALID)
+            if "unassigned_at" in data and "order" not in data:
+                raise RunError(INVALID)
+            if "order" in data:
+                ids = data["order"]
+                if (
+                    mode != "custom"
+                    or not isinstance(ids, list)
+                    or len(ids) != len(existing)
+                    or any(not isinstance(key, str) for key in ids)
+                    or set(ids) != set(existing)
+                ):
+                    raise RunError(INVALID)
+                previous = dict(
+                    id=uuid4().hex,
+                    groups=groups,
+                    members=members,
+                    order=_order(state),
+                    sort=state.get("sort", "recent"),
+                )
+                position = data.get("unassigned_at", state.get("unassigned_at", len(ids)))
+                if type(position) is not int or not 0 <= position <= len(ids):
+                    raise RunError(INVALID)
+                previous["unassigned_at"] = state.get("unassigned_at", len(ids))
+                state.update(order=ids, undo=previous)
+                if position == len(ids):
+                    state.pop("unassigned_at", None)
+                else:
+                    state["unassigned_at"] = position
+            state["sort"] = mode
+            state["version"] += 1
+            return _public(state)
         if action == "undo":
             last = state.get("undo", {})
             if not last or last["id"] != data.get("undo"):
                 raise RunError(STALE)
             _bump(state)
             state.update(groups=last["groups"], members=last["members"])
+            if "order" in last:
+                state["order"] = last["order"]
+            if "unassigned_at" in last:
+                if last["unassigned_at"] == len(last["groups"]):
+                    state.pop("unassigned_at", None)
+                else:
+                    state["unassigned_at"] = last["unassigned_at"]
+            if "sort" in last:
+                state["sort"] = last["sort"]
             if "imports" in last:
                 state["imports"] = last["imports"]
         else:
             links = example_links(state)
-            previous = dict(id=uuid4().hex, groups=groups.copy(), members=members.copy())
+            previous = dict(
+                id=uuid4().hex,
+                groups=groups.copy(),
+                members=members.copy(),
+                order=_order(state),
+                unassigned_at=state.get("unassigned_at", len(groups)),
+            )
             _bump(state)
             if action == "save":
                 fields = _clean(data)
@@ -306,7 +369,14 @@ def dispatch(home, data):
             if "imports" in state and (not links["group"] or not example_links(state)["group"]):
                 previous["imports"] = state.pop("imports")
                 state["exampleHistory"] = links["ids"]
+            if "unassigned_at" in state:
+                keep = set(_order(state))
+                state["unassigned_at"] = sum(
+                    key in keep for key in previous["order"][: previous["unassigned_at"]]
+                )
             state["undo"] = previous
+        if "order" in state:
+            state["order"] = _order(state)
     return _public(state)
 
 

@@ -1,6 +1,7 @@
 """Single-writer JSON state and append-only evidence for a small local run."""
 
 from collections import deque
+from contextlib import nullcontext
 import hashlib
 import json
 import subprocess
@@ -255,16 +256,19 @@ class Store:
             raise ValueError("Expected an initialized workspace and a command")
         started = monotonic()
         try:
-            proc = subprocess.run(
-                argv,
-                cwd=self.root,
-                text=True,
-                encoding="utf-8",
-                input=source,
-                errors="replace",
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-            )
+            from .host_resources import reserve
+
+            with reserve("lean") if Path(argv[0]).name in ("lake", "lean") else nullcontext():
+                proc = subprocess.run(
+                    argv,
+                    cwd=self.root,
+                    text=True,
+                    encoding="utf-8",
+                    input=source,
+                    errors="replace",
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                )
         except OSError as exc:
             proc = subprocess.CompletedProcess(argv, 127, str(exc))
         duration = round(1000 * (monotonic() - started))

@@ -17,18 +17,18 @@
 
 在 Mac 或终端上可以直接[快速配置](#快速配置)。想先看看证明图，可以[打开三维挂谷回放](https://shealizon.github.io/Tenon-Panel/examples/kakeya/?opening=home&play=1&lang=zh-CN)。
 
-## 0.23.0 主要变化
+## 0.23.1 主要变化
 
-- 单个任务受阻后，调度器会检查其他可推进的工作。判断整个项目是否停滞时，记录不同失败候选的数量和执行者实际工作时间。
-- 执行者可先试检改动，再决定是否保存。长稿支持分页回读，整份替换多文件稿需要按当前输入确认。
-- 子命题经核验证伪后，结果会返回给调用方。交付报告单独判断用户委托的目标是否已证伪。
-- 更新等待说明时，系统会先核对已证结论的实际依赖。对于满足复用条件的大批量核验，可以保留已有结果。输入变化或证据不全时重新核验。
+- macOS 上的多个项目共享资源队列。模型请求总上限可设为 1–16，单项目上限仍为 1–8。准备环境时逐项放行，内存或文件资源紧张时限制新请求，恢复后逐步增加名额。
+- Codex 在模型请求发出前读取配置遇到内部错误时，可重连一次。准备阶段的错误会按原因分类。
+- 文献检索最多返回十个候选，按需读取全文。确认创建时核对所选资料版本，避免把其他候选带入项目。
+- 整理项目时可以保存分组次序。报告按已核实的引用组织证明依赖，区分保存记录与当前核验状态。
 
-详见[停滞与等待判定](docs/RuntimeProgress.zh-CN.md)和[工具接口](docs/API.md)。使用桌面界面时请配套安装 0.23.0 面板。
+详见[停滞与等待判定](docs/RuntimeProgress.zh-CN.md)和[工具接口](docs/API.md)。使用桌面界面时请配套安装 0.23.1 面板。
 
 ## 性能与资源消耗
 
-下方为早期版本的实测记录。0.23.0 尚未按这套方案复测。
+下方为早期版本的实测记录。0.23.1 尚未按这套方案复测。
 
 我选了四道不同规模的列表题，每道题跑 6 次。**24 次都在预算内交付，并通过独立 Lean 核验。** 下表给出每次证明的平均消耗，内存取每组测得的最高值。
 
@@ -88,12 +88,12 @@
 
 ## 快速配置
 
-[下载 Windows 套件、Apple 芯片 Mac 应用或离线安装包](https://github.com/Shealizon/Tenon-Panel/releases/tag/v0.23.0)。升级前请暂停运行、关闭旧面板并备份工作区。保留原版本，以便需要时恢复。
+[下载 Windows 套件、Apple 芯片 Mac 应用或离线安装包](https://github.com/Shealizon/Tenon-Panel/releases/tag/v0.23.1)。升级前请暂停运行、关闭旧面板并备份工作区。保留原版本，以便需要时恢复。
 
-**通过 PyPI 安装。** 在新建并激活的 Python 虚拟环境中运行以下命令。它会同时安装[面板](https://pypi.org/project/tenon-panel/0.23.0/)和[内核](https://pypi.org/project/tenon-lean/0.23.0/)。仅使用命令行时可单独安装 `tenon-lean==0.23.0`。
+**通过 PyPI 安装。** 在新建并激活的 Python 虚拟环境中运行以下命令。它会同时安装[面板](https://pypi.org/project/tenon-panel/0.23.1/)和[内核](https://pypi.org/project/tenon-lean/0.23.1/)。仅使用命令行时可单独安装 `tenon-lean==0.23.1`。
 
 ```sh
-python -m pip install "tenon-panel[core]==0.23.0"
+python -m pip install "tenon-panel[core]==0.23.1"
 tenon-panel
 ```
 
@@ -101,15 +101,15 @@ tenon-panel
 
 首次核验证明需要 Lean 4。请在设置中检查环境。下载缺少的工具链或 Mathlib 需要联网。
 
-**使用面板。** 在搭载 Apple 芯片的 Mac 上，打开桌面包里的 **Tenon.app**。在 macOS 或 Linux 上，也可以用 [uv](https://docs.astral.sh/uv/getting-started/installation/) 启动本地安装包。在解压后的 **0.23.0** 目录运行以下命令。
+**使用面板。** 在搭载 Apple 芯片的 Mac 上，打开桌面包里的 **Tenon.app**。在 macOS 或 Linux 上，也可以用 [uv](https://docs.astral.sh/uv/getting-started/installation/) 启动本地安装包。在解压后的 **0.23.1** 目录运行以下命令。
 
 ```sh
-uvx --offline --no-index --find-links ./wheels tenon-panel@0.23.0
+uvx --offline --no-index --find-links ./wheels tenon-panel@0.23.1
 ```
 
 在浏览器里检查 Lean 环境、选择模型并保存新项目的运行偏好。长期使用可参考[面板的 uv 与 Homebrew 安装说明](https://github.com/Shealizon/Tenon-Panel/blob/main/README.zh-CN.md#安装)。在同一环境装好核心与面板后，运行 `tenon` 就能打开工作区。`tenon desktop --status` 可以找回面板地址。
 
-**Windows 10/11 x64。** 使用 Python 3.12 或更新版本。桌面包解压后双击 `Start.cmd`，用 `Check.cmd` 做独立检查。仅使用核心时，在 PowerShell 中运行 `py -3 -m pip install tenon-lean==0.23.0`，然后执行 `tenon project list --json`。安装 Lean 工具链后可核验证明。Mathlib 还需要 Git。Windows 凭据管理器和临时密钥均由[核心管理](docs/Credentials.md)。
+**Windows 10/11 x64。** 使用 Python 3.12 或更新版本。桌面包解压后双击 `Start.cmd`，用 `Check.cmd` 做独立检查。仅使用核心时，在 PowerShell 中运行 `py -3 -m pip install tenon-lean==0.23.1`，然后执行 `tenon project list --json`。安装 Lean 工具链后可核验证明。Mathlib 还需要 Git。Windows 凭据管理器和临时密钥均由[核心管理](docs/Credentials.md)。
 
 **只使用核心。** 后面的示例需要源码仓库里的脚本。在 macOS 或 Linux 上准备 Git、Python 3.9 及以上版本和 [Elan](https://github.com/leanprover/elan)。运行以下命令，保持这个终端的虚拟环境处于激活状态。
 
@@ -174,7 +174,7 @@ tenon delivery show --run "$id" --json
 
 **第四步，查看结果。** 交付记录中出现 `"accepted": true` 就表示整体验收通过。如果运行暂停，用 `tenon status --run "$id"` 查看原因。重新打开终端后，可以用 `tenon list` 找回运行 ID。
 
-在 [Tenon Panel 0.23.0](https://github.com/Shealizon/Tenon-Panel/blob/main/README.zh-CN.md#核对交付结果) 中打开「交付 → 公理审计」，可查看每项结果传递依赖的公理，导出 JSON 报告。Owner 是否生成交付说明不影响 Lean 核验结果。
+在 [Tenon Panel 0.23.1](https://github.com/Shealizon/Tenon-Panel/blob/main/README.zh-CN.md#核对交付结果) 中打开「交付 → 公理审计」，可查看每项结果传递依赖的公理，导出 JSON 报告。Owner 是否生成交付说明不影响 Lean 核验结果。
 
 | 你想做的事 | 命令 |
 | --- | --- |

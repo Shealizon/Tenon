@@ -17,18 +17,18 @@
 
 For a terminal or a Mac, see [Quick setup](#quick-setup). To try the proof graph right away, [open the Kakeya replay](https://shealizon.github.io/Tenon-Panel/examples/kakeya/?opening=home&play=1&lang=en).
 
-## Changes in 0.23.0
+## Changes in 0.23.1
 
-- A blocked task no longer ends the whole run on its own. The scheduler rechecks other work and records the distinct failed candidates and active prover time behind a stall decision.
-- A prover can check a proposed edit before saving it. Long drafts can be read in pages. Replacing a multi-file draft requires confirmation tied to the current inputs.
-- A verified refutation of a subgoal goes back to its callers. The delivery report distinguishes it from a refutation of the requested result.
-- When only a wait explanation changes, large verification batches can reuse existing results after checking their dependencies. Changed inputs or incomplete evidence trigger a fresh check.
+- Projects under one macOS user share a resource queue. Set a combined limit of 1–16 model requests while keeping each project at 1–8. Environment setup runs one at a time. Admission slows under memory or file pressure and recovers gradually.
+- If Codex reports an internal configuration read error before sending a model request, Tenon can reconnect once. Setup diagnostics now distinguish failure categories.
+- Paper search returns up to ten candidates. Fetch full text on demand and start a project with the selected document versions.
+- Collections remember their order. Reports follow verified dependencies and distinguish saved results from current verification.
 
-See [runtime decisions](docs/RuntimeProgress.zh-CN.md) and the [tool contract](docs/API.md) in Chinese. Install the matching 0.23.0 Panel if you use the desktop interface.
+See [runtime decisions](docs/RuntimeProgress.zh-CN.md) and the [tool contract](docs/API.md) in Chinese. Install the matching 0.23.1 Panel if you use the desktop interface.
 
 ## Performance and resource usage
 
-The following measurements come from earlier builds. They do not measure 0.23.0.
+The following measurements come from earlier builds. They do not measure 0.23.1.
 
 I ran four list theorems of increasing scope six times each. **All 24 runs passed independent Lean checks within budget.** The table shows the mean per run and the highest sampled memory use in each group.
 
@@ -88,12 +88,12 @@ In a separate four-workspace test, changing when the root proof started raised f
 
 ## Quick setup
 
-[Download the Windows kit, Apple silicon app or offline installer](https://github.com/Shealizon/Tenon-Panel/releases/tag/v0.23.0). Before upgrading, pause active work, close the old panel and back up the workspace. Keep the previous version for recovery.
+[Download the Windows kit, Apple silicon app or offline installer](https://github.com/Shealizon/Tenon-Panel/releases/tag/v0.23.1). Before upgrading, pause active work, close the old panel and back up the workspace. Keep the previous version for recovery.
 
-**Install from PyPI.** Run these commands in a new, activated Python virtual environment to install both [Panel](https://pypi.org/project/tenon-panel/0.23.0/) and [Core](https://pypi.org/project/tenon-lean/0.23.0/). For the CLI alone, install `tenon-lean==0.23.0`.
+**Install from PyPI.** Run these commands in a new, activated Python virtual environment to install both [Panel](https://pypi.org/project/tenon-panel/0.23.1/) and [Core](https://pypi.org/project/tenon-lean/0.23.1/). For the CLI alone, install `tenon-lean==0.23.1`.
 
 ```sh
-python -m pip install "tenon-panel[core]==0.23.0"
+python -m pip install "tenon-panel[core]==0.23.1"
 tenon-panel
 ```
 
@@ -101,15 +101,15 @@ Run `tenon --version` to confirm the installed Core version.
 
 Check your environment in Settings before verifying a proof. Verification requires Lean 4. Downloading a missing toolchain or Mathlib requires network access.
 
-**With the panel.** On a Mac with Apple silicon, open **Tenon.app** in the desktop bundle. On macOS or Linux, you can launch the panel from the local wheels with [uv](https://docs.astral.sh/uv/getting-started/installation/). Run this in the extracted **0.23.0** directory.
+**With the panel.** On a Mac with Apple silicon, open **Tenon.app** in the desktop bundle. On macOS or Linux, you can launch the panel from the local wheels with [uv](https://docs.astral.sh/uv/getting-started/installation/). Run this in the extracted **0.23.1** directory.
 
 ```sh
-uvx --offline --no-index --find-links ./wheels tenon-panel@0.23.0
+uvx --offline --no-index --find-links ./wheels tenon-panel@0.23.1
 ```
 
 The setup page checks Lean, lets you choose a model and saves defaults for new projects. [Tenon Panel](https://github.com/Shealizon/Tenon-Panel#installation) covers installation with uv and Homebrew. If both packages are installed in the same environment, run `tenon` to open the workspace. Run `tenon desktop --status` to retrieve its address.
 
-**Windows 10/11 x64.** Install 64-bit Python 3.12 or newer. In the extracted desktop kit, open `Start.cmd` to launch the panel or `Check.cmd` for isolated checks. For Core alone, run `py -3 -m pip install tenon-lean==0.23.0` in PowerShell, then `tenon project list --json`. Install Lean for proof checking and Git for Mathlib. Core manages [system and session credentials](docs/Credentials.md).
+**Windows 10/11 x64.** Install 64-bit Python 3.12 or newer. In the extracted desktop kit, open `Start.cmd` to launch the panel or `Check.cmd` for isolated checks. For Core alone, run `py -3 -m pip install tenon-lean==0.23.1` in PowerShell, then `tenon project list --json`. Install Lean for proof checking and Git for Mathlib. Core manages [system and session credentials](docs/Credentials.md).
 
 **Core only.** For the example scripts below, use this source checkout on macOS or Linux. You need Git, Python 3.9+ and [Elan](https://github.com/leanprover/elan). Keep the virtual environment active while you work through the examples.
 
@@ -174,7 +174,7 @@ tenon delivery show --run "$id" --json
 
 **4. Read the result.** Look for `"accepted": true` in the delivery record. If the run paused, `tenon status --run "$id"` shows why. To find the ID again later, run `tenon list`.
 
-In [Tenon Panel 0.23.0](https://github.com/Shealizon/Tenon-Panel#check-the-results), open **Delivery → Axiom audit** to inspect the transitive axioms behind each result and export a JSON report. Lean verification is independent of the Owner’s delivery note.
+In [Tenon Panel 0.23.1](https://github.com/Shealizon/Tenon-Panel#check-the-results), open **Delivery → Axiom audit** to inspect the transitive axioms behind each result and export a JSON report. Lean verification is independent of the Owner’s delivery note.
 
 | Next step | Command |
 | --- | --- |

@@ -102,7 +102,7 @@ def add_commands(add, tools, base):
         if group == "purge":
             field(cmd, "id", "job")
     for verb in ("axioms", "note"):
-        cmd = options(tools["delivery"].add_parser(verb, parents=[base], help="交付核验 · " + verb))
+        cmd = options(tools["delivery"].add_parser(verb, parents=[base], help="交付核验 " + verb))
         cmd.set_defaults(operation=verb)
         if verb == "note":
             field(cmd, "fingerprint")
@@ -124,7 +124,7 @@ def add_commands(add, tools, base):
         "batch_retry",
         "manage",
     ):
-        cmd = options(tools["reference"].add_parser(verb, parents=[base], help="工作区资料 · " + verb))
+        cmd = options(tools["reference"].add_parser(verb, parents=[base], help="工作区资料 " + verb))
         cmd.set_defaults(operation=verb)
         if verb == "upload":
             cmd.add_argument("--file", type=Path, required=True)

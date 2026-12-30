@@ -16,11 +16,12 @@ from pathlib import Path
 import re
 import stat
 import subprocess
-from threading import Lock, RLock
+from threading import Lock, RLock, Thread, Event
 from time import monotonic
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
+from tenon import host_resources
 from tenon.hot import Server
 from tenon.portable import open_local
 from .declarations import _DECL, _masked, module_imports, module_name
@@ -389,6 +390,9 @@ class LeanTools:
         self.timeout = timeout
         self.cancel = cancel
         self._servers = {}
+        self._permit = None
+        self._expiry = None
+        self._idle_since = 0
         self._cold = {}
         self._keep_failed = False
         self._lock = RLock()
@@ -399,6 +403,14 @@ class LeanTools:
         # here: that query may itself need a project read guard.
         return self._keep_failed
 
+    def _release(self):
+        if self._expiry is not None:
+            self._expiry.set()
+            self._expiry = None
+        if self._permit is not None:
+            self._permit.close()
+            self._permit = None
+
     def close(self, *, reason="closed"):
         with self._lock:
             self._keep_failed = False
@@ -406,6 +418,27 @@ class LeanTools:
                 entry["server"].close()
                 self._cold[key] = ("released", reason)
             self._servers.clear()
+            self._release()
+
+    def _expire(self, done):
+        # A warm editor still consumes memory. Retain it only while idle
+        # capacity exists. Never interrupt an active request or a new lease.
+        while not done.wait(1):
+            with self._lock:
+                if self._expiry is not done:
+                    return
+                try:
+                    info = host_resources.status()
+                    release = (
+                        info["waiting"]["lean"] or info["reason"] != "normal"
+                        or info["active"]["lean"] > info["lean_limit"]
+                        or monotonic() - self._idle_since >= 30
+                    )
+                except (OSError, ValueError):
+                    release = True
+                if release:
+                    self.close(reason="host")
+                    return
 
     def _remaining(self, start):
         if self.cancel is not None and self.cancel.is_set():
@@ -430,6 +463,32 @@ class LeanTools:
             raise LeanError(str(exc)) from exc
 
     def _document(self, root, file, text, start, *, method=None, position=None, probe=False, revision=None):
+        opts = dict(method=method, position=position, probe=probe, revision=revision)
+        if not host_resources.ENABLED:
+            return self._query(root, file, text, start, **opts)
+        with self._lock:
+            if self._servers and (root, probe) not in self._servers:
+                self.close(reason="host")
+            if self._permit is None:
+                queued = monotonic()
+                self._permit = host_resources.acquire(
+                    "lean", cancelled=self.cancel.is_set if self.cancel is not None else None
+                )
+                start += monotonic() - queued
+            try:
+                return self._query(root, file, text, start, **opts)
+            finally:
+                self._idle_since = monotonic()
+                if not self._servers:
+                    self._release()
+                elif self._expiry is None:
+                    self._expiry = Event()
+                    try:
+                        Thread(target=self._expire, args=(self._expiry,), daemon=True).start()
+                    except RuntimeError:
+                        self.close(reason="host")
+
+    def _query(self, root, file, text, start, *, method, position, probe, revision):
         path = _source(root, file, "project", draft=True)
         lines = text.replace("\r\n", "\n").split("\n")
         if method:
@@ -534,7 +593,7 @@ class LeanTools:
             if not probe:
                 for d in diagnostics:
                     if d["severity"] == "warning" and d["message"].strip() == "declaration uses `sorry`":
-                        d.update(severity="error", message="declaration uses `sorry` · 请补全策略留下的目标")
+                        d.update(severity="error", message="declaration uses `sorry`\n请补全策略留下的目标")
             ok = not any(d["severity"] == "error" for d in diagnostics)
             self._keep_failed = not probe and not ok
             data = dict(

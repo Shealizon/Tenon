@@ -187,7 +187,7 @@ def check_signature(target):
     def error(pos, message):
         line = text.count("\n", 0, pos) + 1
         column = pos - text.rfind("\n", 0, pos)
-        raise ProofError(f"{target['decl']} 第 {line} 行第 {column} 列 · {message}")
+        raise ProofError(f"{target['decl']} 第 {line} 行第 {column} 列\n{message}")
 
     stack = []
     in_result = False

@@ -535,7 +535,7 @@ class MonitorDataTests(unittest.TestCase):
                 [e["kind"] for e in view["task_prefix"]],
                 ["doctor_requested", "task_queued", "model_request", "model_result"],
             )
-            self.assertEqual(view["task_prefix"][0]["data"]["detail"], "Main.seed · 13:702")
+            self.assertEqual(view["task_prefix"][0]["data"]["detail"], "Main.seed（13:702）")
             self.assertEqual(view["events"][0]["data"]["decision"], "defer")
             self.assertNotIn("private", str(view))
             self.event("task_finished", "doctor:b", **props)

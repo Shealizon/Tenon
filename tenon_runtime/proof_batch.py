@@ -475,7 +475,7 @@ class ProofBatch:
                 self._deliver("已完成的草稿送独立核验", clean)
             if remaining:
                 errors = [
-                    f"{k} · {diagnostic_excerpt(v[0]['message'])}"
+                    f"{k}\n{diagnostic_excerpt(v[0]['message'])}"
                     for k, v in self.previous_errors.items()
                     if v
                 ]

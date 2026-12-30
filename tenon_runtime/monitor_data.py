@@ -336,6 +336,10 @@ _FAILURE = (
         ),
     ),
     ("quota", re.compile(r"模型服务额度受限|usage_limit|insufficient_quota|额度已用完", re.I)),
+    ("client-config", re.compile(r"Codex rejected config/read \(api_error\)|\(client_config\)", re.I)),
+    ("model-service", re.compile(r"模型服务异常，已停止新请求|\(api_error\)", re.I)),
+    ("environment-import", re.compile(r"Mathlib 导入失败")),
+    ("resources", re.compile(r"系统文件或内存资源不足|当前进程文件余量不足|本机资源仍在占用|too many open files|\(resources\)", re.I)),
     ("storage", re.compile(r"磁盘空间不足|no space left on device|ENOSPC", re.I)),
     ("io", re.compile(r"disk i/o error|磁盘读写|读写磁盘失败|无法写入运行记录|磁盘读写错误", re.I)),
     ("check-timeout", re.compile(r"(?:Lean|核验|验证|编译).{0,10}(?:超时|timed out)", re.I)),
@@ -415,13 +419,77 @@ def _budget_near_limit(config):
     return False
 
 
-def list_runs(home: Path) -> list[dict]:
+def _catalog_outcome(folder, db, row, config):
+    """Opt-in target summary for the shelf. Do not read transcripts or reconstruct a timeline."""
+    from collections import Counter
+    from .graph import _live, project
+    from .monitor_library import _binding_stamp, delivery_current
+
+    review = {"review": True}
+    if row["state"] not in ("completed", "paused", "blocked"):
+        return None
+    commission = _commission(db)
+    receipt = _delivery(folder, row, commission)
+    if not receipt:
+        return review if row["state"] == "completed" else None
+    items, counts = receipt["items"], receipt["counts"]
+    keys = {item["goal"] for item in items}
+    if not keys or len(keys) != len(items):
+        return review
+    actual = Counter(item["status"] for item in items)
+    if set(actual) - {"proved", "refuted", "blocked", "pending"} or any(
+        type(counts.get(key, 0)) is not int or counts.get(key, 0) != actual[key]
+        for key in actual.keys() | counts.keys()
+    ):
+        return review
+    if row["state"] == "paused" and not receipt.get("refutation_record"):
+        return review if "refutation_record" in receipt else None
+    if db.execute("SELECT 1 FROM decisions WHERE state='pending' LIMIT 1").fetchone():
+        return review
+    if row["state"] == "blocked" and _stop_kind(row) != "project_blocks":
+        return None
+    # Incomplete reports cannot grant acceptance. Only use them to show a verified block.
+    if not receipt.get("accepted") and not receipt.get("all_answered"):
+        if row["state"] == "blocked" and counts.get("blocked"):
+            return {"counts": counts, "total": len(items)}
+        return None
+    stamp = _binding_stamp(folder / "project", config.get("plan"))
+    meta = _file(folder / "project", ".proof-project.json")
+    originals = {}
+    goals = _goals(folder, config.get("plan"), row["goal"], meta, originals=originals)
+    targets = meta.get("targets", {})
+    current = _delivery(folder, row, commission, goals=originals, targets=targets)
+    if not current or current != receipt:
+        return review
+    checked = {}
+    if not delivery_current(folder, config, meta, commission, checked=checked):
+        return review
+    inventory = (_json(commission["data"]).get("scope") or {}) if commission else {}
+    view = dict(id=row["id"], state=row["state"], goal=row["goal"], scope=inventory,
+                goals=goals, delivery=current, integrity=None)
+    valid, _, _ = _live(folder, config, meta, view, checked, originals)
+    if view.get("reference_scope") == "refresh" or stamp != _binding_stamp(folder / "project", config.get("plan")):
+        return review
+    project(view, targets, {}, current=valid, numbered=False)
+    status = _delivery_status(view, _delivery_boundary(db, row), True)
+    items = current["items"]
+    if status == "accepted":
+        if (keys != _delivery_inventory(view)
+                or current.get("reuse_error") or current.get("all_proved") is False
+                or any(i["status"] != "proved" or goals[i["goal"]]["proof_status"] != "proved" for i in items)):
+            return review
+    elif status != "refuted":
+        return review
+    return dict(counts=current["counts"], total=len(items))
+
+
+def list_runs(home: Path, *, outcomes=False) -> list[dict]:
     """A broken or concurrently removed run must not hide the other runs."""
     home = Path(home).expanduser().resolve()
     if (home / "runs").is_symlink():
         return []
     runs = []
-    for key in run_ids(home):
+    for key in (outcomes if isinstance(outcomes, set) else run_ids(home)):
         try:
             with _read(home, key) as (folder, db, row):
                 item = _summary(row)
@@ -434,6 +502,13 @@ def list_runs(home: Path) -> list[dict]:
                             receipt, _delivery_boundary(db, row)
                         )
                 config = _json(row.get("config"))
+                if outcomes:
+                    try:
+                        summary = _catalog_outcome(folder, db, row, config)
+                        if summary:
+                            item["outcome"] = summary
+                    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, RunError):
+                        item["outcome"] = {"review": True}
                 # A restored copy may carry both IDs. The last segment identifies
                 # the direct parent without looking up any other project.
                 parents = (config.get("duplicated_from"), config.get("restored_from"))
@@ -665,7 +740,7 @@ def _event(row):
         if isinstance(loc.get("decl"), str) and all(
             type(loc.get(k)) is int for k in ("source_line", "source_column")
         ):
-            result["detail"] = _visible(f"{loc['decl']} · {loc['source_line']}:{loc['source_column']}", 150)
+            result["detail"] = _visible(f"{loc['decl']}（{loc['source_line']}:{loc['source_column']}）", 150)
         elif isinstance(loc.get("module"), str):
             result["detail"] = _visible("导入 " + loc["module"], 150)
     if row["kind"] in ("model_request", "token_usage"):
@@ -693,7 +768,7 @@ def _event(row):
             if key in names and (n is None or type(n) is int):
                 val = "关闭" if n is None else f"{n:,}" + ("%" if key == "min_remaining_percent" else "")
                 parts.append(names[key] + " " + val)
-        result["detail"] = " · ".join(parts)
+        result["detail"] = "\n".join(parts)
         for field in ("previous", "changes"):
             if isinstance(data.get(field), dict):
                 result[field] = {
@@ -1288,6 +1363,26 @@ def _published(receipt, boundary):
     )
 
 
+def _delivery_inventory(view):
+    # A legacy project without a commission derives its inventory from the root.
+    inventory = (view.get("scope") or {}).get("items")
+    if inventory:
+        expected = {item["goal"] for item in inventory}
+    else:
+        expected, seen, queue = set(), set(), [view["goal"]]
+        while queue:
+            key = queue.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            goal = view["goals"].get(key, {})
+            if goal.get("kind") == "group":
+                queue.extend(goal.get("children") or [])
+            elif not goal.get("refutes"):
+                expected.add(key)
+    return expected
+
+
 def _delivery_status(view, boundary, source_current):
     """A closed delivery is independent of scheduler state and positive acceptance."""
     receipt = view.get("delivery") or {}
@@ -1310,22 +1405,7 @@ def _delivery_status(view, boundary, source_current):
         return "review"
     if view["state"] == "paused" and boundary is None:
         return "review"
-    # A legacy project without a commission derives its inventory from the root.
-    inventory = (view.get("scope") or {}).get("items")
-    if inventory:
-        expected = {item["goal"] for item in inventory}
-    else:
-        expected, seen, queue = set(), set(), [view["goal"]]
-        while queue:
-            key = queue.pop()
-            if key in seen:
-                continue
-            seen.add(key)
-            goal = view["goals"].get(key, {})
-            if goal.get("kind") == "group":
-                queue.extend(goal.get("children") or [])
-            elif not goal.get("refutes"):
-                expected.add(key)
+    expected = _delivery_inventory(view)
     if not expected or expected != {item["goal"] for item in receipt["items"]}:
         return "review"
     # graph.project has separately checked the actual positive and negative bindings.

@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import time
 
+from tenon.host_resources import resource_error
 from tenon.portable import private_dir
 
 if os.name == "nt":
@@ -681,7 +682,23 @@ class Codex:
 
     def _open_thread(self, thread_id, *, isolated=False):
         # TOML tables merge: mcp_servers={} does not erase existing entries.
-        config = self._rpc("config/read", {"cwd": str(self.cwd), "includeLayers": False})["config"]
+        params = {"cwd": str(self.cwd), "includeLayers": False}
+        try:
+            config = self._rpc("config/read", params)["config"]
+        except CodexError as exc:
+            if exc.category != "api_error":
+                raise
+            # This is a read before thread/start or turn/start. Reopen once
+            # within the original deadline. Never replay a model turn.
+            self.close()
+            self._remaining()
+            self._start()
+            try:
+                config = self._rpc("config/read", params)["config"]
+            except CodexError as retry:
+                if retry.category != "api_error":
+                    raise
+                raise CodexError("Codex rejected config/read", "client_config") from None
         web = bool(self.on_search)
         features = config.get("features") or {}
         if any(
@@ -990,8 +1007,10 @@ class Codex:
             raise CodexError(
                 "Codex executable or session directory unavailable", "client_unavailable"
             ) from None
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, MemoryError) as exc:
             self._abort()
+            if resource_error(exc):
+                raise CodexError("Local resources unavailable", "resources") from None
             raise CodexError("Codex transport or protocol failure") from None
         except BaseException:
             self._abort()
@@ -1009,5 +1028,7 @@ def read_rate_limits(executable, *, timeout=8, home=None):
             return _rate_windows(client._rpc("account/rateLimits/read", {"excludeResetCreditDetails": True}))
     except (FileNotFoundError, PermissionError):
         raise CodexError("Codex executable or session directory unavailable", "client_unavailable") from None
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, MemoryError) as exc:
+        if resource_error(exc):
+            raise CodexError("Local resources unavailable", "resources") from None
         raise CodexError("Codex account read failed", "transport") from None

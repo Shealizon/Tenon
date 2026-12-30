@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -10,6 +11,9 @@ from threading import Event
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
+
+from tenon import host_resources
 
 from tenon_runtime.runtime import Agents, Control, Halt
 from tenon_runtime.slots import model_slot, SlotsChanged
@@ -21,6 +25,26 @@ class ModelSlotsTests(unittest.TestCase):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.home = Path(folder.name).resolve()
+        # This suite deliberately holds all eight *workspace* tickets.
+        # Give it a private host queue (including the crash-test child).
+        if host_resources.ENABLED:
+            self.enterContext(patch.dict(os.environ, HOME=str(self.home)))
+            self.enterContext(
+                patch.object(
+                    host_resources,
+                    "_sample",
+                    return_value=dict(
+                        memory=24 << 30,
+                        files=90000,
+                        total=120000,
+                        nodes=100000,
+                        node_total=150000,
+                        pressure=1,
+                    ),
+                )
+            )
+            self.assertEqual(host_resources._root().parent.parent.parent, self.home)
+            host_resources.status(dict(lean=0, model=8, revision="initial"))
         self.leases = self.home / ".model-slots"
         self.db = Journal.new(self.home)
         config = dict(owner="llm", max_agents=1, max_turns=60)

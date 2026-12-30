@@ -1,6 +1,6 @@
 # Tenon 命令行
 
-适用于 `tenon-lean 0.23.0`。本文使用 macOS 或 Linux 终端。Python 客户端、工具参数和外部程序接手见 [Agent API](API.md)。
+适用于 `tenon-lean 0.23.1`。本文使用 macOS 或 Linux 终端。Python 客户端、工具参数和外部程序接手见 [Agent API](API.md)。
 
 | 目标 | 从这里开始 |
 | --- | --- |
@@ -257,6 +257,8 @@ tenon resume --run "$id" --json
 | `--lean-slots auto` | Lean 核验和草稿试检共用队列，按负载调节。可设 1–8，JSON 中 `0` 代表自动 |
 | `--attempts N` | 每个目标连续试证次数，默认 3 |
 | `--timeout N`、`--lean-timeout N` | 单次模型调用、单次核验命令的超时秒数，分别默认 300、1200 |
+
+macOS 上，同一用户的兼容内核共用本机资源队列。在面板的「设置 → 证明运行 → 本机共享资源」中，模型总并发可设为 1–16，未配置时为 4。单个项目仍受 `--max-agents` 和模型连接上限约束。Lean 总上限可设为自动或 1–8，环境准备一次放行一项。系统文件或内存资源紧张时，新的请求会排队。资源恢复后，调度器逐步增加名额。
 
 运行中可用 `tenon concurrency --run "$id" --max-agents 3 --lean-slots auto` 调整名额，用 `tenon mode --run "$id" --mode fast` 改变后续调度。策略在创建时选择。
 

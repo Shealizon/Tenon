@@ -105,7 +105,7 @@ from .report import save_review
 from .recovery import MISSING_MATHLIB, auto_checkpoint, diagnostic_file, inspect_run, require_ok
 from .route_wait import RouteBusy, RouteWait
 from .roles import builtin_prover, planner, worker_slots
-from .slots import MAX_SLOTS, SlotsChanged, model_slot
+from .slots import MAX_SLOTS, SlotsChanged, model_slot, project_scope
 from .scheduling import (
     DIRECT_TRIAL_TURNS,
     GROUP_CLAIMS,
@@ -299,6 +299,7 @@ class Agents:
         "authentication",
         "usage_limit",
         "model_unavailable",
+        "client_config",
         "client_unavailable",
         "unsupported_protocol",
     }
@@ -507,7 +508,8 @@ class Agents:
                     roles=dict(config.get("role_models", {}), default=config.get("model")),
                 ) as pricing,
                 model_slot(
-                    self.db.home, name.partition(":")[0], limit=lambda: self.limit, cancelled=check
+                    self.db.home, name.partition(":")[0], limit=lambda: self.limit, cancelled=check,
+                    scope=project_scope(self.db.id, config),
                 ) as index,
             ):
                 yield index, route, pricing
@@ -3716,7 +3718,7 @@ class Supervisor:
                         conflict=kind,
                         resource=resource,
                         status=status,
-                        detail=("解除等待" if timing else "等待") + " · " + resource,
+                        detail=("解除等待" if timing else "等待") + resource,
                         **timing,
                     )
 
@@ -4154,7 +4156,7 @@ class Supervisor:
         goals = [c["goal"] for c in candidates]
         key = "conflict:" + str(self.db.rows("SELECT max(id) AS n FROM events")[0]["n"] + 1)
         with self._task(self.agents.manager, "conflict", key):
-            self.db.event("conflict_detected", name=name, reason=f"声明冲突 · {name}", goals=goals)
+            self.db.event("conflict_detected", name=name, reason=f"声明 {name} 冲突", goals=goals)
             result = self.agents.turn(
                 self.agents.manager,
                 "conflict",
@@ -4171,7 +4173,7 @@ class Supervisor:
                 reason=message,
                 goals=goals,
                 task_id=key,
-                text=f"{name} · " + (f"保留 {keep} 送验" if keep else "全部退回") + "。" + message,
+                text=f"声明 {name} 的处理结果为" + (f"保留 {keep} 送验" if keep else "全部退回") + "。" + message,
             )
 
     def _arbitrate(self, jobs):

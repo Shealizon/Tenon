@@ -124,15 +124,18 @@ def revision(store, nodes=None):
 
 def lake(root, *args, source=None):
     cmd = ["lake", *args]
-    proc = subprocess.run(
-        cmd,
-        cwd=root,
-        input=source,
-        text=True,
-        encoding="utf-8",
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
+    from .host_resources import reserve
+
+    with reserve("lean"):
+        proc = subprocess.run(
+            cmd,
+            cwd=root,
+            input=source,
+            text=True,
+            encoding="utf-8",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
     if proc.returncode:
         raise ValueError(f"{' '.join(cmd)} exited {proc.returncode}\n{proc.stdout[-3000:]}")
     return proc.stdout

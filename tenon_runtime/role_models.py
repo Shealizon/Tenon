@@ -123,7 +123,7 @@ def snapshot(config, *, editable, home=None):
         default=default if valid(default) else None,
         roles=roles,
         efforts={k: v for k, v in config.get("role_efforts", {}).items() if k in roles or k == "default"},
-        labels={k: v["name"] + " · " + v["model"] for k, v in caps.items()},
+        labels={k: f"{v['name']} ({v['model']})" for k, v in caps.items()},
         capabilities=caps,
         choices=list(dict.fromkeys([m for m in choices if _name(m)] + list(caps))),
     )

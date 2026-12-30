@@ -206,7 +206,7 @@ def _import(home, data):
         if not b["private"] and b["name"] not in public:
             b.update(public=True)
             public[b["name"]] = {"path": b["file"], "kind": b["kind"]}
-    summary = (origin["repo"] + " · " + origin["commit"][:10]) if "repo" in origin else "导入源码"
+    summary = (origin["repo"] + " @ " + origin["commit"][:10]) if "repo" in origin else "导入源码"
     with shelf._db(home) as db:
         db.execute("BEGIN IMMEDIATE")
         previous = shelf._base(db, data)
@@ -399,7 +399,9 @@ def _isolated(stage, tool, deps, args, output=None, *, check=None):
     if check:
         check()
     cmd = ["/usr/bin/sandbox-exec", "-p", policy, str(lean), "-j2", *args]
-    with subprocess.Popen(
+    from tenon.host_resources import reserve
+
+    with reserve("lean", cancelled=check), subprocess.Popen(
         cmd,
         cwd=stage,
         env=env,
@@ -691,7 +693,7 @@ def _run(home, item, mode, target, update):
                 r"(?<![\w.])(?:sorry|admit|sorryAx)\b", _masked(block["code"])
             ):
                 report["errors"].append(
-                    dict(file=block["file"], message=block["name"] + " · 可能含占位证明或公理")
+                    dict(file=block["file"], message=block["name"] + " 可能含占位证明或公理")
                 )
     except RunError as exc:
         report.update(state="failed", message=str(exc))
