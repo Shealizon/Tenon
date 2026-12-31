@@ -9,14 +9,19 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import secrets
 import sqlite3
 import stat
+import threading
 import time
 from tenon.portable import lease_fd, open_local, owned, private_dir
+
+
+_LOG = logging.getLogger(__name__)
 
 
 LIVE = ("starting", "running", "pausing", "stopping")
@@ -129,6 +134,7 @@ def _write_boundary(db, *, begin):
                 raise
             # Each statement already has SQLite's bounded busy wait.
             if attempt:
+                _LOG.warning("journal timeout phase=%s", "begin" if begin else "commit")
                 raise JournalBusy("begin" if begin else "commit") from exc
             time.sleep(0.05)
 
@@ -460,7 +466,93 @@ def set_mode(db, row, mode, *, channel):
     return dict(mode=mode, version=version)
 
 
+class InboxWindow:
+    """One supervisor generation. Hold admissions, never a connection, during a read outage."""
+
+    LIMIT = 30.0  # total, including the normal two-second poll
+    IDENTITY = "id,created,pid,(SELECT max(id) FROM events WHERE kind='start')"
+
+    def __init__(self, journal, control):
+        with journal.connect() as db:
+            self.identity = tuple(db.execute(f"SELECT {self.IDENTITY} FROM run").fetchone())
+        if self.identity[0] != journal.id or self.identity[2] != os.getpid():
+            raise RunError("运行归属已变化，不能继续调度")
+        self.control = control
+        self.condition = threading.Condition()
+        self.readers = 0
+        self.deadline = None
+        self.failure = None
+
+    def _check(self):
+        if self.control.signal.is_set() or self.control.cancel_workers.is_set():
+            raise Halt("paused", "已保存本轮进度")
+        if self.failure is not None:
+            raise Halt(*self.failure)
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise JournalBusy("has_messages")
+
+    def admit(self):
+        # No DB or scheduler lock is needed by the reader that wakes us.
+        with self.condition:
+            if not self.readers and not self.failure:
+                return
+            while self.readers:
+                self._check()
+                self.condition.wait(0.1)
+            self._check()
+
+    @contextmanager
+    def waiting(self, start, phase):
+        with self.condition:
+            self._check()
+            if not self.readers:
+                self.deadline = start + self.LIMIT
+                _LOG.warning("journal waiting phase=%s limit_s=%s", phase, self.LIMIT)
+            self.readers += 1
+            deadline = self.deadline
+        try:
+            yield deadline
+        except BaseException as exc:
+            with self.condition:
+                if isinstance(exc, Halt):
+                    self.failure = (exc.state, str(exc))
+                else:
+                    self.failure = ("paused", journal_diagnostic(exc))
+            raise
+        finally:
+            with self.condition:
+                self.readers -= 1
+                if not self.readers:
+                    _LOG.warning("journal %s wait_ms=%d", "paused" if self.failure else "readable",
+                                 round(1000 * (time.monotonic() - deadline + self.LIMIT)))
+                    self.deadline = None
+                self.condition.notify_all()
+
+    def pending(self, db):
+        # One fresh snapshot, including the stop request. Never revive a previous owner.
+        row = db.execute(
+            f"SELECT {self.IDENTITY},state,request,"
+            "EXISTS(SELECT 1 FROM messages WHERE reply IS NULL) FROM run"
+        ).fetchone()
+        if row is None or tuple(row[:4]) != self.identity:
+            raise Halt("paused", "运行归属已变化，已停止派工")
+        status, request, pending = row[4:]
+        Halt.check(request, boundary=False)
+        if (status, request) not in (("running", "run"), ("pausing", "drain")):
+            raise Halt("paused", "运行状态已变化，已停止派工")
+        with self.condition:
+            self._check()
+        self.control.until = 0
+        return bool(pending)
+
+
 class Journal:
+    inbox_window = None
+
+    def _admit_work(self):
+        if self.inbox_window is not None:
+            self.inbox_window.admit()
+
     def __init__(self, path, *, home=None):
         self.path = path
         self.home = home or path.parent.parent
@@ -940,6 +1032,7 @@ class Journal:
     ):
         """Reserve a thread and slot. Role calls also receive the model and effort
         chosen in the same transaction as the debit and request log."""
+        self._admit_work()
         with self.connect(write=True) as db:
             self._prepare_threads(db)
             if limited:
@@ -1101,6 +1194,7 @@ class Journal:
 
     def assign(self, jobs, *, traces=None, replace=None, decision=None, hints=None):
         """Publish a dispatch or a conflict verdict and its retries atomically."""
+        self._admit_work()
         created = []
         with self.connect(write=True) as db:
             columns = {c["name"] for c in db.execute("PRAGMA table_info(jobs)")}
@@ -1317,15 +1411,26 @@ class Journal:
 
     def has_messages(self, control=None):
         """Retry only this read. Never turn a busy inbox into an empty one."""
-        deadline = time.monotonic() + 2.0
-        last = None
+        with ExitStack() as outage:
+            return self._poll_messages(control, outage)
+
+    def _poll_messages(self, control, outage):
+        start = time.monotonic()
+        deadline = start + 2.0
+        last = window = None
         while True:
             # Control.poll() would open a second, potentially blocking database read.
             if last is not None and control and (control.signal.is_set() or control.cancel_workers.is_set()):
                 raise Halt("paused", "已保存本轮进度")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise JournalBusy("has_messages") from last
+                guard = self.inbox_window
+                if window or not last or guard is None or guard.control is not control:
+                    raise JournalBusy("has_messages") from last
+                window = guard
+                phase = getattr(last, "phase", "inbox_select")
+                deadline = outage.enter_context(window.waiting(start, phase))
+                continue
             with ExitStack() as reader:
                 try:
                     db = reader.enter_context(self.connect(timeout=min(0.15, remaining)))
@@ -1336,6 +1441,8 @@ class Journal:
                     last = exc
                     continue
                 try:
+                    if window:
+                        return window.pending(db)
                     if last is None:
                         row = db.execute("SELECT 1 FROM messages WHERE reply IS NULL LIMIT 1").fetchone()
                         return row is not None
@@ -1356,7 +1463,7 @@ class Journal:
                     Halt.check(request, boundary=False)
                     return bool(pending)
             # Close the failed reader before waiting. The next read sees any committed pause.
-            time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+            time.sleep(min(0.2 if window else 0.05, max(0, deadline - time.monotonic())))
 
     def messages(self, pending=True):
         clause = " WHERE reply IS NULL" if pending else ""

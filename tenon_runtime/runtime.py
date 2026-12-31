@@ -120,6 +120,7 @@ from .stagnation import acceptance_fields, progress_fields
 from .state import (
     BudgetExhausted,
     Halt,
+    InboxWindow,
     Journal,
     JournalBusy,
     RunError,
@@ -7120,6 +7121,7 @@ class Supervisor:
         raise Halt("completed", scope + " Lean 声明已通过核验、实际引用和下游检查")
 
     def _cycle(self):
+        self.db.inbox_window = InboxWindow(self.db, self.control)
         # A failed package restore must not start an Owner delivery turn either.
         self._skip_delivery = bool(latest(self.db, "start").get("recheck"))
         self._open()
@@ -7291,6 +7293,7 @@ class Supervisor:
             stopped.set()
             observer.join(timeout=1)
             self.agents.close()
+            self.db.inbox_window = None
         if idle:
             state, detail = self._idle_state(detail)
         self._finish_state(state, detail)
