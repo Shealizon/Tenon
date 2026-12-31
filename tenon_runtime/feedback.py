@@ -1069,7 +1069,20 @@ def _replacement_events(db, goal, stop, abandoned, labels):
     state = _json(abandoned["data"])
     parents = state.get("parents")
     names = [state.get("parent"), *(parents if isinstance(parents, list) else [])]
-    for parent in dict.fromkeys(p for p in names if isinstance(p, str) and p and p != goal):
+    direct = {p for p in names if isinstance(p, str) and p and p != goal}
+    # A single route can retire a whole subtree. A time coincidence or a
+    # parent ID alone is not evidence. Require an explicit detached set.
+    candidates = set(direct)
+    for item in db.execute(
+        "SELECT data FROM events WHERE id>? AND id<? AND kind='route'", (stop, abandoned["id"])
+    ):
+        change = _json(item["data"])
+        detached = change.get("detached")
+        parent = change.get("goal")
+        if (isinstance(parent, str) and parent and parent != goal and isinstance(detached, list)
+                and goal in detached and any(p in detached for p in direct)):
+            candidates.add(parent)
+    for parent in sorted(candidates):
         route = db.execute(
             """SELECT id,kind,data FROM events WHERE id>? AND id<?
             AND kind IN ('route','replanned','split') AND json_extract(data,'$.goal')=?
@@ -1084,23 +1097,41 @@ def _replacement_events(db, goal, stop, abandoned, labels):
                 isinstance(data.get(k), list) and all(isinstance(v, str) for v in data[k])
                 for k in ("previous", "removed", "children")
             )
-            or goal not in data["previous"]
-            or goal not in data["removed"]
             or goal in data["children"]
         ):
             continue
+        removed = set(data["removed"])
+        if not removed or not removed <= set(data["previous"]) or removed.intersection(data["children"]):
+            continue
+        if parent not in direct or goal not in removed:
+            detached = data.get("detached")
+            if (not isinstance(detached, list) or not all(isinstance(k, str) for k in detached)
+                    or goal not in detached or not direct.intersection(detached)
+                    or not removed.intersection(detached) or set(detached).intersection(data["children"])):
+                continue
+            removed.intersection_update(detached)
         prefix = f"上级 {parent} "
         yield dict(event=route["id"], kind="route", goal=parent, label=prefix + "已改线")
         for event in db.execute(
-            """SELECT id,kind FROM events WHERE id>?
-                AND kind IN ('route','replanned','split','conditional','accepted','invalidated','refuted')
+            """SELECT id,kind,data FROM events WHERE id>?
+                AND kind IN ('route','replanned','split','conditional','accepted','invalidated','refuted','issue_handled')
                 AND json_extract(data,'$.goal')=? ORDER BY id""",
             (route["id"], parent),
         ):
             kind = event["kind"]
             if kind in ("route", "replanned", "split"):
                 break
-            yield dict(event=event["id"], kind=kind, goal=parent, label=prefix + labels[kind])
+            if kind == "issue_handled":
+                handled = _json(event["data"])
+                if (event["id"] >= abandoned["id"] or handled.get("action") != "route"
+                        or not isinstance(handled.get("source"), str) or handled["source"] not in removed
+                        or not isinstance(data.get("task_id"), str) or not data["task_id"]
+                        or handled.get("task_id") != data["task_id"]):
+                    continue
+                label = "已处理退回"
+            else:
+                label = labels[kind]
+            yield dict(event=event["id"], kind=kind, goal=parent, label=prefix + label)
 
 
 def _followup(home, row):
