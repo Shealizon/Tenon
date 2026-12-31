@@ -39,7 +39,7 @@ def _files(root):
 
 
 def _inputs(project):
-    inputs = project._inputs()
+    inputs = project._inputs(lake_only=True)
     for name, files in inputs.items():
         # Plan edits and journal appends cannot affect Lake. All local Lean sources,
         # toolchain pins, lockfiles and validated package checkouts still participate.
@@ -120,6 +120,7 @@ class Generation:
         self.dest = project._workspace(name) / ".lake/build"
         self.previous = _files(self.dest)
         self.copy = project._snapshot(root)
+        self.copy.background_cache = getattr(project, "background_cache", None)
         self.folder = self.copy._workspace(name)
         self.src = self.folder / ".lake/build"
         self.output = None

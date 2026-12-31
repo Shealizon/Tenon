@@ -5,7 +5,8 @@ adapter limits candidate input and isolates files. It is not a sandbox.
 """
 
 from collections import OrderedDict
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from copy import deepcopy
 from contextvars import ContextVar
 from graphlib import TopologicalSorter
 import hashlib
@@ -1001,6 +1002,9 @@ class ProofProject:
         self.environment = None
         self.imports = None
         self._built = set()
+        # Cold requests share one build lane. Never wait for it under a writer lock.
+        self._build_lane = Lock()
+        self._preparation = ContextVar("build_preparation", default=None)
         self.lean_queue = None
         self._standalone = _DownstreamLimit()
         self.extended_callers = {}
@@ -3267,28 +3271,98 @@ class ProofProject:
             target = dict(target, build=sorted(background | set(target.get("build", ()))))
         return target
 
+    def _warm_imports(self, jobs):
+        for job in jobs:
+            target = self._build_target(job["goal"])
+            if (
+                not (self._workspace(target["workspace"]) / "lake-manifest.json").is_file()
+                or self._pending_imports(target, probe=True) != []
+                or set(self._definition_inputs(job["goal"]).values()) - module_imports(target["header"])
+            ):
+                return False
+        return True
+
     @contextmanager
     def preparing(self, queue, jobs):
-        """Fast path for warm imports. For cold builds, take Lean before the
-        writer gate: in-flight drafts may still need to read their revision."""
+        """Coalesce duplicate cold requests. Warm work never waits behind a compiler."""
         with queue.commit():
-            for job in jobs:
-                target = self._build_target(job["goal"])
-                if (
-                    not (self._workspace(target["workspace"]) / "lake-manifest.json").is_file()
-                    or self._pending_imports(target, probe=True) != []
-                    or set(self._definition_inputs(job["goal"]).values()) - module_imports(target["header"])
-                ):
-                    break
-            else:
+            if self._warm_imports(jobs):
                 yield
                 return
-        with queue.lean(task="prove:" + jobs[0]["goal"]), queue.commit():
-            yield
+        started = time.monotonic()
+        with ExitStack() as trash, self._build_lane:
+            timing = dict(build_lane_ms=round((time.monotonic() - started) * 1000))
+            # A preceding generation may already have satisfied this request.
+            with queue.commit():
+                if self._warm_imports(jobs):
+                    yield
+                    return
+            with queue.lean(task="prove:" + jobs[0]["goal"], timing=timing), queue.commit():
+                token = self._preparation.set((queue, trash, timing))
+                try:
+                    yield
+                finally:
+                    self._preparation.reset(token)
 
     def build(self, goal):
-        with self._locked():
-            return self._build(self._build_target(goal))
+        data = self._preparation.get()
+        target = deepcopy(self._build_target(goal))
+        folder = self._workspace(target["workspace"])
+        manifest = folder / "lake-manifest.json"
+        # Package resolution can create a lockfile, and path projects may write
+        # several roots. Only one pinned local output tree is exchangeable here.
+        if (
+            data is None or not manifest.is_file() or not builds.supported(folder)
+            or any(pkg.get("type") == "path" for pkg in read(manifest).get("packages", ()))
+            or self._pending_imports(target, probe=True) is None
+        ):
+            with self._locked():
+                result = self._build(target)
+                if result:
+                    result["build_mode"] = "locked"
+                return result
+
+        queue, trash, timing = data
+        for attempt in range(2):
+            pending = self._pending_imports(target, probe=True)
+            if pending == []:
+                return
+            if (
+                pending is None or goal not in self.targets or self._build_target(goal) != target
+                or not manifest.is_file()
+                or any(pkg.get("type") == "path" for pkg in read(manifest).get("packages", ()))
+                or not builds.supported(folder)
+            ):
+                raise StaleCandidate("构建目标或依赖已变化")
+            local = [m for m in pending if (folder / (m.replace(".", "/") + ".lean")).is_file()]
+            captured = time.monotonic()
+            temp = trash.enter_context(tempfile.TemporaryDirectory(dir=self.root.parent, prefix=".prepare-"))
+            with self._locked():
+                generation = builds.Generation(self, target["workspace"], Path(temp) / "project")
+            detached = time.monotonic()
+            with queue.compiling():
+                result = generation.build(lambda copy: copy._build(target), required=local)
+                finished = time.monotonic()
+            acquired = time.monotonic()
+            if not result or goal not in self.targets or self._build_target(goal) != target:
+                raise StaleCandidate("构建期间目标发生变化")
+            try:
+                with self._locked():
+                    stats = generation.publish(self)
+                    self._built.update((target["workspace"], m) for m in pending)
+            except StaleCandidate:
+                # Allow one fresh snapshot after an unrelated committed publication.
+                if attempt or (self.cancel and self.cancel()):
+                    raise
+                continue
+            timing.update(
+                capture_ms=round((detached - captured) * 1000),
+                compile_ms=round((finished - detached) * 1000),
+                writer_wait_ms=round((acquired - finished) * 1000),
+                install_ms=round((time.monotonic() - acquired) * 1000),
+            )
+            result.update(build_mode="private", discarded=attempt, timing=timing.copy(), **stats)
+            return result
 
     def record_tool(self, workspace, summary, *, outcome="success", friction=None, duration_ms=None):
         """Link an explicit diagnostic to an existing workspace without creating evidence."""
@@ -3396,7 +3470,7 @@ class ProofProject:
             ):
                 raise ProofError(f"未实际使用已登记模块 {entry['lean_decl_name']}")
 
-    def _inputs(self):
+    def _inputs(self, *, lake_only=False):
         """Pin all sources audited together, including other local Lake projects."""
         result, checked = {}, {}
         for name in self.workspaces:
@@ -3406,7 +3480,7 @@ class ProofProject:
                 files.update(_package_inputs(folder, checked))
             except (ProofError, OSError) as exc:
                 raise DependencyError(f"无法核对 {name} 的依赖，候选已保留。{exc}") from exc
-            for key in LOGS:
+            for key in (() if lake_only else LOGS):
                 path = inside(folder, ".tenon/" + key)
                 if path.exists():
                     files[".tenon/" + key] = file_digest(path)

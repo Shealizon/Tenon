@@ -397,6 +397,15 @@ class ToolQueue:
             self._release()
 
     @contextmanager
+    def compiling(self):
+        """Release the project writer, retaining the build slot already granted."""
+        self._release()
+        try:
+            yield
+        finally:
+            self._acquire()
+
+    @contextmanager
     def detached(self, *, task=None, timing=None):
         """Never wait for Lean while holding the publication lock or vice versa."""
         self._release()
