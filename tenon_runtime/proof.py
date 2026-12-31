@@ -3181,7 +3181,12 @@ class ProofProject:
         """Seed cold copies from verified sources before workers can introduce candidates."""
         for name in self.workspaces:
             folder = self._workspace(name)
-            if not (folder / "lake-manifest.json").is_file() or not builds.supported(folder):
+            manifest = folder / "lake-manifest.json"
+            if not manifest.is_file() or not builds.supported(folder):
+                continue
+            # A path dependency may have a separate local output tree. Leave
+            # those builds to the normal path instead of publishing a subset.
+            if any(p.get("type") != "git" for p in read(manifest).get("packages", ())):
                 continue
             modules = builds.cold_modules(folder)
             if not modules:
@@ -3194,7 +3199,10 @@ class ProofProject:
                         generation = builds.Generation(self, name, Path(tmp) / "project")
 
                     def compile_modules(copy):
-                        copy._run("lake", "build", *("+" + m for m in modules), cwd=copy._workspace(name))
+                        copy._run(
+                            "lake", "build", *("+" + m for m in modules),
+                            cwd=copy._workspace(name), offline=True,
+                        )
 
                     with queue.lean(task="baseline", verifier=True):
                         generation.build(compile_modules, required=modules)

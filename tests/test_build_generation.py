@@ -45,8 +45,8 @@ class Cache:
         copy.commands = self.commands
         return copy
 
-    def _run(self, *args, cwd):
-        assert cwd == self.root
+    def _run(self, *args, cwd, offline=False):
+        assert cwd == self.root and offline
         self.commands.append(args)
         for mod in args[2:]:
             artifact(cwd, mod[1:])
@@ -73,6 +73,13 @@ class BuildGeneration(unittest.TestCase):
         g = builds.Generation(self.cache, "w", self.copy)
         g.build(lambda copy: artifact(copy.root, "A", "new"), required=["A"])
         return g
+
+    def test_preheating_does_not_publish_across_path_roots(self):
+        (self.root / "lake-manifest.json").write_text('{"packages":[{"type":"path","dir":"../local"}]}')
+        with patch.object(builds, "cold_modules", side_effect=AssertionError):
+            self.cache.warm_committed(None, None, None)
+        self.assertEqual(self.cache.commands, [])
+        self.assertFalse(self.artifact.exists())
 
     def test_five_additions_only_build_cold_once(self):
         nodes = []
