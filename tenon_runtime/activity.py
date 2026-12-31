@@ -6,6 +6,30 @@ import json
 from .report import RunClock, usage_segments
 
 
+def readings(values):
+    """Only allow scalar samples. Never expand a monitor view into host paths or raw logs."""
+    if not isinstance(values, dict):
+        return {}
+
+    def valid(name):
+        return type(values.get(name)) is int and 0 <= values[name] < 2**53
+
+    result = {
+        k: values[k] for k in ("cpu_capacity", "observed_peak_mib", "headroom_mib", "auto_cap") if valid(k)
+    }
+    if (
+        valid("queue_samples")
+        and 0 < values["queue_samples"] <= 128
+        and valid("queue_p50_ms")
+        and valid("queue_p95_ms")
+        and values["queue_p50_ms"] <= values["queue_p95_ms"]
+    ):
+        result.update({k: values[k] for k in ("queue_samples", "queue_p50_ms", "queue_p95_ms")})
+    if valid("inbox_windows") and values["inbox_windows"] and valid("inbox_wait_ms"):
+        result.update(inbox_windows=values["inbox_windows"], inbox_wait_ms=values["inbox_wait_ms"])
+    return result
+
+
 def _boundary(db, run_id, config):
     # Use the *last* meter segment. Restoring a copy retains its older copy marker
     # and copying a restoration retains its earlier restoration marker.

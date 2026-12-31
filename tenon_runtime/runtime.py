@@ -29,6 +29,7 @@ from tenon.portable import BACKGROUND_FLAGS, handoff, private_dir, received
 
 from . import budget, draft_intent
 from .acquisition import Acquisitions
+from .activity import readings
 from .conditional import PremiseTimeout
 from . import connections, flash, model_language, model_view, role_models
 from .codex import Codex, CodexCancelled, CodexError, CodexTimeout, CredentialError, worker_environment
@@ -1410,6 +1411,7 @@ class Supervisor:
                 running_tasks=lean["running"],
                 waiting_tasks=lean["waiting"],
                 reason=lean["reason"],
+                **readings(lean),
                 **({"pressure_checked_at": self.queue.pressure.checked_at} if lean["pressure"] else {}),
             ),
         )
@@ -7312,7 +7314,11 @@ class Supervisor:
             stopped.set()
             observer.join(timeout=1)
             self.agents.close()
+            guard = self.db.inbox_window
             self.db.inbox_window = None
+            self._last_readings = readings(self.queue.lean_snapshot())
+            if guard and guard.windows:
+                self._last_readings.update(inbox_windows=guard.windows, inbox_wait_ms=guard.wait_ms)
         if idle:
             state, detail = self._idle_state(detail)
         self._finish_state(state, detail)
@@ -7355,6 +7361,7 @@ class Supervisor:
         )
 
     def _finish_state(self, state, detail):
+        sample = getattr(self, "_last_readings", None)
         if state == "blocked" or (state == "paused" and getattr(self, "_partial_reviewed", False)):
             boundary = dict(epoch=secrets.token_hex(16), staged=False)
             if getattr(self, "_partial_reviewed", False):
@@ -7373,7 +7380,7 @@ class Supervisor:
                         boundary["staged"] = True
                 except (RunError, ProofError, OSError, ValueError, KeyError, TypeError) as exc:
                     boundary["deferred"] = type(exc).__name__
-            self.db.state(state, detail, delivery_record=boundary)
+            self.db.state(state, detail, delivery_record=boundary, resource_sample=sample)
             return
         if state == "completed":
             # Publish the verified receipt before announcing completion. The full
@@ -7387,7 +7394,7 @@ class Supervisor:
                     write(self.db.path / "delivery.json", json.dumps(receipt, ensure_ascii=False))
             except (RunError, ProofError, OSError, ValueError, KeyError, TypeError) as exc:
                 self.db.event("delivery_export_deferred", reason=str(exc))
-        self.db.state(state, detail)
+        self.db.state(state, detail, resource_sample=sample)
 
     def chat(self, message, *, files=None):
         """Read-only contact with this run's Owner or Manager while idle."""

@@ -74,6 +74,8 @@ class InboxTests(unittest.TestCase):
         self.assertTrue(self.read())
         self.assertFalse(self.writes)
         self.assertLessEqual(max(self.slices), 0.15)
+        self.assertEqual(self.gate.windows, 1)
+        self.assertEqual(self.gate.wait_ms, round(self.now * 1000))
         self.journal._admit_work()
 
     def test_newest_pending_and_drain_state(self):
