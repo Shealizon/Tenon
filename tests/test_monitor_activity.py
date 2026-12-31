@@ -147,6 +147,47 @@ class ActivityTest(unittest.TestCase):
         self.assertNotIn("diagnostic_stage", project(diagnostic_stage="/unsafe"))
         self.assertNotIn("lean_hold_ms", project(tool="proof.edit", outcome="waiting", lean_hold_ms=10))
 
+    def test_subtree_retirement_requires_explicit_membership_and_matching_handoff(self):
+        def lookup():
+            retired = self.db.execute("SELECT * FROM events WHERE kind='manager_state'").fetchone()
+            return [
+                item["event"]
+                for item in feedback._replacement_events(
+                    self.db, "leaf", 3, retired, {"accepted": "accepted"}
+                )
+            ]
+
+        route = dict(
+            goal="top",
+            previous=["left"],
+            removed=["left"],
+            children=["right"],
+            detached=["leaf", "left"],
+            task_id="act",
+        )
+        self.add(60, "route", **route)
+        self.add(61, "issue_handled", goal="top", action="route", task_id="other", source="left")
+        self.add(62, "issue_handled", goal="top", action="route", task_id="act", source="unrelated")
+        self.add(63, "issue_handled", goal="top", action="route", task_id="act", source="left")
+        self.add(64, "manager_state", goal="leaf", parent="left", status="abandoned")
+        self.add(65, "accepted", goal="top")
+        self.assertEqual(lookup(), [4, 7, 9])
+        for change in (
+            dict(detached=[]),
+            dict(detached=["left"]),
+            dict(detached=["leaf"]),
+            dict(detached=["left", "leaf", 1]),
+            dict(previous=["other"]),
+            dict(removed=["right"]),
+            dict(children=["leaf"]),
+        ):
+            with self.subTest(change=change):
+                self.db.execute("UPDATE events SET data=? WHERE id=4", (json.dumps(dict(route, **change)),))
+                self.assertEqual(lookup(), [])
+        self.db.execute("UPDATE events SET data=? WHERE id=4", (json.dumps(route),))
+        self.db.execute("UPDATE events SET kind='split' WHERE id=7")
+        self.assertEqual(lookup(), [])
+
     def test_parent_route_link_is_read_only_and_not_a_status(self):
         self.add(71, "doctor_applied", decision="stop", goal="child", fingerprint="abc")
         self.add(73, "route", goal="upper", previous=["child"], removed=["child"], children=["sibling"])
