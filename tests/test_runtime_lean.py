@@ -8,6 +8,7 @@ from threading import Event
 import unittest
 from unittest.mock import patch
 
+from tenon import host_resources
 from tenon.hot import Server
 from tenon_runtime.lean import LeanError, LeanInputsChanged, LeanTools, _env
 
@@ -61,7 +62,7 @@ class LeanTests(unittest.TestCase):
         self.assertFalse((self.root / self.file).exists())
         self.assertFalse((self.root / ".tenon").exists())
 
-    def test_type_lookup_uses_bound_imports_and_does_not_evict_draft(self):
+    def test_type_lookup_uses_bound_imports_and_respects_editor_capacity(self):
         subprocess.run(
             ["lake", "build", "Tiny"], cwd=self.root, env=_env(), capture_output=True, check=True, timeout=35
         )
@@ -71,7 +72,14 @@ class LeanTests(unittest.TestCase):
         self.assertIn("Tiny.square (n : Nat) : Nat", info["type"])
         self.assertEqual(info["matches"][0]["file"], "Tiny.lean")
         self.assertEqual(info["matches"][0]["line"], 2)
-        self.assertTrue(self.tools.check(self.root, self.file, text)["reused"])
+        again = self.tools.check(self.root, self.file, text)
+        self.assertTrue(again["ok"])
+        if host_resources.ENABLED:
+            # One active host permit cannot keep two separate LSP processes.
+            self.assertEqual((again["reused"], again["release_reason"]), (False, "host"))
+            self.assertEqual(len(self.tools._servers), 1)
+        else:
+            self.assertTrue(again["reused"])
         builtin = self.tools.definition(self.root, "Nat.add_assoc")
         self.assertIn("Nat.add_assoc", builtin["type"])
         loc = builtin["matches"][0]
@@ -89,6 +97,9 @@ class LeanTests(unittest.TestCase):
         text = self.head + "  rfl"
         for root in [self.root, project(self.home / "题目 2")]:
             self.assertFalse(self.tools.check(root, self.file, text)["reused"])
+        if host_resources.ENABLED:
+            restarted = self.tools.check(self.root, self.file, text)
+            self.assertEqual((restarted["reused"], restarted["release_reason"]), (False, "host"))
         (self.root / "Other.lean").write_text("def z : Nat := 0")
         self.assertEqual(self.tools.check(self.root, self.file, text)["cold_reason"], "inputs_changed")
         self.tools.close()
@@ -112,6 +123,8 @@ class LeanTests(unittest.TestCase):
         server.check.assert_called_once()
         self.assertFalse(self.tools.definition(self.root, "Nat", library="lean")["ok"])
         self.assertFalse(self.tools.keep_failed)
+        if host_resources.ENABLED:
+            self.assertEqual(self.tools.check(*args)["release_reason"], "host")
         server.proc.poll.return_value = 1
         self.assertEqual(self.tools.check(*args)["cold_reason"], "server_exited")
         server.proc.poll.return_value = None

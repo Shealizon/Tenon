@@ -7,6 +7,7 @@ import unittest
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from tenon import host_resources
 from tenon.hot import Server
 from tenon_runtime.lean import LeanTools, LeanError, _file_worker
 from tenon_runtime.protocol import BASIC_LAKEFILE
@@ -100,8 +101,15 @@ class Backend(unittest.TestCase):
         self.assertEqual(definition["matches"][0]["library"], "lean")
         self.assertFalse(self.api._servers[self.root, True]["server"].worker)
         good = self.api.check(self.root, self.file, self.head + "  rfl")
-        self.assertTrue(good["ok"] and good["reused"])
-        self.assertEqual((good["version"], good["backend"]), (3, "file"))
+        self.assertTrue(good["ok"])
+        if host_resources.ENABLED:
+            self.assertFalse(good["reused"])
+            self.assertEqual(good["release_reason"], "host")
+            self.assertEqual((good["version"], good["backend"]), (1, "file"))
+            self.assertEqual(len(self.api._servers), 1)
+        else:
+            self.assertTrue(good["reused"])
+            self.assertEqual((good["version"], good["backend"]), (3, "file"))
         processes = [x["server"].proc for x in self.api._servers.values()]
         self.api.close()
         self.assertTrue(all(p.poll() is not None for p in processes))

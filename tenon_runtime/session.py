@@ -22,6 +22,7 @@ from .declarations import (
     render,
     source_header,
 )
+from .editor_wait import DiagnosticUnavailable
 from .lean import LeanInputsChanged, LeanTools
 from .parallel import ToolQueue, conflicts, dispatch_conflicts, proposal_interfaces
 from .proof import (
@@ -654,6 +655,10 @@ class Session:
                                     "version",
                                     "cold_reason",
                                     "input_scope",
+                                    "editor_ms",
+                                    "coalesced",
+                                    "diagnostic_stage",
+                                    "retry_after_s",
                                     "backend",
                                     "release_reason",
                                     "input_hash",
@@ -717,6 +722,8 @@ class Session:
                 details["draft_changed"] = exc.current["changed"]
             if isinstance(exc, RouteBusy) and origin == "model" and actor.name.startswith("manager:"):
                 outcome = "waiting"
+            if isinstance(exc, DiagnosticUnavailable):
+                details.update(diagnostic_stage=exc.phase, editor_ms=exc.timing, retry_after_s=exc.retry)
             if isinstance(exc, VerificationLimit):
                 details["detail"] = "核验进程被终止或内存不足" if exc.memory else str(exc)[:240]
             raise
@@ -2049,6 +2056,8 @@ class Session:
                 if tool != "proof.edit":
                     raise
                 result = dict(ok=False, diagnostics=[], error=str(exc)[-4000:])
+                if isinstance(exc, DiagnosticUnavailable):
+                    result.update(diagnostic_stage=exc.phase, editor_ms=exc.timing, retry_after_s=exc.retry)
             if tool == "proof.edit":
                 result["first_goal"] = self._first_goal(result, params, options, first_line)
         if self._queue and (latest := project.base(task, target)) != base:

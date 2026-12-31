@@ -46,6 +46,7 @@ from .declarations import (
     reject_commands,
     reservations,
 )
+from .editor_wait import DiagnosticUnavailable
 from .lean import LeanInputsChanged
 from .parallel import (
     CHECKPOINT_LIMIT,
@@ -6737,6 +6738,7 @@ class Supervisor:
             )
 
         last_read, repeated, catalog = None, 0, tools
+        editor_failures = 0
         continuation = False
         first_turn = True
         while True:
@@ -6745,6 +6747,8 @@ class Supervisor:
             tools = [t for t in catalog if t["name"] != "task.context"] if repeated >= 3 else catalog
             if repeated >= 3:
                 last_read, repeated = None, 0
+            if editor_failures:
+                tools = [t for t in tools if t["name"] not in ("lean.check", "lean.goals")]
             messages = self.db.messages() if contact else []
             result = self.agents.turn(
                 name,
@@ -6894,6 +6898,17 @@ class Supervisor:
                         del queries[:-3]
             except (BudgetExhausted, DispatchWait):
                 raise
+            except DiagnosticUnavailable as exc:
+                self.control.checkpoint(boundary=True)
+                self.db.event(
+                    "editor_unavailable", name, goal=scope, action=action.get("kind"),
+                    phase=exc.phase, retry_after_s=exc.retry, reason=str(exc),
+                )
+                editor_failures += 1
+                if editor_failures >= max(2, self.config["attempts"]):
+                    raise Halt("paused", "Lean 诊断服务仍不可用，进度已保留。") from exc
+                feedback = str(exc) + " 此次工具未返回证明诊断。请先依据已有记录选择其他可用操作。"
+                continue
             except (RunError, ProofError, KeyError, TypeError, ValueError) as exc:
                 feedback = str(exc)
                 action = action if isinstance(action, dict) else {}
@@ -6942,7 +6957,7 @@ class Supervisor:
             self.db.reply(messages, text, agent=name)
             if excerpt is None:
                 return
-            streak = 0
+            streak = editor_failures = 0
             feedback = excerpt
             if (
                 scope and action["kind"] == "task.context"
