@@ -595,13 +595,20 @@ def verify_callers(store, args, external):
     capacity = Condition()
     limit, busy, sampled = base, 0, 0
 
+    def can_lend():
+        details = {}
+        level, _ = memory_pressure(details=details)
+        return level == 1 and details.get("cpu_capacity", base + 1) >= base + 1 and (
+            details.get("auto_cap", base + 1) >= base + 1
+        )
+
     @contextmanager
     def caller_slot():
         nonlocal busy, limit, sampled
         with capacity:
             if limit > base and monotonic() - sampled >= 5:
                 sampled = monotonic()
-                if memory_pressure()[0] != 1:
+                if not can_lend():
                     limit = base
                     progress.update(workers=base)
             capacity.wait_for(lambda: busy < limit)
@@ -753,7 +760,7 @@ def verify_callers(store, args, external):
                     and not exhausted.is_set()
                     and len(pending) >= waves
                     and len(checks) - progress.state["done"] >= waves
-                    and memory_pressure()[0] == 1
+                    and can_lend()
                 ):
                     limit += 1
                     sampled = monotonic()

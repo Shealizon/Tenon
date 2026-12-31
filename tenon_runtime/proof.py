@@ -233,12 +233,18 @@ class _DownstreamLimit:
         self.workers = 3
         self.level = self.swapouts = self.last = self.checked_at = None
         self.stable = False
+        self.capacity = {}
 
     def sample(self):
         now = time.monotonic()
         if self.last is not None and now - self.last < 5:
             return False
-        level, swapouts = _memory_pressure(sample_swap=True)
+        details = {}
+        level, swapouts = _memory_pressure(sample_swap=True, details=details)
+        if level is None and self.capacity:
+            # Do not reclaim slots just because a cgroup stopped reporting.
+            details["auto_cap"] = min(2, self.capacity.get("auto_cap", 2))
+        self.capacity = details
         self.checked_at = int(time.time() * 1000)
         self.stable = (
             level == self.level == 1
@@ -253,7 +259,7 @@ class _DownstreamLimit:
             self.swapouts = swapouts
         self.level, self.last = level, now
         if level is None:
-            self.workers = 3
+            self.workers = min(self.workers, 2) if self.capacity else 3
         elif level == 4 or (
             level == 2
             and now - self.since >= 30

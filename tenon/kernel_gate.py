@@ -44,8 +44,13 @@ def heartbeat_limit(message):
         return int(hit[1])
 
 
-def memory_pressure(*, sample_swap=False):
+def memory_pressure(*, sample_swap=False, details=None):
     """A missing counter must never prevent Lean from running."""
+    if sys.platform == "linux":
+        from .linux_pressure import sample
+
+        level, swap = sample(details)
+        return level, swap if sample_swap or level == 2 else None
     if sys.platform == "darwin":
         level = None
         try:
