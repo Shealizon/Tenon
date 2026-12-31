@@ -19,6 +19,7 @@ from threading import Lock, local
 
 from tenon.kernel_gate import located_errors
 from tenon.portable import lease_fd, open_local, owned, relative_path, user_id
+from .activity import Activity
 from .declarations import MODULE, source_header
 from .report import RunClock
 from .scheduling import effective_mode
@@ -730,6 +731,14 @@ def _event(row):
                 result["detail"] = _visible(data.get("title") or data.get("arxiv") or "", 180)
             else:
                 result["detail"] = _visible(data.get("reason", ""), 180)
+    if row["kind"] == "tool_call":
+        # Independent stage readings. A slot hold can overlap subprocess time.
+        for key in ("lean_queue_ms", "lean_close_ms", "lean_hold_ms", "writer_wait_ms", "engine_ms"):
+            if type(data.get(key)) is int and 0 <= data[key] < 2**53:
+                result[key] = data[key]
+        phase = data.get("diagnostic_stage")
+        if phase in ("startup", "diagnostics", "restart", "imports_wait", "imports", "goals", "revalidate"):
+            result["diagnostic_stage"] = phase
     if row["kind"] == "tool_call" and data.get("preflight") in ("error", "open", "unknown"):
         result["preflight"] = data["preflight"]
     if row["kind"] == "tool_call" and data.get("role") == "prover" and "origin" in data:
@@ -1867,6 +1876,7 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
             "SELECT * FROM events ORDER BY id DESC LIMIT ?", (EVENT_LIMIT + 1,)
         ).fetchall()
         truncated = len(raw_events) > EVENT_LIMIT
+        segment = Activity(db, run_id, config)
         # A reader with the complete prefix already has all unfinished tasks.
         # Keep a stable overlapping tail for ETag reuse. A long disconnect,
         # restored journal or gap falls back to the normal paginated snapshot.
@@ -1878,20 +1888,11 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
         )
         commission = next((e for e in raw_events if e["kind"] == "commission"), None)
         started_at = None
-        if truncated:
-            count, calls = db.execute("SELECT COUNT(*), SUM(kind='model_request') FROM events").fetchone()
-            # Keep the clock accurate even when a client cannot load older pages.
-            states = db.execute(
-                "SELECT time,kind,data FROM events WHERE kind IN ('setup','start','state','brief','brief_status') ORDER BY id"
-            ).fetchall()
-            if not commission:
-                commission = db.execute(
-                    "SELECT id,time,data FROM events WHERE kind='commission' ORDER BY id LIMIT 1"
-                ).fetchone()
-        else:
-            count = len(raw_events)
-            calls = sum(e["kind"] == "model_request" for e in raw_events)
-            states = reversed(raw_events)
+        count, calls, states = segment.read(db, raw_events, truncated)
+        if truncated and not commission:
+            commission = db.execute(
+                "SELECT id,time,data FROM events WHERE kind='commission' ORDER BY id LIMIT 1"
+            ).fetchone()
         recent = recent and count == raw_events[0]["id"]
         history = _task_history(db, raw_events[EVENT_LIMIT - 1]["id"]) if truncated and not recent else []
         agents = db.execute("SELECT name,status,task,turns,updated FROM agents ORDER BY name").fetchall()
@@ -1940,6 +1941,7 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
     for event in states:
         if event["kind"] in ("start", "state"):
             clock.observe(event)
+            segment.observe(event)
         elif event["kind"] in ("brief", "brief_status") and (interactive or pilot) and owner:
             data = _json(event["data"])
             key = data.get("pilot")
@@ -2099,6 +2101,7 @@ def snapshot(home: Path, run_id: str, *, edit_budget=False, interactive=False, a
         task_prefix=prefix,
         started_at=_visible(started_at),
         run_clock=clock.snapshot(row["state"]),
+        run_segment=segment.snapshot(row["state"], not raw_events or count == raw_events[0]["id"]),
         delivery=receipt,
         integrity=integrity,
     )

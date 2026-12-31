@@ -518,7 +518,7 @@ def inbox(home, number=None, *, image=None, query=""):
                 return [public(v) for v in value]
             return _feedback_text(value) if isinstance(value, str) else value
 
-        return dict(
+        result = dict(
             **{k: _feedback_text(row[k]) for k in ("detail", "evidence", "suggestion")},
             status=label(row["status"]),
             **public(_timeline(db, number)),
@@ -527,6 +527,26 @@ def inbox(home, number=None, *, image=None, query=""):
             priority=row["priority"],
             images=len(images),
         )
+    # A journal can be offline. Never enter it from a feedback transaction and
+    # never derive the report's disposition from a later decision on a parent.
+    if _can_follow(home, row):
+        later = [
+            dict(event=e["event"], kind=e["kind"], parent="goal" in e)
+            for e in _followup(home, row)
+            if type(e["event"]) is int and 0 < e["event"] < 2**53
+        ]
+        if later:
+            result["followup"] = later
+    return result
+
+
+def _can_follow(home, row):
+    return (
+        row["source"] == "doctor"
+        and row["goal"]
+        and row["fingerprint"].startswith("stop:")
+        and row.get("workspace", "") == _scope(home)
+    )
 
 
 def _scope_filter(db):
@@ -1244,12 +1264,7 @@ def command(home, args):
             text += "\n建议  " + row["suggestion"]
         for image in row.get("images", []):
             text += "\n截图  " + image
-        if (
-            row["source"] == "doctor"
-            and row["goal"]
-            and row["fingerprint"].startswith("stop:")
-            and row.get("workspace", "") == _scope(home)
-        ):
+        if _can_follow(home, row):
             if later := _followup(home, row):
                 row["followup"] = later
                 text += "\n后续  " + " → ".join(f"#{e['event']} {e['label']}" for e in later)
