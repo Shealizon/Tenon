@@ -1,13 +1,14 @@
 """Read contention with a synthetic in-memory DB. No proof, RPC or project."""
+
 from contextlib import contextmanager
 import os
 import sqlite3
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tenon_runtime import state
-from tenon_runtime.runtime import Control
+from tenon_runtime.runtime import Control, Supervisor
 
 
 class InboxTests(unittest.TestCase):
@@ -69,6 +70,39 @@ class InboxTests(unittest.TestCase):
     def tearDown(self):
         self.assertEqual(self.gate.readers, 0)
         self.assertEqual(tuple(self.db.execute("SELECT * FROM receipts").fetchone()), (1, 1))
+
+    def test_offline_cycle_does_not_install_a_worker_gate(self):
+        # An in-memory review can enter the planning loop without taking
+        # ownership. Stop before even opening a project.
+        self.db.execute("UPDATE run SET pid=NULL")
+        self.until = 0
+        self.journal.inbox_window = None
+        worker = Mock(db=self.journal, control=self.control)
+        worker._open.side_effect = state.Halt("paused", "offline")
+        with patch("tenon_runtime.runtime.latest", return_value={}):
+            with self.assertRaisesRegex(state.Halt, "offline"):
+                Supervisor._cycle(worker)
+        self.assertIsNone(self.journal.inbox_window)
+
+    def test_worker_installs_and_retires_gate_around_loop(self):
+        self.until = 0
+        self.journal.inbox_window = None
+        self.journal.state = Mock()
+        worker = Mock(db=self.journal, control=self.control, delegated=False)
+        worker.queue.lean_snapshot.return_value = {"queue_samples": 0}
+
+        def cycle():
+            self.journal.state.assert_called_once_with("running", pid=os.getpid())
+            self.assertIsInstance(self.journal.inbox_window, state.InboxWindow)
+            self.until = 3
+            self.assertTrue(self.read())
+            raise state.Halt("paused", "finished")
+
+        worker._cycle.side_effect = cycle
+        Supervisor.run(worker)
+        self.assertIsNone(self.journal.inbox_window)
+        self.assertEqual(worker._last_readings, {"inbox_windows": 1, "inbox_wait_ms": round(self.now * 1000)})
+        worker._finish_state.assert_called_once_with("paused", "finished")
 
     def test_read_recovers_without_replaying_receipts(self):
         self.assertTrue(self.read())
@@ -134,11 +168,11 @@ class InboxTests(unittest.TestCase):
             self.journal._admit_work()
             released.set()
 
-        with self.gate.waiting(self.now, 'test'):
+        with self.gate.waiting(self.now, "test"):
             t = threading.Thread(target=admission)
             t.start()
             self.assertTrue(entered.wait(1))
-            self.assertFalse(released.wait(.02))
+            self.assertFalse(released.wait(0.02))
             self.assertTrue(self.gate.pending(self.db))
         t.join(1)
         self.assertTrue(released.is_set())
@@ -150,7 +184,7 @@ class InboxTests(unittest.TestCase):
         with self.assertRaises(state.Halt):
             self.journal.assign([])
         with self.assertRaises(state.Halt):
-            self.journal.begin_turn('agent', 'plan')
+            self.journal.begin_turn("agent", "plan")
         self.assertFalse(self.writes)
 
     def test_failed_commit_is_never_replayed(self):
