@@ -1,5 +1,6 @@
 """Linux isolation checks with tiny, local fixtures only."""
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -134,6 +135,36 @@ print("pass")
         with patch.object(subprocess, "Popen", side_effect=AssertionError):
             self.assertEqual(test.read(record=again), result)
             self.assertTrue(again.info["reused"])
+
+    def test_probe_reads_precompiled_local_and_dependency_modules(self):
+        tool = audit._toolchain("leanprover/lean4:v4.35.0")
+        # Compile two synthetic modules, then probe from a fresh, empty stage.
+        # Both build layouts must be visible in the sandbox, including the
+        # cache-hit case which does not use stage/checked.
+        deps = [tool / "lib/lean"]
+        for name, source in [
+            ("Helper", "import Init\ntheorem helper : True := Classical.choice ⟨True.intro⟩\n"),
+            ("Example", "import Helper\ntheorem exampleGoal : True := helper\n"),
+        ]:
+            temp = self.root / name
+            temp.mkdir(mode=0o700)
+            audit._compile(temp, tool, deps, name, source)
+            cache = temp / ".lake/build/lib/lean"
+            cache.parent.mkdir(parents=True)
+            (temp / "checked").rename(cache)
+            deps.append(cache)
+        before = paths._environment(deps)
+        self.assertIsNotNone(before)
+        targets = (("Example", "exampleGoal", ("Classical.choice",)),)
+        (self.stage / "goals.json").write_text(json.dumps([(m, [n, ax]) for m, n, ax in targets]))
+        probe = self.stage / "Trace.lean"
+        probe.write_text(paths._PROBE)
+        output = audit._isolated(self.stage, tool, deps, ["--run", probe.name, str(tool)])
+        result = paths._parse_paths(output, targets, {"Example"}, {"Example"})
+        path = result["exampleGoal", "Classical.choice"]
+        self.assertEqual([step["decl"] for step in path], ["exampleGoal", "helper", "Classical.choice"])
+        self.assertEqual([step["source"] for step in path], ["project", "dependency", "lean"])
+        self.assertEqual(before, paths._environment(deps))
 
     def test_cancellation_and_timeout_release_process_group(self):
         tool = audit._toolchain("leanprover/lean4:v4.35.0")

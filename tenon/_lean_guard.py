@@ -73,4 +73,3 @@ def supervise(owner, command):
 
 if __name__ == "__main__":
     sys.exit(supervise(int(sys.argv[1]), sys.argv[2:]))
-
