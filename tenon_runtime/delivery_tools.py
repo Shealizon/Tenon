@@ -159,6 +159,8 @@ def proof_calls(roots, run, *, checked=None, verified_only=True, prior=None):
 
 def axiom_audit(home, run, *, goal=None, axiom=None, fingerprint=None, rebuild=False):
     """Only explicit path requests need Lean. Summary uses the existing kernel evidence."""
+    from .preset_audit import path_backend
+
     folder, config, data, goals, roots = _project(home, run)
     if fingerprint is not None and fingerprint != data.get("fingerprint"):
         raise RunError(STALE)
@@ -256,12 +258,15 @@ def axiom_audit(home, run, *, goal=None, axiom=None, fingerprint=None, rebuild=F
             axiom=axiom,
             fingerprint=data.get("fingerprint"),
             revision=revision,
+            path_source="saved" if trace.get("reused") else "isolated" if "path" in trace else "unavailable",
             **trace,
         )
     return dict(
         project=run,
         fingerprint=data.get("fingerprint"),
         method="Lean.collectAxioms",
+        inventory_source="saved",
+        path_capabilities=dict(saved="validate_on_read", live=path_backend()),
         path_progress=True,
         total=len(rows),
         checked=sum(r["checked"] for r in rows),
