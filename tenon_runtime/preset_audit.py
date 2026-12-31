@@ -33,6 +33,7 @@ from .protocol import DEFAULT_TOOLCHAIN, MATHLIB_REVISION, mathlib_environment
 from .state import RunError, encode, now
 
 _MAX = 16 << 20
+_TIMEOUT = 180
 _MODULE_OUTPUTS = (".olean", ".olean.private", ".olean.server", ".ir", ".ir.sig")
 _LIMIT = 3000
 _IGNORED = {".git", ".lake", ".tenon", "__MACOSX"}
@@ -313,12 +314,20 @@ def path_backend():
     """Describe live tracing separately from stored receipts. No process launch."""
     if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
         return "sandbox-exec"
+    if sys.platform == "linux":
+        from .linux_trace import available
+        if available():
+            return "bubblewrap"
     return None
 
 
 def _toolchain(spec, *, records_only=False):
     if not _TOOLCHAIN.fullmatch(spec):
         raise _Unavailable("工具链未锁定，支持 leanprover/lean4 正式版本", reason="unpinned")
+    if sys.platform == "linux" and not records_only:
+        from .linux_trace import PATH_REQUEST
+        if not PATH_REQUEST.get():
+            raise _Unavailable("当前系统不支持预设隔离执行", reason="sandbox")
     if not records_only and not path_backend():
         raise _Unavailable("当前系统不支持隔离执行 Lean", reason="sandbox")
     tool = elan_toolchain(spec).resolve()
@@ -392,8 +401,15 @@ def _policy(paths, lean, output):
 
 
 def _isolated(stage, tool, deps, args, output=None, *, check=None):
-    import selectors
-
+    if sys.platform == "linux":
+        from .linux_trace import launch
+        try:
+            with launch(stage, tool, deps, args, output, check, _Unavailable) as (cmd, fds, poll):
+                return _capture(cmd, stage, {"LANG": "C"}, poll, fds)
+        except OSError as exc:
+            raise _Unavailable("无法启动隔离执行环境", reason="sandbox") from exc
+    if sys.platform != "darwin":
+        raise _Unavailable("无法隔离执行 Lean", reason="sandbox")
     lean = tool / "bin/lean"
     policy = _policy([tool, stage, *deps], lean, output)
     env = dict(
@@ -406,6 +422,11 @@ def _isolated(stage, tool, deps, args, output=None, *, check=None):
     if check:
         check()
     cmd = ["/usr/bin/sandbox-exec", "-p", policy, str(lean), "-j2", *args]
+    return _capture(cmd, stage, env, check, ())
+
+
+def _capture(cmd, stage, env, check, fds):
+    import selectors
     from tenon.host_resources import reserve
 
     with reserve("lean", cancelled=check), subprocess.Popen(
@@ -416,10 +437,11 @@ def _isolated(stage, tool, deps, args, output=None, *, check=None):
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         start_new_session=True,
+        pass_fds=fds,
     ) as proc:
         stream = bytearray()
         try:
-            deadline = time.monotonic() + 180
+            deadline = time.monotonic() + _TIMEOUT
             with selectors.DefaultSelector() as poll:
                 poll.register(proc.stdout, selectors.EVENT_READ)
                 while (remaining := deadline - time.monotonic()) > 0:
@@ -443,6 +465,8 @@ def _isolated(stage, tool, deps, args, output=None, *, check=None):
                 kill_tree(proc)
     text = stream.decode("utf-8", errors="replace")
     if code:
+        if fds and text.startswith(("bwrap:", "prlimit:")):
+            raise _Unavailable("隔离策略未通过，已停止提取", reason="sandbox")
         lines = [s for s in text.splitlines() if ("error" in s or "exception" in s) and _visible(s)]
         raise RunError(lines[0][:280] if lines else "Lean 未能完成隔离检查")
     return text

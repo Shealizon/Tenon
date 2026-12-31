@@ -555,6 +555,19 @@ def _parse_paths(output, targets, files, sources):
 
 
 def shortest(root, revision, entries, decl, axiom, *, rebuild=False, scope=None, copy_home=None, record=None):
+    """Limit server isolation to this specific read, never general preset execution."""
+    from .linux_trace import PATH_REQUEST
+    token = PATH_REQUEST.set(True)
+    try:
+        return _shortest(
+            root, revision, entries, decl, axiom, rebuild=rebuild, scope=scope,
+            copy_home=copy_home, record=record,
+        )
+    finally:
+        PATH_REQUEST.reset(token)
+
+
+def _shortest(root, revision, entries, decl, axiom, *, rebuild, scope, copy_home, record):
     """Read just this goal's closure. Reopening a row joins its current check."""
     try:
         spec = library._bytes(root / "lean-toolchain").decode().strip()
