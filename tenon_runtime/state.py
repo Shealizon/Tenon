@@ -480,6 +480,7 @@ class InboxWindow:
         self.control = control
         self.condition = threading.Condition()
         self.readers = 0
+        self.windows = self.wait_ms = 0
         self.deadline = None
         self.failure = None
 
@@ -523,8 +524,10 @@ class InboxWindow:
             with self.condition:
                 self.readers -= 1
                 if not self.readers:
-                    _LOG.warning("journal %s wait_ms=%d", "paused" if self.failure else "readable",
-                                 round(1000 * (time.monotonic() - deadline + self.LIMIT)))
+                    elapsed = round(1000 * (time.monotonic() - deadline + self.LIMIT))
+                    self.windows += 1
+                    self.wait_ms += elapsed
+                    _LOG.warning("journal %s wait_ms=%d", "paused" if self.failure else "readable", elapsed)
                     self.deadline = None
                 self.condition.notify_all()
 
@@ -735,7 +738,7 @@ class Journal:
                     row["activity"] = f"{data['actor']} / {data['tool']} / {data.get('task') or row['goal']}"
         return row
 
-    def state(self, state, detail="", pid=None, *, delivery_record=None):
+    def state(self, state, detail="", pid=None, *, delivery_record=None, resource_sample=None):
         with self.connect(write=True) as db:
             if delivery_record is not None:
                 # Publish the export epoch and stop together. No history scan on list refresh.
@@ -748,7 +751,8 @@ class Journal:
                 db.execute("UPDATE run SET progress=?", (encode(progress),))
                 record(db, "delivery_boundary", "system:runtime", **delivery_record)
             db.execute("UPDATE run SET state=?, detail=?, pid=?, updated=?", (state, detail, pid, now()))
-            record(db, "state", state=state, detail=detail, pid=pid)
+            sample = {"resource_sample": resource_sample} if resource_sample and state not in LIVE else {}
+            record(db, "state", state=state, detail=detail, pid=pid, **sample)
             if state not in LIVE:
                 db.execute("UPDATE agents SET status='idle', task=NULL WHERE status='busy'")
 

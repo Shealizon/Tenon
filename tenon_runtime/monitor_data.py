@@ -19,7 +19,7 @@ from threading import Lock, local
 
 from tenon.kernel_gate import located_errors
 from tenon.portable import lease_fd, open_local, owned, relative_path, user_id
-from .activity import Activity
+from .activity import Activity, readings
 from .declarations import MODULE, source_header
 from .report import RunClock
 from .scheduling import effective_mode
@@ -650,6 +650,12 @@ def _route(data):
 def _event(row):
     data = _json(row["data"])
     result = _fields(data, _EVENT_FIELDS)
+    if (
+        row["kind"] == "state"
+        and data.get("state") in ("paused", "blocked", "completed", "failed", "stopped")
+        and (metrics := readings(data.get("resource_sample")))
+    ):
+        result["resource_sample"] = metrics
     if row["kind"] == "state" and (failure := _failure_code(data)):
         result["failure_code"] = failure
     if row["kind"] == "state" and (stop := _stop_kind(data)):
@@ -1832,6 +1838,8 @@ def _resources(folder, row):
                 result[name][field] = [_visible(t, 120) for t in tasks[:64] if isinstance(t, str)]
         if isinstance(counts.get("reason"), str):
             result[name]["reason"] = _visible(counts["reason"], 120)
+        if name == "lean":
+            result[name].update(readings(counts))
         sample = counts.get("pressure_checked_at")
         if name == "lean" and type(sample) is int and 0 < sample < 10**13:
             result[name]["pressure_checked_at"] = sample

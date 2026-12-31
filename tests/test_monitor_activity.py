@@ -5,10 +5,11 @@ from datetime import datetime, timedelta, timezone
 import json
 import sqlite3
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tenon_runtime import feedback, monitor_data
-from tenon_runtime.activity import Activity
+from tenon_runtime.activity import Activity, readings
+from tenon_runtime.runtime import Supervisor
 from tenon_runtime.report import RunClock
 
 
@@ -122,6 +123,54 @@ class ActivityTest(unittest.TestCase):
         segment = self.read(self.config)[0]
         self.assertIsNone(segment["clock"])
         self.assertIsNone(segment["resumed_pause_ms"])
+
+    def test_bounded_resource_counters_survive_both_projections(self):
+        bucket = dict(
+            queue_samples=2,
+            queue_p50_ms=21,
+            queue_p95_ms=334,
+            observed_peak_mib=987,
+            cpu_capacity=5,
+            auto_cap=2,
+            headroom_mib=4321,
+        )
+        statistics = dict(bucket, raw="private", host="/outside")
+        worker = Mock()
+        worker.queue.lean_snapshot.return_value = dict(
+            statistics, limit=2, active=0, waiting=[], running=[], pressure=False, reason="normal"
+        )
+        worker.agents.snapshot.return_value = dict(limit=8, running=0, waiting=0)
+        projection = Supervisor._resources(worker)
+        with patch.object(monitor_data, "_file", return_value=projection):
+            msg = monitor_data._resources(None, dict(state="running", pid=projection["pid"]))
+            self.assertIsNone(monitor_data._resources(None, dict(state="running", pid=projection["pid"] + 1)))
+        self.assertEqual(readings(msg["lean"]), bucket)
+        self.assertNotIn("host", msg["lean"])
+        self.assertNotIn("raw", projection["lean"])
+
+        def terminal(state):
+            metrics = dict(statistics, inbox_windows=2, inbox_wait_ms=7825)
+            return monitor_data._event(
+                dict(
+                    id=2,
+                    time="",
+                    agent=None,
+                    kind="state",
+                    data=json.dumps(dict(state=state, resource_sample=metrics)),
+                )
+            )["data"]
+
+        self.assertEqual(
+            terminal("completed")["resource_sample"], dict(bucket, inbox_windows=2, inbox_wait_ms=7825)
+        )
+        self.assertNotIn("resource_sample", terminal("starting"))
+        self.assertNotIn("resource_sample", terminal(None))
+
+    def test_incomplete_metrics_are_not_estimates(self):
+        for n, p50, p95 in ((1, 1, -1), (0, 0, 0), (1, 1, 0), (1, None, 2), (129, 1, 2), (True, 2, 3)):
+            self.assertFalse(readings(dict(queue_samples=n, queue_p50_ms=p50, queue_p95_ms=p95)))
+        self.assertFalse(readings(dict(inbox_windows=1, inbox_wait_ms=True, cpu_capacity=2**53)))
+        self.assertFalse(readings([]))
 
     def test_public_timing_projection(self):
         def project(**fields):
