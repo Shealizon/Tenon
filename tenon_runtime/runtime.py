@@ -7138,7 +7138,6 @@ class Supervisor:
         raise Halt("completed", scope + " Lean 声明已通过核验、实际引用和下游检查")
 
     def _cycle(self):
-        self.db.inbox_window = InboxWindow(self.db, self.control)
         # A failed package restore must not start an Owner delivery turn either.
         self._skip_delivery = bool(latest(self.db, "start").get("recheck"))
         self._open()
@@ -7266,6 +7265,9 @@ class Supervisor:
         try:
             try:
                 try:
+                    # Only the worker which acquired the run may suspend admission.
+                    # Offline reviews also use the planning loop, without a PID.
+                    self.db.inbox_window = InboxWindow(self.db, self.control)
                     self._cycle()
                 except CallerError as exc:
                     self._caller_blocked(exc)
