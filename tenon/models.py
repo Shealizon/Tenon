@@ -96,3 +96,4 @@ class OperationLog:
     tool: Optional[str] = None
     caller_channel: Optional[str] = None
     caller_fallback: Optional[dict] = None
+    caller_plan: Optional[dict] = None

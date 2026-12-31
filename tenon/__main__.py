@@ -17,6 +17,7 @@ from time import monotonic
 from typing import NamedTuple
 
 from . import plan
+from .caller_env import COMMAND as _CALLER_COMMAND, DIRECT, LakeEnv, caller_command
 from .kernel_gate import (
     CALLER_HEARTBEATS,
     HEARTBEAT_FLAG,
@@ -259,7 +260,6 @@ def _generated_caller(root, node, source):
     return module, imports, body
 
 
-_CALLER_COMMAND = ["lake", "env", "lean", "--stdin"]
 _CALLER_BATCH_SIZE = 32
 _CALLER_PROBE = "isolated caller v1"
 _WARNING = re.compile(
@@ -305,7 +305,7 @@ def _prior_output(op, source, signature):
     if (
         op.get("action_kind") != "downstream"
         or op.get("caller_key") != signature
-        or op.get("argv") != _CALLER_COMMAND
+        or not caller_command(op)
         or op.get("exit_code") != 0
         or op.get("outcome") != "success"
         or op.get("stdin_hash") != digest(source.encode())
@@ -377,6 +377,7 @@ class _CallerProgress:
             audited=False,
         )
         self.restored = {}
+        self.plans = {}
         self.update()
 
     def batch_path(self, keys):
@@ -418,6 +419,25 @@ class _CallerProgress:
             return
 
 
+def _isolation_reason(op, signature, inputs):
+    if not op:
+        return "no_prior"
+    if op.get("action_kind") == "downstream_retry" or op.get("outcome") != "success":
+        return "retry_or_failure"
+    if not caller_command(op):
+        return "invocation_changed"
+    if op.get("caller_key") == signature:
+        return "diagnostics_unconfirmed"
+    if not op.get("caller_key"):
+        return "unsigned"
+    plan = op.get("caller_plan")
+    previous = plan.get("inputs") if isinstance(plan, dict) else None
+    if not isinstance(previous, dict) or inputs.keys() != previous.keys():
+        return "legacy_signature"
+    changed = [name for name in inputs if inputs[name] != previous[name]]
+    return "+".join(changed) or "signature_changed"
+
+
 def _caller_groups(store, checks, nodes, generated_ids=(), pinned=None, progress=None):
     """Only recheck unchanged, independently verified generated callers together."""
     generated = {
@@ -425,7 +445,10 @@ def _caller_groups(store, checks, nodes, generated_ids=(), pinned=None, progress
         for k, s in checks.items()
         if k in generated_ids and (item := _generated_caller(store.root, nodes[k], s))
     }
-    keys = _body_keys(store.root, {x[0] for x in generated.values()}, _CALLER_PROBE) if generated else {}
+    layers = {}
+    keys = _body_keys(
+        store.root, {x[0] for x in generated.values()}, _CALLER_PROBE, layers=layers
+    ) if generated else {}
     if pinned is not None:
         pinned.update(keys)
     signatures = {
@@ -434,6 +457,13 @@ def _caller_groups(store, checks, nodes, generated_ids=(), pinned=None, progress
         if mod in keys
     }
     eligible = {}
+    plans = progress.plans if progress else {}
+    for k, source in checks.items():
+        if k not in signatures:
+            plans[k] = dict(reason="incomplete_inputs" if k in generated else "custom")
+            continue
+        inputs = dict(layers[generated[k][0]], caller=fingerprint([k, nodes[k].lean_decl_name, source]))
+        plans[k] = dict(reason="single", inputs=inputs)
     if len(signatures) > 1:
         history = [
             op
@@ -454,6 +484,7 @@ def _caller_groups(store, checks, nodes, generated_ids=(), pinned=None, progress
             progress.state["per_check_ms"] = median(times[-20:]) if times else 0
         for k, key in signatures.items():
             if progress and key in progress.interrupted:
+                plans[k]["reason"] = "interrupted"
                 continue
             evidence = _prior_output(prior.get(k, {}), checks[k], key)
             # A more recent failed or retried call overrides interrupted evidence.
@@ -466,6 +497,9 @@ def _caller_groups(store, checks, nodes, generated_ids=(), pinned=None, progress
                 evidence = progress.resume(k, key)
             if evidence:
                 eligible[k] = evidence
+                plans[k]["reason"] = "replay"
+            else:
+                plans[k]["reason"] = _isolation_reason(prior.get(k), key, plans[k]["inputs"])
     for k in checks:
         if k not in eligible:
             yield [k], checks[k], signatures.get(k)
@@ -475,6 +509,7 @@ def _caller_groups(store, checks, nodes, generated_ids=(), pinned=None, progress
         if len(group) == 1:
             if progress:
                 progress.restored.pop(group[0], None)
+            plans[group[0]]["reason"] = "tail"
             yield group, checks[group[0]], signatures[group[0]]
             continue
         chunks = list(dict.fromkeys(line for k in group for line in generated[k][1]))
@@ -560,13 +595,20 @@ def verify_callers(store, args, external):
     capacity = Condition()
     limit, busy, sampled = base, 0, 0
 
+    def can_lend():
+        details = {}
+        level, _ = memory_pressure(details=details)
+        return level == 1 and details.get("cpu_capacity", base + 1) >= base + 1 and (
+            details.get("auto_cap", base + 1) >= base + 1
+        )
+
     @contextmanager
     def caller_slot():
         nonlocal busy, limit, sampled
         with capacity:
             if limit > base and monotonic() - sampled >= 5:
                 sampled = monotonic()
-                if memory_pressure()[0] != 1:
+                if not can_lend():
                     limit = base
                     progress.update(workers=base)
             capacity.wait_for(lambda: busy < limit)
@@ -585,10 +627,15 @@ def verify_callers(store, args, external):
         finished = False
         exhausted = Event()
 
-        def execute(argv, source):
+        activation = None
+
+        def execute(argv, source, use_env=False):
             with caller_slot():
                 if not exhausted.is_set():
-                    proc, duration = store.execute(argv, source)
+                    if use_env:
+                        proc, duration = store.execute(DIRECT, source, env=activation.env)
+                    else:
+                        proc, duration = store.execute(argv, source)
                     if not resource_failure(proc.returncode, proc.stdout):
                         return proc, duration
                     exhausted.set()
@@ -618,7 +665,10 @@ def verify_callers(store, args, external):
         def isolated(argv, node, key, retry):
             # Worker-side updates keep later results resumable even if the first
             # future or the concurrent kernel audit has not returned yet.
-            proc, duration = execute(argv, checks[node])
+            fast = bool(activation and key and argv == command)
+            if fast:
+                progress.plans[node]["activation"] = activation.evidence(checks[node], key)
+            proc, duration = execute(argv, checks[node], fast)
             if progress.path:
                 if (
                     key
@@ -640,10 +690,17 @@ def verify_callers(store, args, external):
             pending.append(([node], checks[node], key, job))
 
         def start_checks():
+            nonlocal activation
             ordinary = {k: s for k, s in checks.items() if k not in extended}
             groups = list(_caller_groups(store, ordinary, nodes, generated, pinned, progress))
             singles = sum(len(group) == 1 for group, _, _ in groups)
+            isolated_keys = sum(1 for group, _, key in groups if len(group) == 1 and key)
+            if progress.path and isolated_keys >= 8:
+                activation = LakeEnv.capture(store.root)
+            for node in extended:
+                progress.plans[node] = dict(reason="extended")
             progress.update(
+                activated=isolated_keys if activation else 0,
                 phase="audit" if args.downstream_workers else "downstream",
                 isolated=len(extended) + singles,
                 batches=len(groups) - singles,
@@ -671,6 +728,7 @@ def verify_callers(store, args, external):
                     if parts is None:
                         attempts.append((run, "downstream_batch", None, source, trace))
                         for node in group:
+                            progress.plans[node].update(reason="batch_fallback", fallback=trace.get("reason"))
                             isolate(node)
                         continue
                     batch = store.blob(source.encode())
@@ -686,6 +744,7 @@ def verify_callers(store, args, external):
                 if proc.returncode == 1 and node not in retried and heartbeat_timeout(proc.stdout):
                     retried.add(node)
                     attempts.append(((proc, duration), "downstream_retry", node, source, None))
+                    progress.plans[node] = dict(reason="heartbeat_retry", previous=progress.plans[node])
                     isolate(node, [*command[:-1], HEARTBEAT_FLAG, "--stdin"])
                     continue
                 if key and (proc.returncode or _caller_warnings(proc.stdout) is None):
@@ -701,7 +760,7 @@ def verify_callers(store, args, external):
                     and not exhausted.is_set()
                     and len(pending) >= waves
                     and len(checks) - progress.state["done"] >= waves
-                    and memory_pressure()[0] == 1
+                    and can_lend()
                 ):
                     limit += 1
                     sampled = monotonic()
@@ -709,7 +768,9 @@ def verify_callers(store, args, external):
                 progress.update(phase="downstream", audited=True, workers=limit)
             collect()
             progress.update(phase="consistency")
-            if (before is not None and before != store.snapshot(False)) or (
+            if (activation and not activation.matches(store.root)) or (
+                before is not None and before != store.snapshot(False)
+            ) or (
                 pinned and _body_keys(store.root, pinned, _CALLER_PROBE) != pinned
             ):
                 results.clear()
@@ -732,7 +793,8 @@ def verify_callers(store, args, external):
                 else "Retry isolated caller after Lean heartbeat limit"
             )
             store.record_run(
-                run, intent=intent, node_id=node, action_kind=kind, source=source, caller_fallback=trace
+                run, intent=intent, node_id=node, action_kind=kind, source=source, caller_fallback=trace,
+                caller_plan=progress.plans.get(node, {}).get("previous"),
             )
         failed = []
         snapshots = store.snapshot() if len(results) > 1 else None
@@ -762,6 +824,7 @@ def verify_callers(store, args, external):
                 source=checks[node],
                 caller_key=key if finished else None,
                 caller_batch=batch,
+                caller_plan=progress.plans.get(node),
                 snapshots=snapshots,
             )
             if proc.returncode:

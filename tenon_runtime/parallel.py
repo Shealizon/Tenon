@@ -131,13 +131,19 @@ class ToolQueue:
         self._idle = []
         self._running = {}
         self._pending = {}
+        self._waits = deque(maxlen=128)
         self._closing = set()
         self.configure_lean(lean_slots)
 
     def lean_snapshot(self):
         with self.condition:
             running = [task for task, count, _ in self._running.values() for _ in range(count)]
+            waits = sorted(self._waits)
             return dict(
+                **self.pressure.capacity,
+                queue_samples=len(waits),
+                queue_p50_ms=waits[(len(waits) - 1) // 2] if waits else None,
+                queue_p95_ms=waits[(len(waits) * 95 - 1) // 100] if waits else None,
                 lean_slots=self._slots,
                 limit=self._limit,
                 active=len(running),
@@ -218,7 +224,9 @@ class ToolQueue:
             guard = self.pressure
             if self._pending:
                 self._demand = now
+            ceiling = min(self._ceiling, guard.capacity.get("auto_cap", self._ceiling))
             if not self._slots:
+                self._automatic = min(self._automatic, ceiling)
                 if guard.workers < 3:
                     self._automatic = min(guard.workers, self._automatic)
                     self._change = now
@@ -229,11 +237,11 @@ class ToolQueue:
                     guard.stable
                     and self._pending
                     and now - self._change >= 15
-                    and self._automatic < self._ceiling
+                    and self._automatic < ceiling
                 ):
                     self._automatic += 1
                     self._change = now
-                elif self._automatic == 1 and guard.stable:
+                elif self._automatic == 1 and guard.stable and ceiling >= 2:
                     self._automatic = 2
                     self._change = now
             requested = self._slots or self._automatic
@@ -241,6 +249,8 @@ class ToolQueue:
             self._reason = (
                 "内存压力保护"
                 if guard.workers < 3 and self._slots != 1
+                else "资源配额限制"
+                if not self._slots and ceiling < 2
                 else "队列繁忙"
                 if not self._slots and self._automatic > 2
                 else None
@@ -330,6 +340,8 @@ class ToolQueue:
                 if count:
                     self._running[ticket] = parent or task, count, owner
                 admitted = monotonic()
+                if not nested:
+                    self._waits.append(round(1000 * (admitted - start)))
                 self.condition.notify_all()
             self._retire(retiring)
             acquired = monotonic()
@@ -383,6 +395,15 @@ class ToolQueue:
             yield
         finally:
             self._release()
+
+    @contextmanager
+    def compiling(self):
+        """Release the project writer, retaining the build slot already granted."""
+        self._release()
+        try:
+            yield
+        finally:
+            self._acquire()
 
     @contextmanager
     def detached(self, *, task=None, timing=None):

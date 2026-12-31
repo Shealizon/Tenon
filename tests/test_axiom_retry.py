@@ -133,6 +133,23 @@ class TraceRetry(unittest.TestCase):
             miss(cache(), None)
             first.publish()
             self.assertEqual(self.read(record=cache()), trace)
+
+            def records_only(spec, *, records_only=False):
+                if not records_only:
+                    raise paths.sandbox._Unavailable("not supported", reason="sandbox")
+                return tool
+
+            with (
+                patch.object(paths.sandbox, "_toolchain", side_effect=records_only),
+                patch.object(paths.sandbox, "_check_version", side_effect=AssertionError),
+            ):
+                old = cache()
+                self.assertEqual(self.read(record=old), trace)
+                self.assertTrue(old.info["reused"])
+                for changed in (cache(fp="changed"), cache("other")):
+                    with self.assertRaises(paths.sandbox._Unavailable) as err:
+                        self.read(True, record=changed)
+                    self.assertEqual(err.exception.reason, "sandbox")
             miss(cache("other"), None)
             miss(cache(fp="new"), "proof")
             with patch.dict(self.entries[0], content_hash="new"):

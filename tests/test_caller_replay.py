@@ -159,6 +159,58 @@ class ReplayTests(unittest.TestCase):
                 self.assertEqual((progress["workers"], progress["done"], failed), (workers, 4, []))
                 self.assertCountEqual(self.calls, self.checks.values())
 
+    def test_explain_signature_mismatch_without_changing_replay_requirements(self):
+        rows = self.check()
+        self.assertEqual({r["caller_plan"]["reason"] for r in rows}, {"no_prior"})
+        for file, change, reason in (
+            (self.artifacts / "A.olean", "fresh", "artifacts"),
+            (self.artifacts / "A.trace", '{"depHash":"def"}', "lake"),
+            (self.store.root / "A.lean", "import Init\n-- source\n", "source"),
+        ):
+            file.write_text(change)
+            a, *others = self.check()
+            self.assertNotIn("caller_batch", a)
+            self.assertEqual(a["caller_plan"]["reason"], reason)
+            self.assertTrue(all(op["caller_plan"]["reason"] == "replay" for op in others))
+        (self.store.root / "lean-toolchain").write_text("other")
+        self.assertEqual({r["caller_plan"]["reason"] for r in self.check()}, {"environment"})
+        self.assertEqual(cli._isolation_reason(
+            dict(argv=cli._CALLER_COMMAND, caller_key="old", outcome="success"), "new", {}
+        ), "legacy_signature")
+
+    def test_split_lake_launch_still_runs_independent_checks_and_binds_the_input(self):
+        from tenon.caller_env import LakeEnv, DIRECT, caller_command
+
+        for i in range(4):
+            name = f"extra{i}"
+            self.checks[name] = self.checks["b"]
+            self.nodes[name] = Node(name, "theorem", name, None, [], "True", "B.lean", "B.t")
+        env = LakeEnv({"PATH": "unused"}, "a" * 64)
+        launched = []
+
+        def run(argv, source, *, env):
+            launched.append((argv, env))
+            return self.execute(argv, source)
+
+        with (
+            tempfile.TemporaryDirectory() as d,
+            patch.dict(os.environ, TENON_VERIFY_DIR=d),
+            patch.object(self.store, "load", return_value=(None, list(self.nodes.values()))),
+            patch.object(LakeEnv, "capture", return_value=env),
+        ):
+            rows = self.check(run)
+            self.assertEqual(launched, [(DIRECT, env.env)] * 8)
+            self.assertTrue(all(caller_command(row) for row in rows))
+            self.assertFalse(caller_command(dict(rows[0], stdin_hash=rows[1]["stdin_hash"])))
+            self.assertFalse(caller_command(dict(rows[0], caller_plan=None)))
+            self.assertFalse(caller_command(dict(rows[0], caller_key="5" * 64)))
+            self.assertTrue(all(r.get("caller_batch") for r in self.check()))
+            self.assertEqual(len(self.calls), 1)
+            (self.store.root / "lean-toolchain").write_text("moved")
+            with patch.dict(os.environ, TENON_VERIFY_DIR=d), patch.object(env, "matches", return_value=False):
+                with self.assertRaisesRegex(ValueError, "changed during verification"):
+                    self.check(run)
+
     def test_replay_preserves_positions_full_unicode_output_and_timing(self):
         first = self.check()
         self.assertEqual(self.calls, list(self.checks.values()))

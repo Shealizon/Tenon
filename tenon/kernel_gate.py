@@ -44,8 +44,13 @@ def heartbeat_limit(message):
         return int(hit[1])
 
 
-def memory_pressure(*, sample_swap=False):
+def memory_pressure(*, sample_swap=False, details=None):
     """A missing counter must never prevent Lean from running."""
+    if sys.platform == "linux":
+        from .linux_pressure import sample
+
+        level, swap = sample(details)
+        return level, swap if sample_swap or level == 2 else None
     if sys.platform == "darwin":
         level = None
         try:
@@ -145,7 +150,7 @@ def header_hash(row):
     return fingerprint([row["name"], row["kind"], row["type"]])
 
 
-def _body_keys(root, imports, probe):
+def _body_keys(root, imports, probe, *, layers=None):
     """Only local modules with a complete Lake build may reuse body encodings."""
 
     def content(path):
@@ -188,6 +193,12 @@ def _body_keys(root, imports, probe):
             stamps = [content(f) for f in files]
             if all(stamps[:2]):
                 keys[mod] = fingerprint([env, dep, stamps])
+                if layers is not None:
+                    # Explanatory only. The combined key above remains authoritative.
+                    layers[mod] = dict(
+                        environment=env, lake=fingerprint(dep), source=stamps[0],
+                        artifacts=fingerprint(stamps[1:]),
+                    )
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             continue
     return keys

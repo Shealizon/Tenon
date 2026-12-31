@@ -135,6 +135,7 @@ class _Trace:
         self.result = Future()
         self.info = dict(phase="prepare")
         self.snapshot = None
+        self.unavailable = None
 
     def check_cancelled(self):
         if self.cancelled.is_set():
@@ -454,6 +455,9 @@ def _read(root, targets, tool, spec, rebuild, task):
             paths = record.lookup(inputs, targets, files, sources)
             if paths:
                 return paths
+    if task.unavailable:
+        # Reading a verified path never confers permission to compile or probe.
+        raise task.unavailable
     if task.snapshot and memo.get("snapshot") == task.snapshot:
         if "paths" in memo and not record:
             return memo["paths"]
@@ -554,7 +558,16 @@ def shortest(root, revision, entries, decl, axiom, *, rebuild=False, scope=None,
     """Read just this goal's closure. Reopening a row joins its current check."""
     try:
         spec = library._bytes(root / "lean-toolchain").decode().strip()
-        tool = sandbox._toolchain(spec)
+        unavailable = None
+        try:
+            tool = sandbox._toolchain(spec)
+        except sandbox._Unavailable as exc:
+            if exc.reason != "sandbox" or not record or not os.path.lexists(record.path):
+                raise
+            # Check the exact toolchain identity and all live dependency stamps
+            # before trusting a persisted path, even on a records-only host.
+            unavailable = exc
+            tool = sandbox._toolchain(spec, records_only=True)
         binary = library._identity((tool / "bin/lean").stat())
 
         (entry,) = (e for e in entries if e["decl"] == decl)
@@ -568,6 +581,7 @@ def shortest(root, revision, entries, decl, axiom, *, rebuild=False, scope=None,
             spec,
             copy_home,
             record and record.evidence,
+            bool(unavailable),
             binary,
         )
         scope = scope or key
@@ -577,6 +591,7 @@ def shortest(root, revision, entries, decl, axiom, *, rebuild=False, scope=None,
                 raise RunError(_MISMATCH)
             if not pending:
                 task = _active[scope] = _Trace(key, bool(rebuild), copy_home, axiom, record)
+                task.unavailable = unavailable
         if pending:
             paths = pending.result.result()
             if record:

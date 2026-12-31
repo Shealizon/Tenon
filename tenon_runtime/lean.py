@@ -25,6 +25,7 @@ from tenon import host_resources
 from tenon.hot import Server
 from tenon.portable import open_local
 from .declarations import _DECL, _masked, module_imports, module_name
+from .editor_wait import DiagnosticUnavailable, LeanError, Phases, requests
 from .lean_index import parse_module, resolve_refs
 from .proof import LAKE_FILES, MODULE, ProofError, inside, lake_root, reject_commands, simple_imports
 
@@ -34,8 +35,8 @@ from .proof import LAKE_FILES, MODULE, ProofError, inside, lake_root, reject_com
 _IMPORT_BUILD = Lock()
 
 
-class LeanError(ProofError):
-    """A Lean query failed or crossed the project's scope."""
+class _Deadline(LeanError):
+    """The overall editor deadline expired between protocol messages."""
 
 
 class LeanInputsChanged(LeanError):
@@ -440,12 +441,12 @@ class LeanTools:
                     self.close(reason="host")
                     return
 
-    def _remaining(self, start):
+    def _remaining(self, start, limit=None):
         if self.cancel is not None and self.cancel.is_set():
             raise LeanError("Lean query cancelled")
-        left = self.timeout - (monotonic() - start)
+        left = min(self.timeout, limit or self.timeout) - (monotonic() - start)
         if left <= 0:
-            raise LeanError("Lean query timed out")
+            raise _Deadline("Lean query timed out")
         return left
 
     @contextmanager
@@ -464,10 +465,27 @@ class LeanTools:
 
     def _document(self, root, file, text, start, *, method=None, position=None, probe=False, revision=None):
         opts = dict(method=method, position=position, probe=probe, revision=revision)
+
+        def execute(limit):
+            return self._leased_query(root, file, text, start, dict(opts, limit=limit))
+
+        # Only the coordinator supplies a transitive, revision-checked base.
+        # A standalone query may create a manifest, so it never joins a flight.
+        if not revision or not isinstance(revision[0], str) or not revision[0]:
+            return execute(None)
+
+        def revalidate():
+            if revision[0] != revision[1]():
+                raise LeanInputsChanged("诊断期间依赖发生变化")
+
+        document = root, file, probe, revision[0], hashlib.sha256(text.encode()).digest()
+        return requests.run(document, (method, position), execute, lambda: self._remaining(start), revalidate)
+
+    def _leased_query(self, root, file, text, start, opts):
         if not host_resources.ENABLED:
             return self._query(root, file, text, start, **opts)
         with self._lock:
-            if self._servers and (root, probe) not in self._servers:
+            if self._servers and (root, opts["probe"]) not in self._servers:
                 self.close(reason="host")
             if self._permit is None:
                 queued = monotonic()
@@ -488,7 +506,7 @@ class LeanTools:
                     except RuntimeError:
                         self.close(reason="host")
 
-    def _query(self, root, file, text, start, *, method, position, probe, revision):
+    def _query(self, root, file, text, start, *, method, position, probe, revision, limit=None):
         path = _source(root, file, "project", draft=True)
         lines = text.replace("\r\n", "\n").split("\n")
         if method:
@@ -520,7 +538,9 @@ class LeanTools:
             if old and reason:
                 self._servers.pop(key)["server"].close()
                 old = None
-            server = old["server"] if old else Server(path, self._remaining(start), cancel=self.cancel)
+            server = old["server"] if old else Server(path, self._remaining(start, limit), cancel=self.cancel)
+            stages = Phases()
+            stages.mark("startup")
             try:
                 if not old:
                     server.worker = not probe and _file_worker(root)
@@ -539,7 +559,8 @@ class LeanTools:
                                 inputs[manifest] = opened[manifest]
                         if inputs != opened:
                             raise LeanInputsChanged("Lean sources changed during editor startup.")
-                server.timeout = self._remaining(start)
+                stages.mark("diagnostics")
+                server.timeout = self._remaining(start, limit)
                 try:
                     raw = old["raw"] if old and old["text"] == text else server.check(text, build_mode="never")
                 except OSError as exc:
@@ -550,10 +571,12 @@ class LeanTools:
                     # for this document, within the original deadline.
                     server.close(force=True)
                     old = None
+                    stages.mark("restart")
                     reason = "worker_reopened"
-                    server = Server(path, self._remaining(start), cancel=self.cancel)
+                    server = Server(path, self._remaining(start, limit), cancel=self.cancel)
                     server.start(root, env=_env(), stderr=subprocess.DEVNULL)
-                    server.timeout = self._remaining(start)
+                    stages.mark("diagnostics")
+                    server.timeout = self._remaining(start, limit)
                     raw = server.check(text, build_mode="never")
                 # Lake's no-build path reports a missing/outdated import as a
                 # header diagnostic. Reopen once with a serialized setup-file.
@@ -563,13 +586,15 @@ class LeanTools:
                 ):
                     server.close()
                     old = None
+                    stages.mark("imports_wait")
                     reason = "imports_rebuilt"
-                    while not _IMPORT_BUILD.acquire(timeout=min(0.1, self._remaining(start))):
+                    while not _IMPORT_BUILD.acquire(timeout=min(0.1, self._remaining(start, limit))):
                         pass
                     try:
-                        server = Server(path, self._remaining(start), cancel=self.cancel)
+                        stages.mark("imports")
+                        server = Server(path, self._remaining(start, limit), cancel=self.cancel)
                         server.start(root, env=_env(), stderr=subprocess.DEVNULL)
-                        server.timeout = self._remaining(start)
+                        server.timeout = self._remaining(start, limit)
                         raw = server.check(text, build_mode="once")
                     except BaseException:
                         # Keep the build permit until all writers have exited.
@@ -579,18 +604,26 @@ class LeanTools:
                         _IMPORT_BUILD.release()
                 result = None
                 if method:
-                    server.timeout = self._remaining(start)
+                    stages.mark("goals")
+                    server.timeout = self._remaining(start, limit)
                     result = server.at(method, *pos)
+                stages.mark("revalidate")
                 if inputs != current():
                     raise LeanInputsChanged(
                         "Lean sources changed during this query. Retry with fresh imports."
                     )
                 self._servers[key] = dict(path=path, inputs=inputs, server=server, raw=raw, text=text)
-            except BaseException:
+            except BaseException as exc:
+                phase = stages.current
+                stages.mark("cleanup")
                 self._servers.pop(key, None)
                 self._cold[key] = ("query_failed", None)
                 server.close(force=True)
+                stages.mark(None)
+                if isinstance(exc, (TimeoutError, _Deadline)):
+                    raise DiagnosticUnavailable(phase, stages.times) from exc
                 raise
+            stages.mark(None)
             diagnostics = [_diagnostic(lines, item) for item in raw]
             # Search tactics such as apply? can close goals with sorryAx.
             # Keep Lean's suggestions, but never auto-submit such a draft.
@@ -606,6 +639,7 @@ class LeanTools:
                 reused=bool(old),
                 input_scope="revision" if revision else ("imports" if None in inputs else "directory"),
                 backend="file" if server.worker is True else "workspace",
+                editor_ms=stages.times,
                 diagnostics=diagnostics,
                 duration_ms=_elapsed(start),
             )

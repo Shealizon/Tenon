@@ -309,10 +309,17 @@ class _Unavailable(RunError):
         self.version = version
 
 
-def _toolchain(spec):
+def path_backend():
+    """Describe live tracing separately from stored receipts. No process launch."""
+    if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
+        return "sandbox-exec"
+    return None
+
+
+def _toolchain(spec, *, records_only=False):
     if not _TOOLCHAIN.fullmatch(spec):
         raise _Unavailable("工具链未锁定，支持 leanprover/lean4 正式版本", reason="unpinned")
-    if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file():
+    if not records_only and not path_backend():
         raise _Unavailable("当前系统不支持隔离执行 Lean", reason="sandbox")
     tool = elan_toolchain(spec).resolve()
     lean = tool / "bin/lean"

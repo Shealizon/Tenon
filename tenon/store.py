@@ -216,6 +216,7 @@ class Store:
         caller_key=None,
         caller_batch=None,
         caller_fallback=None,
+        caller_plan=None,
         snapshots=None,
         caller_output=None,
     ):
@@ -242,6 +243,7 @@ class Store:
                 caller_batch=caller_batch,
                 caller_output=caller_output,
                 caller_fallback=caller_fallback,
+                caller_plan=caller_plan,
             ),
         )
 
@@ -250,7 +252,7 @@ class Store:
         result = self.execute(argv, source)
         return self.record_run(result, intent=intent, node_id=node_id, action_kind=action_kind, source=source)
 
-    def execute(self, argv, source):
+    def execute(self, argv, source, *, env=None):
         """Run without touching the journal. Independent readers can overlap."""
         if not argv or not (self.state / "operations.jsonl").is_file():
             raise ValueError("Expected an initialized workspace and a command")
@@ -262,6 +264,7 @@ class Store:
                 proc = subprocess.run(
                     argv,
                     cwd=self.root,
+                    env=env,
                     text=True,
                     encoding="utf-8",
                     input=source,
@@ -285,6 +288,7 @@ class Store:
         caller_key=None,
         caller_batch=None,
         caller_fallback=None,
+        caller_plan=None,
         snapshots=None,
     ):
         """Only the workspace writer records completed processes and snapshots."""
@@ -313,6 +317,7 @@ class Store:
             caller_key=caller_key,
             caller_batch=caller_batch,
             caller_fallback=caller_fallback,
+            caller_plan=caller_plan,
             snapshots=snapshots,
             caller_output=caller_output(text)
             if (caller_key or caller_batch) and not proc.returncode
