@@ -8,6 +8,7 @@ import os
 import re
 import sqlite3
 
+from tenon.caller_env import caller_command
 from tenon.kernel_gate import revision
 from tenon.store import Store, digest
 from .declarations import caller_source
@@ -168,7 +169,7 @@ def retained_audit(
             if not (
                 op["action_kind"] == "downstream"
                 and op["node_id"] == goal
-                and op["argv"] == ["lake", "env", "lean", "--stdin"]
+                and caller_command(op)
                 and type(op["exit_code"]) is int
                 and op["exit_code"] == 0
                 and _digest(source)
