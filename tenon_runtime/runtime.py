@@ -7127,6 +7127,10 @@ class Supervisor:
         self._open()
         self.control.checkpoint(boundary=not self.db.pending())
         self.project.restore_packages(self.db.home)
+        if not self._skip_delivery:
+            self.project.warm_committed(
+                self.queue, self.db.event, lambda: self.control.checkpoint(boundary=True)
+            )
         if self._skip_delivery:
             progress = self.db.info()["progress"]
             if progress.get("state") == "done":
